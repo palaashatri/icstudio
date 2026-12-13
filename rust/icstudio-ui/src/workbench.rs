@@ -1977,6 +1977,19 @@ fn tran_step_default_text() -> String {
 /// `--param` override path. Experiments gain NO PAC toggle in this
 /// slice (deferred, the pac module docs' Phase-1 note): no experiment
 /// arm parses a PAC field, and the measure toggles are unchanged.
+/// The shared trajectory-steps field
+/// (`inspector-simulate-trajectory-steps-input`, label
+/// "trajectory steps", rendered under this chip and the PXF chip on
+/// its own micro-row -- see `trajectory_fields_row`) selects the
+/// trajectory: blank/0 is the HB trajectory (the historical
+/// default; see [`parse_simulate_trajectory_steps`]), `n > 0` is
+/// the PSS shooting trajectory with `n` steps per period (admitting
+/// periodic pulse LO sources the HB path rejects by name; the
+/// readout gains its trajectory segment only on that path). Parsed
+/// LAST in the handler (after sweep/source) and riding the request
+/// verbatim through both Simulate paths. Experiments remain
+/// HB-trajectory only: the field never renders under the PAC
+/// measure toggle and no experiment arm parses it.
 ///
 /// The tenth chip, `Pxf`, is the bounded multi-probe periodic-AC
 /// analysis: like `Pac`, but driven in turn by each named input
@@ -1992,7 +2005,12 @@ fn tran_step_default_text() -> String {
 /// [`SimulationControls::set_analysis`]) and reuses the same
 /// `--param` override path. Experiments gain NO PXF toggle in this
 /// slice (deferred, documented): no experiment arm parses a PXF
-/// field, and the measure toggles are unchanged.
+/// field, and the measure toggles are unchanged. The shared
+/// trajectory-steps field (see the `Pac` paragraph above) selects
+/// the trajectory here exactly as under `Pac` -- blank/0 HB, `n > 0`
+/// PSS shooting shared by every probe column, parsed LAST (after
+/// sweep/sources) -- and experiments remain HB-trajectory only
+/// (the field never renders under the PXF measure toggle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SimulationAnalysisChoice {
     /// DC operating point (the default, exactly the pre-controls behaviour).
@@ -2034,21 +2052,23 @@ enum SimulationAnalysisChoice {
     /// prints the `NoiseSummary` counters. Like Op/PSS/HB, `Noise`
     /// clears adaptive step control.
     Noise,
-    /// Bounded periodic AC about the HB trajectory at the typed
-    /// (shared) period, retained sidebands from the shared harmonics
-    /// field, driven by the typed input source (blank = the core
-    /// resolve default, the first independent source) over the
-    /// shared AC sweep fields: the readout prints the `PacSummary`
-    /// counters (see the type docs). Like Op/PSS/HB, `Pac` clears
-    /// adaptive step control.
+    /// Bounded periodic AC about the trajectory at the typed
+    /// (shared) period (HB by default; PSS shooting when the shared
+    /// trajectory-steps field is positive), retained sidebands from
+    /// the shared harmonics field, driven by the typed input source
+    /// (blank = the core resolve default, the first independent
+    /// source) over the shared AC sweep fields: the readout prints
+    /// the `PacSummary` counters (see the type docs). Like
+    /// Op/PSS/HB, `Pac` clears adaptive step control.
     Pac,
-    /// Bounded multi-probe periodic AC about the HB trajectory at
-    /// the typed (shared) period, retained sidebands from the
-    /// shared harmonics field, driven in turn by each typed input
-    /// source (comma-separated; at least one required, no core
-    /// default) over the shared AC sweep fields: the readout
-    /// prints the `PxfSummary` counters (see the type docs). Like
-    /// Op/PSS/HB, `Pxf` clears adaptive step control.
+    /// Bounded multi-probe periodic AC about the trajectory at
+    /// the typed (shared) period (HB by default; PSS shooting when
+    /// the shared trajectory-steps field is positive), retained
+    /// sidebands from the shared harmonics field, driven in turn
+    /// by each typed input source (comma-separated; at least one
+    /// required, no core default) over the shared AC sweep fields:
+    /// the readout prints the `PxfSummary` counters (see the type
+    /// docs). Like Op/PSS/HB, `Pxf` clears adaptive step control.
     Pxf,
 }
 
@@ -2637,7 +2657,7 @@ impl SimulationControls {
                 SimulationRequest::noise(schematic_name, f64::NAN, f64::NAN, 0)
             }
             SimulationAnalysisChoice::Pac => {
-                SimulationRequest::pac(schematic_name, f64::NAN, 0, "", f64::NAN, f64::NAN, 0)
+                SimulationRequest::pac(schematic_name, f64::NAN, 0, "", f64::NAN, f64::NAN, 0, 0)
             }
             SimulationAnalysisChoice::Pxf => SimulationRequest::pxf(
                 schematic_name,
@@ -2646,6 +2666,7 @@ impl SimulationControls {
                 Vec::new(),
                 f64::NAN,
                 f64::NAN,
+                0,
                 0,
             ),
         };
@@ -2757,6 +2778,11 @@ impl SimulationControls {
     /// by the handler exactly like the DC/noise sources; the empty
     /// string keeps the core `resolve` default, the first
     /// independent source -- see [`parse_simulate_pac_input_source`]),
+    /// and `trajectory_steps` (the already-parsed shared
+    /// trajectory-steps field: `0` = the HB trajectory, the
+    /// historical default; `n > 0` = the PSS shooting trajectory
+    /// with `n` steps per period, parsed last in the handler --
+    /// see [`parse_simulate_trajectory_steps`]),
     /// through the same `with_*` setters as the Op/Tran/PSS/HB arms
     /// ([`Self::with_shared_choices`]): the selected model package and
     /// solver apply, adaptive stays cleared (PAC is not Tran). The
@@ -2765,7 +2791,8 @@ impl SimulationControls {
     /// plain `run_simulation` path and the `--param` override runner,
     /// which re-runs the overridden netlist with the passed request's
     /// analysis verbatim, so a PAC run with parameter overrides
-    /// re-runs the PAC analysis it names.
+    /// re-runs the PAC analysis it names (trajectory selection
+    /// included -- the steps ride the request verbatim).
     #[allow(clippy::too_many_arguments)]
     fn pac_request(
         &self,
@@ -2776,6 +2803,7 @@ impl SimulationControls {
         start_frequency: f64,
         stop_frequency: f64,
         points: usize,
+        trajectory_steps: usize,
     ) -> SimulationRequest {
         self.with_shared_choices(SimulationRequest::pac(
             schematic_name,
@@ -2785,6 +2813,7 @@ impl SimulationControls {
             start_frequency,
             stop_frequency,
             points,
+            trajectory_steps,
         ))
     }
 
@@ -2800,7 +2829,12 @@ impl SimulationControls {
     /// resolved by the handler exactly like the DC/PAC sources; at
     /// least one is guaranteed by
     /// [`parse_simulate_pxf_input_sources`], and duplicate/over-cap
-    /// refusals are the core validator's, at run time), through the
+    /// refusals are the core validator's, at run time), and
+    /// `trajectory_steps` (the already-parsed shared
+    /// trajectory-steps field -- the PAC arm's contract verbatim:
+    /// `0` = HB, `n > 0` = PSS shooting with `n` steps per period,
+    /// parsed last in the handler after the sources -- see
+    /// [`parse_simulate_trajectory_steps`]), through the
     /// same `with_*` setters as the Op/Tran/PSS/HB/PAC arms
     /// ([`Self::with_shared_choices`]): the selected model package and
     /// solver apply, adaptive stays cleared (PXF is not Tran). The
@@ -2809,7 +2843,8 @@ impl SimulationControls {
     /// plain `run_simulation` path and the `--param` override runner,
     /// which re-runs the overridden netlist with the passed request's
     /// analysis verbatim, so a PXF run with parameter overrides
-    /// re-runs the PXF analysis it names.
+    /// re-runs the PXF analysis it names (trajectory selection
+    /// included -- the steps ride the request verbatim).
     #[allow(clippy::too_many_arguments)]
     fn pxf_request(
         &self,
@@ -2820,6 +2855,7 @@ impl SimulationControls {
         start_frequency: f64,
         stop_frequency: f64,
         points: usize,
+        trajectory_steps: usize,
     ) -> SimulationRequest {
         self.with_shared_choices(SimulationRequest::pxf(
             schematic_name,
@@ -2829,6 +2865,7 @@ impl SimulationControls {
             start_frequency,
             stop_frequency,
             points,
+            trajectory_steps,
         ))
     }
 
@@ -3693,7 +3730,11 @@ enum ExperimentPssMeasure {
     /// and the sideband frequencies): they are not pre-checked by
     /// the PAC measure parser and surface at run time as named
     /// errors through each arm's usual failure routing (see
-    /// [`parse_experiment_pac_measure`]).
+    /// [`parse_experiment_pac_measure`]). Experiments remain
+    /// HB-trajectory only: there is no trajectory-steps toggle or
+    /// field on any experiment arm in this slice (the shared
+    /// trajectory-steps field belongs to the Simulate PAC/PXF chips
+    /// alone), so this mode always runs `trajectory_steps: 0`.
     Pac {
         /// LO period in seconds (finite positive; `pacPeriod`).
         period: f64,
@@ -3747,7 +3788,10 @@ enum ExperimentPssMeasure {
     /// routing (see [`parse_experiment_pxf_measure`]); on the save
     /// path the store validator mirrors the pure-value rules
     /// (duplicates/count/DC-crossing included) and refuses the save
-    /// by name before anything is stored.
+    /// by name before anything is stored. Experiments remain
+    /// HB-trajectory only, exactly like the PAC mode above: no
+    /// trajectory-steps field or toggle on any experiment arm, so
+    /// this mode always runs `trajectory_steps: 0`.
     Pxf {
         /// LO period in seconds (finite positive; `pxfPeriod`).
         period: f64,
@@ -4032,6 +4076,11 @@ impl ExperimentPssMeasure {
                 start_frequency: *start,
                 stop_frequency: *stop,
                 points: *points,
+                // Experiments remain HB-trajectory only (no PSS
+                // trajectory toggle in this slice -- see the variant
+                // docs): the shared trajectory-steps field is a
+                // Simulate-chip field, never parsed here.
+                trajectory_steps: 0,
             },
             // Each typed probe passes verbatim here; the measure
             // stage resolves every name to its bound element name
@@ -4051,6 +4100,8 @@ impl ExperimentPssMeasure {
                 start_frequency: *start,
                 stop_frequency: *stop,
                 points: *points,
+                // HB-trajectory only, exactly like the PAC arm above.
+                trajectory_steps: 0,
             },
         }
     }
@@ -4939,6 +4990,77 @@ fn parse_simulate_pxf_sweep(
         parse_simulate_sweep_bounds("PXF", start_text, stop_text, points_text)?;
     let input_sources = parse_simulate_pxf_input_sources(inputs_text)?;
     Ok((start, stop, points, input_sources))
+}
+
+/// Parses the shared Simulate trajectory-steps field
+/// (`inspector-simulate-trajectory-steps-input`, shown under the PAC
+/// and PXF chips only): blank/whitespace or `0` is `0`, the
+/// harmonic-balance trajectory selection (the historical default --
+/// a blank field keeps every legacy PAC/PXF run byte-identical);
+/// any other text must be an unsigned decimal integer, parsed with
+/// the bounded-`usize` sweep-points parser's shape
+/// ([`parse_simulate_sweep_points`]: trimmed text, `usize` parse,
+/// named error echoing the found text -- non-integer text such as
+/// `abc`, `2.5` or `-1` names itself here). `analysis` is the chip
+/// name the errors name (`PAC` / `PXF`, like the sweep parsers) and
+/// `harmonics` is the already-parsed retained sideband count `H`
+/// (parsed before this field in both handlers -- this parse runs
+/// LAST in each chip branch, after the sweep and the
+/// input source(s)).
+///
+/// Pre-check split: the two core bounds on a positive step count
+/// are pure values of `(steps, harmonics)` -- the landed core
+/// validator (`PacTrajectory::validate` in `icstudio-spice`,
+/// `4 * harmonics + 1 <= steps <= 20_000`) reads nothing else -- so,
+/// exactly like the PAC points 1..=64 validator mirror in
+/// [`parse_experiment_pac_measure`], this parser pre-checks BOTH
+/// bounds by name (the Nyquist floor from the parsed `harmonics`,
+/// and the `20_000` measured-cost cap) and the core re-checks them
+/// at run time through its own validate. What stays core-only at
+/// run time is every circuit-dependent constraint (the graded
+/// block-work cap, DC crossing, the HB sine-only source rule on
+/// the HB path versus the PSS pulse admission) -- those surface as
+/// named runtime errors through the usual routing, unchanged.
+fn parse_simulate_trajectory_steps(
+    analysis: &str,
+    text: &str,
+    harmonics: usize,
+) -> Result<usize, String> {
+    /// The core PSS-trajectory step cap (`PAC_PSS_MAX_STEPS_PER_PERIOD`
+    /// in `icstudio-spice`, mirrored here as a pure-value bound --
+    /// see the pre-check split in the parser docs).
+    const TRAJECTORY_STEPS_CAP: usize = 20_000;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let steps: usize = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate {analysis} trajectory steps must be a non-negative integer \
+             (blank or 0 selects the HB trajectory), found '{trimmed}'"
+        )
+    })?;
+    if steps == 0 {
+        return Ok(0);
+    }
+    let minimum = 4 * harmonics + 1;
+    if steps < minimum {
+        return Err(format!(
+            "simulate {analysis} trajectory steps {steps} is below the minimum \
+             {minimum} (= 4*harmonics + 1 for harmonics {harmonics}): enter at \
+             least {minimum} steps for the PSS trajectory (or blank/0 for the \
+             HB trajectory), found '{trimmed}'"
+        ));
+    }
+    if steps > TRAJECTORY_STEPS_CAP {
+        return Err(format!(
+            "simulate {analysis} trajectory steps {steps} exceeds the cap \
+             {TRAJECTORY_STEPS_CAP}: enter at most {TRAJECTORY_STEPS_CAP} steps \
+             for the PSS trajectory (or blank/0 for the HB trajectory), \
+             found '{trimmed}'"
+        ));
+    }
+    Ok(steps)
 }
 
 /// Parses one noise sweep bound field of the Simulate Noise chip
@@ -8285,6 +8407,11 @@ fn simulate_replay_argv_with_pss_and_hb(
         "",
         "",
         "",
+        // Blank trajectory steps: the HB selection, so this
+        // wrapper's PAC/PXF arms (never taken here -- the dc/ac/
+        // noise texts above are blank too) would emit no steps
+        // token, exactly like the production blank field.
+        "",
     )
 }
 
@@ -8328,16 +8455,25 @@ fn tran_replay_token(text: &str, constant: f64) -> String {
 /// the empty string, which the core `resolve` fills with the first
 /// independent source -- the CLI omission default, the Noise
 /// precedent), then `--start-frequency <t> --stop-frequency <t>
-/// --points <t>` from the shared AC sweep fields (the period and
-/// harmonics texts are the shared PSS-period / HB-harmonics fields'
-/// texts; the input text is the PAC chip's own field, appended at
-/// the END of the parameter list like the tran slice's texts);
+/// --points <t>` from the shared AC sweep fields, plus
+/// `--pac-steps <t>` after `--points <t>` ONLY when the trimmed
+/// shared trajectory-steps text is non-empty and not `"0"`
+/// (blank/0 is the HB trajectory -- the CLI arm's absent and
+/// explicit-0 forms are run-id-identical, so the omission keeps
+/// every legacy HB argv byte-identical; the period and
+/// harmonics texts are the shared PSS-period / HB-harmonics
+/// fields' texts; the input text is the PAC chip's own field,
+/// appended at the END of the parameter list like the tran
+/// slice's texts);
 /// under a PXF selection `--analysis pxf --period <t> --harmonics
 /// <t>` plus one `--input-source <typed-trimmed entry>` per parsed
 /// input-sources entry (the PXF chip's comma-separated field,
 /// appended at the END of the parameter list like the PAC slice's
 /// text), then `--start-frequency <t> --stop-frequency <t>
-/// --points <t>` from the shared AC sweep fields.
+/// --points <t>` from the shared AC sweep fields, plus
+/// `--pxf-steps <t>` under the PAC arm's omission rule verbatim.
+/// The trajectory-steps text is appended at the END of this
+/// builder's parameter list (like the tran slice's texts).
 /// All texts are the validated trimmed field texts, verbatim like
 /// the PSS/temperature elements; Op/PSS/HB arms are byte-identical to
 /// [`simulate_replay_argv_with_pss_and_hb`], and the Tran arm carries
@@ -8375,6 +8511,7 @@ fn simulate_replay_argv_with_dc_ac_noise(
     tran_step_text: &str,
     pac_input_text: &str,
     pxf_inputs_text: &str,
+    trajectory_steps_text: &str,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "simulate".to_string(),
@@ -8470,6 +8607,16 @@ fn simulate_replay_argv_with_dc_ac_noise(
             argv.push(ac_stop_text.trim().to_string());
             argv.push("--points".to_string());
             argv.push(ac_points_text.trim().to_string());
+            // `--pac-steps <t>` only when the trimmed shared
+            // trajectory-steps text is non-empty and not `"0"`
+            // (blank/0 is the HB trajectory: the CLI arm's absent
+            // and explicit-0 forms are run-id-identical, so the
+            // legacy HB argv stays byte-identical by omission).
+            let trajectory_steps = trajectory_steps_text.trim();
+            if !trajectory_steps.is_empty() && trajectory_steps != "0" {
+                argv.push("--pac-steps".to_string());
+                argv.push(trajectory_steps.to_string());
+            }
         }
         SimulationAnalysisChoice::Pxf => {
             argv.push("pxf".to_string());
@@ -8494,6 +8641,13 @@ fn simulate_replay_argv_with_dc_ac_noise(
             argv.push(ac_stop_text.trim().to_string());
             argv.push("--points".to_string());
             argv.push(ac_points_text.trim().to_string());
+            // `--pxf-steps <t>`: the PAC arm's omission rule
+            // verbatim (trimmed non-empty and not `"0"`).
+            let trajectory_steps = trajectory_steps_text.trim();
+            if !trajectory_steps.is_empty() && trajectory_steps != "0" {
+                argv.push("--pxf-steps".to_string());
+                argv.push(trajectory_steps.to_string());
+            }
         }
     }
     argv.push("--package".to_string());
@@ -9651,6 +9805,10 @@ fn measure_op_with_overrides_persisted(
                 start_frequency: *start,
                 stop_frequency: *stop,
                 points: *points,
+                // Experiments remain HB-trajectory only (the shared
+                // trajectory-steps field is never parsed on this
+                // path -- see `ExperimentPssMeasure::analysis`).
+                trajectory_steps: 0,
             }
         }
         Some(ExperimentPssMeasure::Pxf {
@@ -9689,6 +9847,8 @@ fn measure_op_with_overrides_persisted(
                 start_frequency: *start,
                 stop_frequency: *stop,
                 points: *points,
+                // HB-trajectory only, exactly like the PAC arm above.
+                trajectory_steps: 0,
             }
         }
         Some(mode) => mode.analysis(),
@@ -13289,6 +13449,26 @@ struct SchematicForm {
     /// -- PXF has no default probe (see
     /// [`parse_simulate_pxf_input_sources`]).
     simulate_pxf_input_sources: Entity<InputState>,
+    /// Run-only shared PAC/PXF trajectory steps
+    /// (`inspector-simulate-trajectory-steps-input`, label
+    /// "trajectory steps"): ONE field shared by the Simulate `Pac`
+    /// and `Pxf` chips (the shared AC sweep fields' precedent --
+    /// rendered on its own micro-row under either chip, see
+    /// `trajectory_fields_row`), parsed by the Simulate button only
+    /// under those chips, LAST in each chip's parse order (after
+    /// the sweep and the input source(s), see
+    /// [`parse_simulate_trajectory_steps`]). Blank or `0` selects
+    /// the HB trajectory (the historical default, byte-identical
+    /// legacy runs); `n > 0` selects the PSS shooting trajectory
+    /// with `n` steps per period. Unlike the PAC/PXF source fields
+    /// above it is SIMULATE-CHIP ONLY: it does not render under the
+    /// experiment PAC/PXF measure toggles and no experiment arm
+    /// ever parses it -- experiments remain HB-trajectory only in
+    /// this slice (no trajectory toggle), so every experiment
+    /// PAC/PXF measure runs `trajectory_steps: 0`. Prefilled blank:
+    /// never applied to the schematic, never stored in a
+    /// saved-experiment spec.
+    simulate_trajectory_steps: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
     /// label "PSS measure"): session-only form state, off by default.
     /// When on, every experiment-arm run (corners, Monte Carlo,
@@ -22879,6 +23059,7 @@ impl Workbench {
             structural_pack_text,
             pac_input_text,
             pxf_inputs_text,
+            trajectory_steps_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let params_text = session
@@ -23001,6 +23182,11 @@ impl Workbench {
                 .as_ref()
                 .map(|form| form.simulate_pxf_input_sources.read(cx).value().to_string())
                 .unwrap_or_default();
+            let trajectory_steps_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_trajectory_steps.read(cx).value().to_string())
+                .unwrap_or_default();
             Some((
                 session.root.clone(),
                 session.name.clone(),
@@ -23029,6 +23215,7 @@ impl Workbench {
                 structural_pack_text,
                 pac_input_text,
                 pxf_inputs_text,
+                trajectory_steps_text,
             ))
         })
         else {
@@ -23101,6 +23288,15 @@ impl Workbench {
             console_param_pairs.push(("pacStart", &ac_start_text));
             console_param_pairs.push(("pacStop", &ac_stop_text));
             console_param_pairs.push(("pacPoints", &ac_points_text));
+            // `pacSteps` rides only a non-blank trajectory-steps
+            // text (the typed-text precedent above, narrowed like
+            // the replay omission: a blank field records no key, so
+            // a legacy PAC console entry stays byte-identical; a
+            // typed `0` is recorded verbatim -- it is what the user
+            // typed, and the replay builder omits it again).
+            if !trajectory_steps_text.trim().is_empty() {
+                console_param_pairs.push(("pacSteps", &trajectory_steps_text));
+            }
         }
         if controls.analysis.is_pxf() {
             // The PXF entry's keys (mirroring the PAC site above):
@@ -23116,6 +23312,12 @@ impl Workbench {
             console_param_pairs.push(("pxfStart", &ac_start_text));
             console_param_pairs.push(("pxfStop", &ac_stop_text));
             console_param_pairs.push(("pxfPoints", &ac_points_text));
+            // `pxfSteps`: the PAC arm's rule verbatim (recorded
+            // only when the shared trajectory-steps text is
+            // non-blank, so a legacy PXF entry stays byte-identical).
+            if !trajectory_steps_text.trim().is_empty() {
+                console_param_pairs.push(("pxfSteps", &trajectory_steps_text));
+            }
         }
         let console_params = console_params_json(&console_param_pairs);
         let overrides = match parse_simulate_parameter_overrides(&params_text) {
@@ -23211,9 +23413,10 @@ impl Workbench {
         } else {
             None
         };
-        // PAC period/harmonics/sweep/source parse after the HB
+        // PAC period/harmonics/sweep/source/steps parse after the HB
         // fields (the handler's parse order: params -> temperature
-        // -> period -> harmonics -> sweep/source) and only under
+        // -> period -> harmonics -> sweep/source -> trajectory
+        // steps, parsed last) and only under
         // the PAC chip, period first through the shared PSS period
         // parser, then the harmonics count, then the shared AC
         // sweep fields and the PAC input source through
@@ -23254,13 +23457,36 @@ impl Workbench {
                     return;
                 }
             };
-            Some((period, harmonics, start, stop, points, input_source))
+            // Trajectory steps parse LAST in the PAC branch (after
+            // the sweep/source, the AC/noise sweep-parse position):
+            // blank/0 is the HB trajectory; a positive count is
+            // pre-checked against the pure-value floor/cap (see
+            // `parse_simulate_trajectory_steps`).
+            let trajectory_steps =
+                match parse_simulate_trajectory_steps("PAC", &trajectory_steps_text, harmonics) {
+                    Ok(steps) => steps,
+                    Err(error) => {
+                        self.last_error = Some(error.clone());
+                        self.record_console_action("simulate", &console_params, "error", &error);
+                        return;
+                    }
+                };
+            Some((
+                period,
+                harmonics,
+                start,
+                stop,
+                points,
+                input_source,
+                trajectory_steps,
+            ))
         } else {
             None
         };
         // PXF period/harmonics/sweep/sources parse after the PAC
         // fields (the handler's parse order: params -> temperature
-        // -> period -> harmonics -> sweep -> sources) and only
+        // -> period -> harmonics -> sweep -> sources -> trajectory
+        // steps, parsed last) and only
         // under the PXF chip, period first through the shared PSS
         // period parser, then the harmonics count, then the shared
         // AC sweep fields and the PXF input sources through
@@ -23301,7 +23527,29 @@ impl Workbench {
                     return;
                 }
             };
-            Some((period, harmonics, start, stop, points, input_sources))
+            // Trajectory steps parse LAST in the PXF branch (after
+            // the sweep and the sources -- the PAC arm's position
+            // verbatim): blank/0 is the HB trajectory; a positive
+            // count is pre-checked against the pure-value floor/cap
+            // (see `parse_simulate_trajectory_steps`).
+            let trajectory_steps =
+                match parse_simulate_trajectory_steps("PXF", &trajectory_steps_text, harmonics) {
+                    Ok(steps) => steps,
+                    Err(error) => {
+                        self.last_error = Some(error.clone());
+                        self.record_console_action("simulate", &console_params, "error", &error);
+                        return;
+                    }
+                };
+            Some((
+                period,
+                harmonics,
+                start,
+                stop,
+                points,
+                input_sources,
+                trajectory_steps,
+            ))
         } else {
             None
         };
@@ -23445,7 +23693,7 @@ impl Workbench {
         // replay).
         let needs_source_resolution = dc_sweep.is_some()
             || matches!(&noise_sweep, Some((_, _, _, _, Some(_))))
-            || matches!(&pac_fields, Some((_, _, _, _, _, source)) if !source.is_empty())
+            || matches!(&pac_fields, Some((_, _, _, _, _, source, _)) if !source.is_empty())
             || pxf_fields.is_some();
         // Set when the session bound name is the resolved one and
         // differs from the stored circuit's (or the stored circuit
@@ -23762,6 +24010,7 @@ impl Workbench {
                 &tran_step_text,
                 &pac_input_text,
                 &pxf_inputs_text,
+                &trajectory_steps_text,
             ),
         );
         let request = if let Some((stop, step)) = tran_stop_step {
@@ -23779,10 +24028,46 @@ impl Workbench {
                 &output_node,
                 input_source.as_deref(),
             )
-        } else if let Some((period, harmonics, start, stop, points, input_source)) = pac_fields {
-            controls.pac_request(&name, period, harmonics, &input_source, start, stop, points)
-        } else if let Some((period, harmonics, start, stop, points, input_sources)) = pxf_fields {
-            controls.pxf_request(&name, period, harmonics, input_sources, start, stop, points)
+        } else if let Some((
+            period,
+            harmonics,
+            start,
+            stop,
+            points,
+            input_source,
+            trajectory_steps,
+        )) = pac_fields
+        {
+            controls.pac_request(
+                &name,
+                period,
+                harmonics,
+                &input_source,
+                start,
+                stop,
+                points,
+                trajectory_steps,
+            )
+        } else if let Some((
+            period,
+            harmonics,
+            start,
+            stop,
+            points,
+            input_sources,
+            trajectory_steps,
+        )) = pxf_fields
+        {
+            controls.pxf_request(
+                &name,
+                period,
+                harmonics,
+                input_sources,
+                start,
+                stop,
+                points,
+                trajectory_steps,
+            )
         } else if let Some((period, harmonics)) = hb_period_harmonics {
             controls.hb_request(&name, period, harmonics)
         } else {
@@ -27589,6 +27874,13 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
+            // The shared trajectory-steps field likewise starts
+            // blank: blank passes `0`, the HB trajectory selection
+            // (the legacy behaviour; see the form-field docs). No
+            // queued saved-experiment load ever seeds it --
+            // experiments are HB-trajectory only, so the field is
+            // Simulate-chip form state alone.
+            simulate_trajectory_steps: cx.new(|cx| InputState::new(window, cx)),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -54421,6 +54713,45 @@ fn pxf_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> i
         )]))
 }
 
+/// The shared PAC/PXF trajectory-steps field
+/// (`inspector-simulate-trajectory-steps-input`, label
+/// "trajectory steps"), shown only under the Simulate `Pac`/`Pxf`
+/// chips (the shared AC sweep fields' placement precedent -- one
+/// field, two chips) on its own micro-row directly under the chip
+/// fields (the PAC input-source row's placement), NOT under the
+/// experiment PAC/PXF measure toggles (experiments are
+/// HB-trajectory only in this slice -- see the form-field docs).
+/// Placement measurement at the 288 px inspector: the field takes
+/// this row alone rather than joining the period+harmonics row
+/// above it -- that row already carries two labelled fields at
+/// their min-content widths (joining a third equal-share field was
+/// the measured overflow mode of the first-field-row joins: later
+/// inputs fall outside the panel and their harness clicks miss),
+/// and one labelled field alone is the minimum readable placement
+/// (the PAC input-source precedent); the added row height renders
+/// only under these two chips, so the Op/Tran panel height stays
+/// byte-identical and the PAC/PXF tests' taller window absorbs it
+/// (verified by the `simulate_pac_*` / `simulate_pxf_*` GUI tests
+/// clicking and typing into this field). Blank = the HB
+/// trajectory (see [`parse_simulate_trajectory_steps`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn trajectory_fields_row(form: &SchematicForm) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(field_row([text_field(
+            "inspector-simulate-trajectory-steps-input",
+            "trajectory steps",
+            &form.simulate_trajectory_steps,
+        )]))
+}
+
 /// The corners Persist chip and the shared experiment "PSS measure"
 /// chips (`inspector-experiment-pss-toggle`, driven, and
 /// `inspector-experiment-pss-auto-toggle`, autonomous) on the one
@@ -54951,10 +55282,70 @@ fn analysis_chip_rows(
         .child(second_row)
 }
 
+/// The trajectory segment of a PAC/PXF readout row, appended to
+/// the legacy row text ONLY on the PSS path (the summary's
+/// `trajectory` is `PacTrajectory::Pss`): the step count, the
+/// phase origin, and the PSS shooting period-evaluation count, in
+/// the counters' existing style. Empty on the HB path, so every HB
+/// PAC/PXF readout stays byte-identical to its pre-trajectory form
+/// (mirroring the summary JSON rule: trajectory keys only on PSS).
+fn trajectory_summary_segment(
+    trajectory: icstudio_spice::PacTrajectory,
+    trajectory_phase_time: f64,
+    pss_period_evaluations: usize,
+) -> String {
+    match trajectory {
+        icstudio_spice::PacTrajectory::Hb => String::new(),
+        icstudio_spice::PacTrajectory::Pss { steps_per_period } => format!(
+            ", trajectory pss steps {steps_per_period}, phase {trajectory_phase_time:e} s, \
+             pss evaluations {pss_period_evaluations}"
+        ),
+    }
+}
+
+/// The PAC readout row: the `PacSummary` counters verbatim (period,
+/// harmonics, samples, resolved input source, the PAC block
+/// residual/tail, and the underlying trajectory counters, plus the
+/// trajectory segment on the PSS path only -- see
+/// [`trajectory_summary_segment`]). Absent on every non-PAC summary
+/// (the caller gates on `summary.pac()`), so those readouts stay
+/// byte-identical; the `k = 0` magnitudes ride the sweep summary
+/// (`<node>|mag|` signals).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline
+/// (the chop test at the default stack is the regressor that pins
+/// it).
+#[inline(never)]
+fn pac_summary_row(pac: &icstudio_spice::PacSummary) -> impl IntoElement {
+    info_row(
+        "inspector-simulate-pac",
+        format!(
+            "pac: period {:e} s, harmonics {}, samples {}, input {}, residual {:e}, tail {:e}, hb newton {}, hb residual {:e}, hb tail {:e}{}",
+            pac.period,
+            pac.harmonics,
+            pac.samples_per_period,
+            pac.input_source,
+            pac.residual_ratio,
+            pac.tail_ratio,
+            pac.hb_newton_iterations,
+            pac.hb_residual_ratio,
+            pac.hb_tail_ratio,
+            trajectory_summary_segment(
+                pac.trajectory,
+                pac.trajectory_phase_time,
+                pac.pss_period_evaluations
+            )
+        ),
+    )
+}
+
 /// The PXF readout row: the `PxfSummary` counters verbatim (probe
 /// count, period, harmonics, samples, input points, resolved input
 /// sources joined in transfer-column order, the PXF block
-/// residual/tail, and the underlying HB trajectory counters).
+/// residual/tail, and the underlying trajectory counters, plus
+/// the trajectory segment on the PSS path only -- see
+/// [`trajectory_summary_segment`]).
 /// Absent on every non-PXF summary (the caller gates on
 /// `summary.pxf()`), so those readouts stay byte-identical; the
 /// first probe's `k = 0` magnitudes ride the sweep summary
@@ -54970,7 +55361,7 @@ fn pxf_summary_row(pxf: &icstudio_spice::PxfSummary) -> impl IntoElement {
     info_row(
         "inspector-simulate-pxf",
         format!(
-            "pxf: probes {}, period {:e} s, harmonics {}, samples {}, points {}, inputs {}, residual {:e}, tail {:e}, hb newton {}, hb residual {:e}, hb tail {:e}",
+            "pxf: probes {}, period {:e} s, harmonics {}, samples {}, points {}, inputs {}, residual {:e}, tail {:e}, hb newton {}, hb residual {:e}, hb tail {:e}{}",
             pxf.input_sources.len(),
             pxf.period,
             pxf.harmonics,
@@ -54981,7 +55372,12 @@ fn pxf_summary_row(pxf: &icstudio_spice::PxfSummary) -> impl IntoElement {
             pxf.tail_ratio,
             pxf.hb_newton_iterations,
             pxf.hb_residual_ratio,
-            pxf.hb_tail_ratio
+            pxf.hb_tail_ratio,
+            trajectory_summary_segment(
+                pxf.trajectory,
+                pxf.trajectory_phase_time,
+                pxf.pss_period_evaluations
+            )
         ),
     )
 }
@@ -55393,6 +55789,18 @@ fn simulation_section(
                     controls.analysis
                 };
                 simulation = simulation.child(pxf_fields_row(form, pxf_choice));
+            }
+            // Shared PAC/PXF trajectory-steps field (only under the
+            // Simulate Pac/Pxf chips -- one field shared by both,
+            // the AC sweep fields' precedent; NOT under the
+            // experiment PAC/PXF toggles, which stay HB-trajectory
+            // only): its own micro-row directly under the chip
+            // fields (see `trajectory_fields_row` for the 288 px
+            // placement measurement). Construction lives in
+            // `trajectory_fields_row` (`#[inline(never)]`, outside
+            // `inspector`).
+            if controls.analysis.is_pac() || controls.analysis.is_pxf() {
+                simulation = simulation.child(trajectory_fields_row(form));
             }
             // AC sweep fields (under the AC chip -- the chip's own
             // start/stop/points fields, distinct from the experiment
@@ -56360,28 +56768,10 @@ fn simulation_section(
                 ),
             ));
         }
-        // The PAC row prints the PacSummary counters verbatim
-        // (period, harmonics, samples, resolved input source, the
-        // PAC block residual/tail, and the underlying HB trajectory
-        // counters). Absent on every non-PAC summary, so those
-        // readouts stay byte-identical; the k = 0 magnitudes ride
-        // the sweep summary (`<node>|mag|` signals).
+        // The PAC row prints the PacSummary counters (see
+        // `pac_summary_row`).
         if let Some(pac) = summary.pac() {
-            simulation = simulation.child(info_row(
-                "inspector-simulate-pac",
-                format!(
-                    "pac: period {:e} s, harmonics {}, samples {}, input {}, residual {:e}, tail {:e}, hb newton {}, hb residual {:e}, hb tail {:e}",
-                    pac.period,
-                    pac.harmonics,
-                    pac.samples_per_period,
-                    pac.input_source,
-                    pac.residual_ratio,
-                    pac.tail_ratio,
-                    pac.hb_newton_iterations,
-                    pac.hb_residual_ratio,
-                    pac.hb_tail_ratio
-                ),
-            ));
+            simulation = simulation.child(pac_summary_row(pac));
         }
         // The PXF row prints the PxfSummary counters (see
         // `pxf_summary_row`).
@@ -64236,6 +64626,7 @@ mod tests {
             "2e-11",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -64291,6 +64682,7 @@ mod tests {
                 "",
                 &stop_text,
                 &step_text,
+                "",
                 "",
                 "",
             );
@@ -65028,6 +65420,80 @@ mod tests {
         .expect("create project");
         SchematicStore::save(root.path(), 0, &pxf_rc_fixture()).expect("save rcpxf");
         let workbench = Workbench::open_schematic(root.path(), "rcpxf").expect("open rcpxf");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        (root, window, content)
+    }
+
+    /// Pulse-LO RC fixture (the PAC PSS-trajectory capability
+    /// fixture): the sine-LO PAC fixture's circuit with the LO
+    /// source a periodic pulse (`pulse:0.7,1.3,0,10u,10u,480u,1m`
+    /// -- 0.7 V low / 1.3 V high, 10 us rise/fall, 480 us high
+    /// plateau, 1 ms period, the core spike's S6c shape). The HB
+    /// trajectory rejects a pulse LO by name (sine-only source
+    /// rules); only the PSS shooting trajectory admits it, so a
+    /// blank trajectory-steps field must refuse this circuit while
+    /// a positive step count runs it. The circuit stays LTI (RC
+    /// lowpass, tau = 1 ms), so the `k = 0` response is still the
+    /// AC closed form whatever the trajectory.
+    fn pac_pulse_rc_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("rcpacpulse")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("rval", "1k")
+            .expect("rval")
+            .with_instance(
+                Instance::primitive("VLO", DeviceKind::VoltageSource, nets(&["lo", "0"]), "0")
+                    .expect("VLO")
+                    .with_parameter("waveform", "pulse:0.7,1.3,0,10u,10u,480u,1m")
+                    .expect("VLO waveform"),
+            )
+            .expect("add VLO")
+            .with_instance(
+                Instance::primitive(
+                    "VPROBE",
+                    DeviceKind::VoltageSource,
+                    nets(&["lo", "in"]),
+                    "0",
+                )
+                .expect("VPROBE"),
+            )
+            .expect("add VPROBE")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .expect("C1"),
+            )
+            .expect("add C1")
+    }
+
+    /// Temp project holding the stored pulse-LO PAC RC schematic,
+    /// opened in a tall workbench (the PAC rationale: the PAC field
+    /// rows render only under the PAC chip and push the Simulate
+    /// button below the default window's fold; the trajectory-steps
+    /// row adds one more under that chip).
+    fn pac_pulse_rc_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &pac_pulse_rc_fixture()).expect("save rcpacpulse");
+        let workbench =
+            Workbench::open_schematic(root.path(), "rcpacpulse").expect("open rcpacpulse");
         let (window, content) = open_tall_workbench(cx, workbench);
         (root, window, content)
     }
@@ -66603,7 +67069,7 @@ mod tests {
         // The input source threaded here is the bound (flattened)
         // name, exactly as the handler resolves it before building;
         // the empty string is the core resolve default.
-        let request = controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3);
+        let request = controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3, 0);
         assert_eq!(
             request.analysis,
             icstudio_spice::Analysis::Pac {
@@ -66613,6 +67079,7 @@ mod tests {
                 start_frequency: 200.0,
                 stop_frequency: 20_000.0,
                 points: 3,
+                trajectory_steps: 0,
             }
         );
         assert_eq!(request.solver, SolverKind::Dense);
@@ -66620,7 +67087,7 @@ mod tests {
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
 
-        let request = controls.pac_request("rcpac", 1e-3, 5, "", 200.0, 20_000.0, 3);
+        let request = controls.pac_request("rcpac", 1e-3, 5, "", 200.0, 20_000.0, 3, 0);
         assert!(matches!(
             request.analysis,
             icstudio_spice::Analysis::Pac {
@@ -66629,10 +67096,22 @@ mod tests {
             } if input_source.is_empty()
         ));
 
+        // A positive trajectory-steps count threads verbatim as the
+        // trailing selection (the PSS trajectory; the handler parses
+        // and pre-checks it -- see `parse_simulate_trajectory_steps`).
+        let request = controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3, 1000);
+        assert!(matches!(
+            request.analysis,
+            icstudio_spice::Analysis::Pac {
+                trajectory_steps,
+                ..
+            } if trajectory_steps == 1000
+        ));
+
         // Solver/package choices thread identically on the PAC arm.
         controls.set_solver(SimulationControls::SOLVERS[1]);
         controls.set_model_package(SimulationModelPackageChoice::Bsim4);
-        let request = controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3);
+        let request = controls.pac_request("rcpac", 1e-3, 5, "V_VPROBE", 200.0, 20_000.0, 3, 0);
         assert_eq!(request.solver, SolverKind::Sparse);
         assert_eq!(request.model_package, "open_demo_bsim4");
 
@@ -66653,12 +67132,14 @@ mod tests {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             } if period.is_nan()
                 && harmonics == 0
                 && input_source.is_empty()
                 && start_frequency.is_nan()
                 && stop_frequency.is_nan()
                 && points == 0
+                && trajectory_steps == 0
         ));
     }
 
@@ -66728,6 +67209,79 @@ mod tests {
     }
 
     #[test]
+    fn simulate_trajectory_steps_parse_blank_zero_valid_and_named_bounds() {
+        // Blank/whitespace and 0 are the HB selection (0), never an
+        // error -- the legacy behaviour.
+        for text in ["", "   ", "0", " 0 "] {
+            assert_eq!(
+                parse_simulate_trajectory_steps("PAC", text, 5).expect("hb selection"),
+                0,
+                "{text:?}"
+            );
+            assert_eq!(
+                parse_simulate_trajectory_steps("PXF", text, 5).expect("hb selection"),
+                0,
+                "{text:?}"
+            );
+        }
+        // Valid positive counts: trimmed unsigned decimal, at/above
+        // the floor (4H+1) and at/below the cap (20000).
+        assert_eq!(
+            parse_simulate_trajectory_steps("PAC", " 1000 ", 1).expect("pss steps"),
+            1000
+        );
+        assert_eq!(
+            parse_simulate_trajectory_steps("PXF", "21", 5).expect("at the floor for H=5"),
+            21
+        );
+        assert_eq!(
+            parse_simulate_trajectory_steps("PAC", "20000", 10).expect("at the cap"),
+            20_000
+        );
+        // Non-integer text (abc, negative, fractional) names the
+        // field and echoes the found text -- the points-parser shape.
+        for text in ["abc", "-1", "2.5"] {
+            let error =
+                parse_simulate_trajectory_steps("PAC", text, 1).expect_err("bad steps text");
+            assert!(
+                error.contains("simulate PAC trajectory steps")
+                    && error.contains("non-negative integer")
+                    && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+            let error =
+                parse_simulate_trajectory_steps("PXF", text, 1).expect_err("bad steps text");
+            assert!(
+                error.contains("simulate PXF trajectory steps")
+                    && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+        // Below the Nyquist floor 4H+1 (pure-value pre-check from the
+        // parsed harmonics): named with the computed minimum.
+        let error = parse_simulate_trajectory_steps("PAC", "20", 5).expect_err("below the floor");
+        assert!(
+            error.contains("simulate PAC trajectory steps 20 is below the minimum 21")
+                && error.contains("harmonics 5")
+                && error.contains("'20'"),
+            "{error}"
+        );
+        let error = parse_simulate_trajectory_steps("PXF", "4", 1).expect_err("below the floor");
+        assert!(
+            error.contains("simulate PXF trajectory steps 4 is below the minimum 5"),
+            "{error}"
+        );
+        // Above the 20000 measured-cost cap (pure-value pre-check):
+        // named with the cap.
+        let error = parse_simulate_trajectory_steps("PAC", "20001", 1).expect_err("over the cap");
+        assert!(
+            error.contains("simulate PAC trajectory steps 20001 exceeds the cap 20000")
+                && error.contains("'20001'"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn simulate_pac_replay_argv_carries_exact_tokens() {
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Pac);
@@ -66769,6 +67323,7 @@ mod tests {
             "",
             "",
             " VPROBE ",
+            "",
             "",
         );
         assert_eq!(
@@ -66836,6 +67391,7 @@ mod tests {
             "",
             "  ",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -66899,6 +67455,7 @@ mod tests {
             "",
             "VPROBE",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -66946,7 +67503,7 @@ mod tests {
         controls.set_analysis(SimulationAnalysisChoice::Pac);
         // The bound probe name, exactly as the handler resolves the
         // typed `VPROBE` before building.
-        let request = controls.pac_request("rcpac", 1e-3, 1, "V_VPROBE", 200.0, 20_000.0, 3);
+        let request = controls.pac_request("rcpac", 1e-3, 1, "V_VPROBE", 200.0, 20_000.0, 3, 0);
         let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
             .into_iter()
             .collect();
@@ -67021,6 +67578,7 @@ mod tests {
             200.0,
             20_000.0,
             3,
+            0,
         );
         assert_eq!(
             request.analysis,
@@ -67031,6 +67589,7 @@ mod tests {
                 start_frequency: 200.0,
                 stop_frequency: 20_000.0,
                 points: 3,
+                trajectory_steps: 0,
             }
         );
         assert_eq!(request.solver, SolverKind::Dense);
@@ -67049,7 +67608,18 @@ mod tests {
             200.0,
             20_000.0,
             3,
+            1000,
         );
+        // A positive trajectory-steps count threads verbatim as the
+        // trailing selection (the PSS trajectory, shared by every
+        // probe column).
+        assert!(matches!(
+            request.analysis,
+            icstudio_spice::Analysis::Pxf {
+                trajectory_steps,
+                ..
+            } if trajectory_steps == 1000
+        ));
         assert_eq!(request.solver, SolverKind::Sparse);
         assert_eq!(request.model_package, "open_demo_bsim4");
 
@@ -67070,12 +67640,14 @@ mod tests {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             } if period.is_nan()
                 && harmonics == 0
                 && input_sources.is_empty()
                 && start_frequency.is_nan()
                 && stop_frequency.is_nan()
                 && points == 0
+                && trajectory_steps == 0
         ));
     }
 
@@ -67178,6 +67750,151 @@ mod tests {
     }
 
     #[test]
+    fn simulate_pac_pxf_replay_argv_trajectory_steps_tokens() {
+        // `--pac-steps <t>` / `--pxf-steps <t>` ride after `--points`
+        // ONLY when the trimmed shared trajectory-steps text is
+        // non-empty and not `"0"` (the trailing builder parameter,
+        // like the tran slice's texts): blank and `0` omit the token
+        // entirely, so the HB replay argv is byte-identical to the
+        // pre-trajectory form (the CLI arm's absent/explicit-0 forms
+        // are run-id-identical). The exact typed text rides trimmed
+        // verbatim; no temperature/package/solver tokens here.
+        let mut pac_controls = SimulationControls::default();
+        pac_controls.set_analysis(SimulationAnalysisChoice::Pac);
+        let mut pxf_controls = SimulationControls::default();
+        pxf_controls.set_analysis(SimulationAnalysisChoice::Pxf);
+        let overrides: BTreeMap<String, String> = BTreeMap::new();
+
+        for (label, steps_text, expected_steps) in [
+            ("blank", "", None),
+            ("whitespace", "   ", None),
+            ("zero", "0", None),
+            ("padded zero", " 0 ", None),
+            ("pss steps", " 1000 ", Some("1000")),
+        ] {
+            let argv = simulate_replay_argv_with_dc_ac_noise(
+                Path::new("/tmp/proj"),
+                "rcpac",
+                &pac_controls,
+                &overrides,
+                None,
+                "",
+                "1e-3",
+                "",
+                "1",
+                "",
+                "",
+                "",
+                "",
+                "200",
+                "20000",
+                "3",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "VPROBE",
+                "",
+                steps_text,
+            );
+            match expected_steps {
+                Some(steps) => {
+                    let position = argv
+                        .iter()
+                        .position(|token| token == "--pac-steps")
+                        .expect("pac steps token present");
+                    assert_eq!(
+                        argv[position - 2..position].to_vec(),
+                        ["--points", "3"],
+                        "{label}"
+                    );
+                    assert_eq!(argv[position + 1], steps, "{label}");
+                    assert_eq!(
+                        argv[position + 2..].to_vec(),
+                        ["--package", "open_demo_level1", "--solver", "dense"],
+                        "{label}: steps tokens close the analysis parameter list"
+                    );
+                }
+                None => {
+                    assert!(
+                        !argv.iter().any(|token| token == "--pac-steps"),
+                        "{label}: blank/0 must omit --pac-steps: {argv:?}"
+                    );
+                    assert!(
+                        !argv.iter().any(|token| token == "--pxf-steps"),
+                        "{label}: a PAC argv never carries --pxf-steps: {argv:?}"
+                    );
+                }
+            }
+
+            let argv = simulate_replay_argv_with_dc_ac_noise(
+                Path::new("/tmp/proj"),
+                "rcpxf",
+                &pxf_controls,
+                &overrides,
+                None,
+                "",
+                "1e-3",
+                "",
+                "1",
+                "",
+                "",
+                "",
+                "",
+                "200",
+                "20000",
+                "3",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "VPROBE",
+                steps_text,
+            );
+            match expected_steps {
+                Some(steps) => {
+                    let position = argv
+                        .iter()
+                        .position(|token| token == "--pxf-steps")
+                        .expect("pxf steps token present");
+                    assert_eq!(
+                        argv[position - 2..position].to_vec(),
+                        ["--points", "3"],
+                        "{label}"
+                    );
+                    assert_eq!(argv[position + 1], steps, "{label}");
+                    assert_eq!(
+                        argv[position + 2..].to_vec(),
+                        ["--package", "open_demo_level1", "--solver", "dense"],
+                        "{label}: steps tokens close the analysis parameter list"
+                    );
+                }
+                None => {
+                    assert!(
+                        !argv.iter().any(|token| token == "--pxf-steps"),
+                        "{label}: blank/0 must omit --pxf-steps: {argv:?}"
+                    );
+                    assert!(
+                        !argv.iter().any(|token| token == "--pac-steps"),
+                        "{label}: a PXF argv never carries --pac-steps: {argv:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn simulate_pxf_replay_argv_carries_exact_tokens() {
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Pxf);
@@ -67221,6 +67938,7 @@ mod tests {
             "",
             "",
             " VPROBE , IPROBE ",
+            "",
         );
         assert_eq!(
             argv,
@@ -67290,6 +68008,7 @@ mod tests {
             "",
             "",
             "  ",
+            "",
         );
         assert_eq!(
             argv,
@@ -67324,6 +68043,7 @@ mod tests {
             &op_controls,
             &BTreeMap::new(),
             None,
+            "",
             "",
             "",
             "",
@@ -67396,6 +68116,7 @@ mod tests {
             200.0,
             20_000.0,
             3,
+            0,
         );
         let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
             .into_iter()
@@ -67838,6 +68559,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -67907,6 +68629,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -67955,6 +68678,7 @@ mod tests {
             "100",
             "10000",
             "3",
+            "",
             "",
             "",
             "",
@@ -68029,6 +68753,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -68079,6 +68804,7 @@ mod tests {
             "3",
             "out",
             " V1 ",
+            "",
             "",
             "",
             "",
@@ -69009,6 +69735,489 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn simulate_pac_pss_trajectory_matches_ac_closed_form_and_changes_run_id(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "simulate-pac-pss-trajectory-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The shared trajectory-steps field renders only under
+            // the Pac/Pxf chips (absent under the default Op).
+            assert!(
+                window
+                    .try_find("inspector-simulate-trajectory-steps-input")
+                    .is_none(),
+                "no trajectory-steps field under Op"
+            );
+            window.click("inspector-simulate-analysis-pac", cx);
+            assert!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input")
+                    .visible(),
+                "trajectory-steps field visible (and clickable) under PAC at 288 px"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input-label")
+                    .value(),
+                Some("trajectory steps")
+            );
+
+            // The sine-LO PAC fixture's fields (1 ms LO, H = 1, probe
+            // VPROBE, 200 Hz .. 20 kHz at 3 log points).
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pac-input-source-input",
+                "VPROBE",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+
+            // Blank steps = the HB trajectory (legacy): the readout
+            // row carries no trajectory segment.
+            window.click("simulate-schematic", cx);
+            let hb_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("hb pac run label")
+                .to_string();
+            assert!(hb_run.starts_with("run: rcpac-pac-"), "{hb_run}");
+            let hb_row = window
+                .find("inspector-simulate-pac")
+                .value()
+                .expect("hb pac readout row")
+                .to_string();
+            assert!(
+                !hb_row.contains("trajectory pss"),
+                "HB readout is byte-identical (no trajectory segment): {hb_row}"
+            );
+            let hb_summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored hb pac summary");
+            assert_eq!(
+                hb_summary.pac().expect("hb pac counters").trajectory,
+                icstudio_spice::PacTrajectory::Hb
+            );
+
+            // Positive steps = the PSS shooting trajectory: a
+            // different run id, the trajectory segment in the
+            // readout, and the same LTI k = 0 closed form (the
+            // circuit's coefficients are time-invariant, so the PSS
+            // conversion is exact; asserted at the HB GUI test's
+            // 1e-3 band).
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-trajectory-steps-input",
+                "1000",
+            );
+            window.click("simulate-schematic", cx);
+            let pss_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("pss pac run label")
+                .to_string();
+            assert_ne!(pss_run, hb_run, "PSS steps must change the run identity");
+            let pss_row = window
+                .find("inspector-simulate-pac")
+                .value()
+                .expect("pss pac readout row")
+                .to_string();
+            assert!(
+                pss_row.contains(", trajectory pss steps 1000, phase "),
+                "{pss_row}"
+            );
+            assert!(pss_row.contains(", pss evaluations "), "{pss_row}");
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Console params: `pacSteps` is recorded only under the
+            // PAC chip when the trajectory-steps text is non-blank
+            // (the HB entry carries no such key -- byte-identical
+            // legacy), and the recorded replay argv carries the
+            // `--pac-steps 1000` tokens.
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert!(
+                entries[0].params.get("pacSteps").is_none(),
+                "blank steps records no pacSteps key: {:?}",
+                entries[0].params
+            );
+            assert_eq!(
+                entries[1]
+                    .params
+                    .get("pacSteps")
+                    .and_then(JsonValue::as_str),
+                Some("1000")
+            );
+            let argv = crate::console_log::entry_argv(&entries[1]).expect("pss pac argv");
+            let steps_at = argv
+                .iter()
+                .position(|token| token == "--pac-steps")
+                .expect("recorded argv carries --pac-steps");
+            assert_eq!(argv[steps_at + 1], "1000", "{argv:?}");
+            let hb_argv = crate::console_log::entry_argv(&entries[0]).expect("hb pac argv");
+            assert!(
+                !hb_argv.iter().any(|token| token == "--pac-steps"),
+                "legacy HB argv is byte-identical (no steps token): {hb_argv:?}"
+            );
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored pss pac summary");
+            let counters = summary.pac().expect("pss pac counters");
+            assert_eq!(
+                counters.trajectory,
+                icstudio_spice::PacTrajectory::Pss {
+                    steps_per_period: 1000
+                }
+            );
+            assert_eq!(counters.samples_per_period, 1000);
+            assert_eq!(counters.harmonics, 1);
+            assert_eq!(counters.input_source, "V_VPROBE");
+            assert!(
+                (0.0..=1.0 + 1e-6).contains(&counters.residual_ratio),
+                "{counters:?}"
+            );
+            const BAND: f64 = 1.0e-3;
+            let out = summary
+                .sweep()
+                .expect("pss pac sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == "out|mag|")
+                .expect("out magnitude signal");
+            assert_eq!(out.preview.len(), 3, "all three points previewed");
+            for (freq, value) in &out.preview {
+                let omega_tau = 2.0 * std::f64::consts::PI * freq * 1.0e-3;
+                let expected = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+                println!("gui pac-pss-rc: f={freq:e} |H|={value} vs analytic {expected}");
+                assert!(
+                    (value - expected).abs() <= BAND,
+                    "f={freq}: {value} vs analytic {expected}"
+                );
+            }
+
+            // Override routing spot: the steps selection rides the
+            // request verbatim through the `--param` override runner
+            // (`rval=2k` doubles tau to 2 ms; the PSS analysis and
+            // its k = 0 closed form follow the overridden netlist).
+            type_into(window, cx, "inspector-simulate-params-input", "rval=2k");
+            window.click("simulate-schematic", cx);
+            let override_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("pss pac override run label")
+                .to_string();
+            assert_ne!(override_run, pss_run, "the override changes the run");
+            let override_row = window
+                .find("inspector-simulate-pac")
+                .value()
+                .expect("override pac readout row")
+                .to_string();
+            assert!(
+                override_row.contains(", trajectory pss steps 1000, phase "),
+                "override run keeps the PSS trajectory: {override_row}"
+            );
+            assert!(window.try_find("inspector-error").is_none());
+            let override_summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored override pac summary");
+            assert_eq!(
+                override_summary
+                    .pac()
+                    .expect("override pac counters")
+                    .trajectory,
+                icstudio_spice::PacTrajectory::Pss {
+                    steps_per_period: 1000
+                }
+            );
+            let out = override_summary
+                .sweep()
+                .expect("override pac sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == "out|mag|")
+                .expect("out magnitude signal");
+            for (freq, value) in &out.preview {
+                let omega_tau = 2.0 * std::f64::consts::PI * freq * 2.0e-3;
+                let expected = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+                println!("gui pac-pss-override: f={freq:e} |H|={value} vs analytic {expected}");
+                assert!(
+                    (value - expected).abs() <= BAND,
+                    "override f={freq}: {value} vs analytic {expected}"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pac_pulse_lo_runs_only_on_the_pss_trajectory(cx: &mut TestAppContext) {
+        let (_root, window, content) = pac_pulse_rc_workbench(cx, "simulate-pac-pulse-lo-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the refusal must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: rcpacpulse-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-pac", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pac-input-source-input",
+                "VPROBE",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+
+            // Blank steps (HB trajectory): the pulse LO is refused
+            // by name (the sine-only HB source rule), nothing is
+            // simulated, and the previous readout is kept.
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("pulse LO HB refusal")
+                .to_string();
+            assert!(
+                error.contains("pulse"),
+                "HB must refuse the pulse LO by name: {error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "the refusal must keep the previous readout"
+            );
+
+            // Positive steps (PSS trajectory): the pulse LO is
+            // admitted and the run produces finite k = 0 magnitudes
+            // (the LTI closed form at tau = 1 ms still holds --
+            // asserted finite-and-positive here plus the analytic
+            // band, printed for the record).
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-trajectory-steps-input",
+                "1000",
+            );
+            window.click("simulate-schematic", cx);
+            assert!(
+                window.try_find("inspector-error").is_none(),
+                "PSS trajectory must admit the pulse LO"
+            );
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("pss pulse pac run label")
+                .to_string();
+            assert!(run.starts_with("run: rcpacpulse-pac-"), "{run}");
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored pss pulse pac summary");
+            let counters = summary.pac().expect("pss pulse pac counters");
+            assert_eq!(
+                counters.trajectory,
+                icstudio_spice::PacTrajectory::Pss {
+                    steps_per_period: 1000
+                }
+            );
+            assert_eq!(counters.samples_per_period, 1000);
+            let out = summary
+                .sweep()
+                .expect("pss pulse pac sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == "out|mag|")
+                .expect("out magnitude signal");
+            assert_eq!(out.preview.len(), 3, "all three points previewed");
+            for (freq, value) in &out.preview {
+                assert!(
+                    value.is_finite() && *value > 0.0,
+                    "f={freq}: finite positive k=0 magnitude, got {value}"
+                );
+                let omega_tau = 2.0 * std::f64::consts::PI * freq * 1.0e-3;
+                let expected = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+                println!("gui pac-pulse-pss: f={freq:e} |H|={value} vs analytic {expected}");
+                assert!(
+                    (value - expected).abs() <= 1.0e-3,
+                    "f={freq}: {value} vs analytic {expected}"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_trajectory_steps_invalid_texts_name_errors_and_blank_runs_hb(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) =
+            pac_rc_workbench(cx, "simulate-trajectory-steps-errors-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the failures must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: rcpac-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-pac", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pac-input-source-input",
+                "VPROBE",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+
+            let steps_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_trajectory_steps.clone())
+                .expect("trajectory steps field");
+
+            // Non-integer steps texts (abc, -1): the named parser
+            // error echoes the text, nothing is simulated, and the
+            // previous readout is kept.
+            for text in ["abc", "-1"] {
+                set_input_value(window, cx, &steps_state, text);
+                window.click("simulate-schematic", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("bad trajectory steps error")
+                    .to_string();
+                assert!(
+                    error.contains("simulate PAC trajectory steps")
+                        && error.contains("non-negative integer")
+                        && error.contains(&format!("'{text}'")),
+                    "{text}: {error}"
+                );
+                assert_eq!(
+                    window
+                        .find("inspector-simulate-run")
+                        .value()
+                        .map(|value| value.to_string()),
+                    Some(kept_run.clone()),
+                    "{text}: steps failure must keep the previous readout"
+                );
+            }
+
+            // Below the pure-value floor for H = 1 (4*1+1 = 5): the
+            // GUI pre-check names the computed minimum.
+            set_input_value(window, cx, &steps_state, "4");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("below-floor steps error")
+                .to_string();
+            assert!(
+                error.contains("simulate PAC trajectory steps 4 is below the minimum 5"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "floor failure must keep the previous readout"
+            );
+
+            // Over the 20000 cap: the pure-value pre-check names it.
+            set_input_value(window, cx, &steps_state, "20001");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("over-cap steps error")
+                .to_string();
+            assert!(
+                error.contains("simulate PAC trajectory steps 20001 exceeds the cap 20000"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "cap failure must keep the previous readout"
+            );
+
+            // Definitive clear (blank again) = the HB trajectory:
+            // the same valid fields now simulate successfully with
+            // no trajectory segment in the readout.
+            set_input_value(window, cx, &steps_state, "");
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("hb pac run after clearing steps")
+                .to_string();
+            assert!(run.starts_with("run: rcpac-pac-"), "{run}");
+            assert_ne!(run, kept_run, "the cleared-steps run is the PAC run");
+            let row = window
+                .find("inspector-simulate-pac")
+                .value()
+                .expect("hb pac readout row")
+                .to_string();
+            assert!(
+                !row.contains("trajectory pss"),
+                "blank steps keeps the byte-identical HB readout: {row}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn simulate_pac_blank_and_invalid_fields_name_errors_and_keep_the_readout(
         cx: &mut TestAppContext,
     ) {
@@ -69232,6 +70441,176 @@ mod tests {
                 !counters.input_source.is_empty(),
                 "blank input resolves to a named source: {counters:?}"
             );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pxf_pss_trajectory_first_probe_k0_matches_closed_form(cx: &mut TestAppContext) {
+        let (root, window, content) = pxf_rc_workbench(cx, "simulate-pxf-pss-trajectory-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The ONE shared trajectory-steps field renders under
+            // the Pac chip and under the Pxf chip alike (once --
+            // the shared AC sweep fields' precedent), absent under
+            // every other chip.
+            window.click("inspector-simulate-analysis-pac", cx);
+            assert!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input")
+                    .visible(),
+                "shared steps field visible under PAC"
+            );
+            window.click("inspector-simulate-analysis-pxf", cx);
+            assert!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input")
+                    .visible(),
+                "shared steps field visible under PXF"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input-label")
+                    .value(),
+                Some("trajectory steps")
+            );
+            window.click("inspector-simulate-analysis-ac", cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-trajectory-steps-input")
+                    .is_none(),
+                "no trajectory-steps field under AC"
+            );
+            window.click("inspector-simulate-analysis-pxf", cx);
+
+            // The two-probe fixture's fields (1 ms LO, H = 1, probes
+            // VPROBE,IPROBE, 200 Hz .. 20 kHz at 3 log points).
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pxf-input-sources-input",
+                "VPROBE,IPROBE",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+
+            // Blank steps = HB (legacy run id, no trajectory segment).
+            window.click("simulate-schematic", cx);
+            let hb_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("hb pxf run label")
+                .to_string();
+            assert!(hb_run.starts_with("run: rcpxf-pxf-"), "{hb_run}");
+            let hb_row = window
+                .find("inspector-simulate-pxf")
+                .value()
+                .expect("hb pxf readout row")
+                .to_string();
+            assert!(
+                !hb_row.contains("trajectory pss"),
+                "HB readout is byte-identical (no trajectory segment): {hb_row}"
+            );
+
+            // Positive steps = PSS trajectory shared by every probe
+            // column: different run id, trajectory segment, and the
+            // first-probe (VPROBE) k = 0 preview still follows the
+            // RC lowpass closed form at tau = 1 ms (LTI circuit --
+            // the PAC PSS test's derivation; band 1e-3).
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-trajectory-steps-input",
+                "1000",
+            );
+            window.click("simulate-schematic", cx);
+            let pss_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("pss pxf run label")
+                .to_string();
+            assert_ne!(pss_run, hb_run, "PSS steps must change the run identity");
+            let pss_row = window
+                .find("inspector-simulate-pxf")
+                .value()
+                .expect("pss pxf readout row")
+                .to_string();
+            assert!(
+                pss_row.contains(", trajectory pss steps 1000, phase "),
+                "{pss_row}"
+            );
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Console params: `pxfSteps` only under PXF with a
+            // non-blank steps text (the PAC arm's rule); the HB
+            // entry carries no such key and no `--pxf-steps` token.
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert!(
+                entries[0].params.get("pxfSteps").is_none(),
+                "blank steps records no pxfSteps key: {:?}",
+                entries[0].params
+            );
+            assert_eq!(
+                entries[1]
+                    .params
+                    .get("pxfSteps")
+                    .and_then(JsonValue::as_str),
+                Some("1000")
+            );
+            let argv = crate::console_log::entry_argv(&entries[1]).expect("pss pxf argv");
+            let steps_at = argv
+                .iter()
+                .position(|token| token == "--pxf-steps")
+                .expect("recorded argv carries --pxf-steps");
+            assert_eq!(argv[steps_at + 1], "1000", "{argv:?}");
+            let hb_argv = crate::console_log::entry_argv(&entries[0]).expect("hb pxf argv");
+            assert!(
+                !hb_argv.iter().any(|token| token == "--pxf-steps"),
+                "legacy HB argv is byte-identical (no steps token): {hb_argv:?}"
+            );
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored pss pxf summary");
+            let counters = summary.pxf().expect("pss pxf counters");
+            assert_eq!(
+                counters.trajectory,
+                icstudio_spice::PacTrajectory::Pss {
+                    steps_per_period: 1000
+                }
+            );
+            assert_eq!(counters.samples_per_period, 1000);
+            assert_eq!(
+                counters.input_sources,
+                vec!["V_VPROBE".to_string(), "I_IPROBE".to_string()]
+            );
+            const BAND: f64 = 1.0e-3;
+            let out = summary
+                .sweep()
+                .expect("pss pxf sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == "out|mag|")
+                .expect("first-probe out magnitude signal");
+            assert_eq!(out.preview.len(), 3, "all three points previewed");
+            for (freq, value) in &out.preview {
+                let omega_tau = 2.0 * std::f64::consts::PI * freq * 1.0e-3;
+                let expected = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+                println!("gui pxf-pss-rc: f={freq:e} |H|={value} vs analytic {expected}");
+                assert!(
+                    (value - expected).abs() <= BAND,
+                    "f={freq}: {value} vs analytic {expected}"
+                );
+            }
         })
         .unwrap();
     }
@@ -79362,6 +80741,9 @@ mod tests {
                 start_frequency: 200.0,
                 stop_frequency: 20000.0,
                 points: 3,
+                // Experiments are HB-trajectory only: the analysis
+                // mapping carries the HB selection verbatim.
+                trajectory_steps: 0,
             }
         );
         // Descriptor append: absent byte-identical; present appends
@@ -79664,6 +81046,9 @@ mod tests {
                 start_frequency: 200.0,
                 stop_frequency: 20000.0,
                 points: 3,
+                // HB-trajectory only, exactly like the PAC mapping
+                // above.
+                trajectory_steps: 0,
             }
         );
         // Descriptor append: absent byte-identical; present appends
