@@ -977,58 +977,50 @@ impl McpServer {
     /// when positive; HB-only experiments run at the same defaults
     /// (MOSFET flicker included).
     ///
-    /// Schematic-branch `pac`/`pxf`/`pnoise`-referral input-source
-    /// resolution: on the
-    /// plain stored-schematic branch only (below), a non-empty
-    /// `inputSource` (after trim), each `inputSources` entry, and
-    /// a pnoise referral probe (`Analysis::Pnoise` `input_source`
-    /// when `Some`, which by construction is already the
-    /// trim-checked non-blank name) are
-    /// resolved against the bound circuit's independent-source
-    /// element names before the request is built, exactly as the
-    /// CLI `simulate` pac/pxf arms resolve each typed name through
+    /// Typed source-name resolution (shared with the
+    /// `experiment.*` arms' [`resolve_bound_supply_source`]): on
+    /// the plain stored-schematic branch and on the
+    /// `parameters`-override branch, every caller-named source
+    /// field -- a DC sweep's `source`, a non-empty `inputSource`
+    /// (after trim) for `pac`/`noise`, each `inputSources` entry
+    /// for `pxf`, and a pnoise referral probe (`Analysis::Pnoise`
+    /// `input_source` when `Some`, which by construction is
+    /// already the trim-checked non-blank name) -- is resolved
+    /// against the bound circuit's independent-source element
+    /// names before the request runs, exactly as the CLI
+    /// `simulate` pac/pxf arms resolve each typed name through
     /// `source_circuit`/`resolve_independent_source`
-    /// (`icstudio-cli` `lib.rs`, pac/pxf arms): an exact bound name
-    /// wins verbatim, else the unique bound match under the MCP
-    /// experiment match predicate (see
-    /// [`resolve_schematic_input_source`], sharing
-    /// [`resolve_bound_supply_source`]'s candidate rule) resolves
-    /// to that bound name, so a typed schematic instance name
-    /// (`APROBE`) and its flattened bound name (`V_APROBE`) build
-    /// the identical resolved analysis and therefore the same run
-    /// id. An ambiguous instance-path match is a named `-32001`
+    /// (`icstudio-cli` `lib.rs`, pac/pxf arms) (see
+    /// [`resolve_schematic_input_source`] /
+    /// [`resolve_analysis_source_names`], sharing
+    /// [`resolve_bound_supply_source`]'s candidate rule and
+    /// decision): an exact bound name wins verbatim, else the
+    /// unique bound match resolves to that bound name, so a typed
+    /// schematic instance name (`APROBE`) and its flattened bound
+    /// name (`V_APROBE`) build the identical resolved analysis
+    /// and therefore the same run id, on either branch. An
+    /// ambiguous instance-path match is a named `-32001`
     /// (`ambiguous independent source '<name>'; matches: ...`,
     /// the CLI wording) before anything runs. A name with no
     /// match passes through verbatim instead of being pre-refused
-    /// here: this preserves the MCP simulate arm's existing
-    /// surface, where a truly unknown name reaches the core and
-    /// surfaces its named runtime `unknown independent source
-    /// '<name>'` refusal (`-32001`), following the MCP experiment
-    /// precedent (`bound_experiment_analysis`: unresolved names
-    /// pass through verbatim) rather than the CLI simulate arm's
+    /// here: a truly unknown name reaches the core and surfaces
+    /// its named runtime `unknown independent source '<name>'`
+    /// refusal (`-32001`), rather than the CLI simulate arm's
     /// pre-refusal with an available list. An empty or
     /// whitespace-only `pac` `inputSource` skips resolution
     /// entirely and keeps the core first-source default, and
     /// duplicate entries (including duplicates created by
     /// resolution) pass through to the core's named duplicate
-    /// refusal. A pnoise referral probe follows the same
-    /// typed-resolution path (the shared
-    /// [`resolve_schematic_input_source`] helper): a typed
-    /// schematic instance name resolves to its bound name before
-    /// the builder, so typed and flattened spellings build the
-    /// identical resolved analysis and run id; an absent/blank
-    /// pnoise `inputSource` is already `None` (referral off) at
-    /// parse time, so it never reaches resolution and never
-    /// selects a default probe. The `netlist` and
-    /// `parameters`-override branches
-    /// are unchanged by this resolution: their names are already
-    /// bound-form (deck element names on the netlist branch, and
-    /// flattened bound names from the overridden schematic on the
-    /// parameters branch), so they keep consuming the analysis
-    /// value as built above. If the bound circuit cannot be
-    /// loaded for resolution, the typed names likewise pass
-    /// through verbatim and the shared schematic entry surfaces
-    /// its original named error unchanged.
+    /// refusal. An absent/blank pnoise `inputSource` is already
+    /// `None` (referral off) at parse time, so it never reaches
+    /// resolution and never selects a default probe. The
+    /// `netlist` branch alone is unchanged by this resolution:
+    /// its names are the deck's own bound-form element names, so
+    /// it keeps consuming the analysis value as built above. If
+    /// the bound circuit cannot be loaded for resolution on the
+    /// plain branch, the typed names likewise pass through
+    /// verbatim and the shared schematic entry surfaces its
+    /// original named error unchanged.
     ///
     /// The optional `parameters` object (parameter name to string value)
     /// overrides schematic parameters for this run only, mirroring the CLI
@@ -2256,6 +2248,34 @@ impl McpServer {
             let Some(top_circuit) = flattened.circuits().get(flattened.top()) else {
                 return error_response(id, -32001, "netlist top circuit is missing");
             };
+            // Typed-name resolution, exactly as on the plain
+            // schematic branch below: every caller-named source
+            // field of the analysis (DC `source`, PAC/PXF probes,
+            // a PNoise referral probe, Noise `inputSource`)
+            // resolves against the flattened circuit's
+            // independent-source instance names through the shared
+            // helper, so a typed schematic instance name and its
+            // flattened bound name build the identical analysis
+            // (and run id) on either branch. An ambiguous name is
+            // the named `-32001` pre-refusal; an unmatched name
+            // passes through verbatim to the core refusal below.
+            let mut analysis = analysis;
+            if analysis_has_typed_source(&analysis) {
+                let bound_names: Vec<String> = top_circuit
+                    .instances()
+                    .iter()
+                    .filter(|(_, instance)| {
+                        matches!(
+                            instance.kind,
+                            DeviceKind::VoltageSource | DeviceKind::CurrentSource
+                        )
+                    })
+                    .map(|(instance_name, _)| instance_name.clone())
+                    .collect();
+                if let Err(message) = resolve_analysis_source_names(&mut analysis, &bound_names) {
+                    return error_response(id, -32001, &message);
+                }
+            }
             for instance in top_circuit.instances().values() {
                 if instance.kind != DeviceKind::Mosfet {
                     continue;
@@ -2320,40 +2340,21 @@ impl McpServer {
         // branches above already consumed the same `analysis` value
         // through the shared wrapper, as for `pss`.
         //
-        // Only this schematic branch resolves `pac`/`pxf` input
-        // sources and a pnoise referral probe against the bound
-        // circuit before building (see
-        // the tool docs above): the bound names are the loaded
-        // circuit's independent-source element names -- the same
-        // set the core `resolve_pac_input_source` /
-        // `resolve_pxf_input_sources` compare against -- loaded
-        // with this call's binding/model packages and validation
-        // package, exactly as the shared entry loads it. A load
-        // failure leaves the names verbatim (`None`) so the shared
-        // entry below surfaces its original named error; an
-        // ambiguous match is the one new pre-refusal (`-32001`).
-        let bound_source_names = match &analysis {
-            Analysis::Pac { input_source, .. } if !input_source.trim().is_empty() => {
-                load_circuit_with_device_package(
-                    active,
-                    &name,
-                    &binding_package_name,
-                    &model_package_name,
-                    Some(&structural_package),
-                )
-                .ok()
-                .map(|circuit| bound_independent_source_names(&circuit))
-            }
-            // The pnoise referral probe follows the same
-            // typed-resolution path as `pac` (shared helper
-            // below): `Some` here is already the trim-checked
-            // non-blank name (absent/blank mapped to `None`,
-            // referral off, at parse time), so only the `Some`
-            // case loads the bound circuit.
-            Analysis::Pnoise {
-                input_source: Some(source),
-                ..
-            } if !source.trim().is_empty() => load_circuit_with_device_package(
+        // Only this schematic branch (and the `parameters` branch
+        // above) resolves caller-named sources against the bound
+        // circuit before building (see the tool docs above): a DC
+        // sweep's `source`, `pac`/`pxf` input sources, a pnoise
+        // referral probe, and a noise `inputSource`. The bound
+        // names are the loaded circuit's independent-source
+        // element names -- the same set the core comparisons
+        // match against -- loaded with this call's
+        // binding/model packages and validation package, exactly
+        // as the shared entry loads it. A load failure leaves the
+        // names verbatim (`None`) so the shared entry below
+        // surfaces its original named error; an ambiguous match
+        // is the one new pre-refusal (`-32001`).
+        let bound_source_names = if analysis_has_typed_source(&analysis) {
+            load_circuit_with_device_package(
                 active,
                 &name,
                 &binding_package_name,
@@ -2361,48 +2362,15 @@ impl McpServer {
                 Some(&structural_package),
             )
             .ok()
-            .map(|circuit| bound_independent_source_names(&circuit)),
-            Analysis::Pxf { .. } => load_circuit_with_device_package(
-                active,
-                &name,
-                &binding_package_name,
-                &model_package_name,
-                Some(&structural_package),
-            )
-            .ok()
-            .map(|circuit| bound_independent_source_names(&circuit)),
-            _ => None,
+            .map(|circuit| bound_independent_source_names(&circuit))
+        } else {
+            None
         };
         let mut analysis = analysis;
-        if let Some(bound_names) = &bound_source_names {
-            match &mut analysis {
-                Analysis::Pac { input_source, .. } if !input_source.trim().is_empty() => {
-                    match resolve_schematic_input_source(bound_names, input_source) {
-                        Ok(resolved) => *input_source = resolved,
-                        Err(message) => return error_response(id, -32001, &message),
-                    }
-                }
-                Analysis::Pnoise {
-                    input_source: Some(source),
-                    ..
-                } if !source.trim().is_empty() => {
-                    match resolve_schematic_input_source(bound_names, source) {
-                        Ok(resolved) => *source = resolved,
-                        Err(message) => return error_response(id, -32001, &message),
-                    }
-                }
-                Analysis::Pxf { input_sources, .. } => {
-                    let mut resolved_sources = Vec::with_capacity(input_sources.len());
-                    for requested in input_sources.iter() {
-                        match resolve_schematic_input_source(bound_names, requested) {
-                            Ok(resolved) => resolved_sources.push(resolved),
-                            Err(message) => return error_response(id, -32001, &message),
-                        }
-                    }
-                    *input_sources = resolved_sources;
-                }
-                _ => {}
-            }
+        if let Some(bound_names) = &bound_source_names
+            && let Err(message) = resolve_analysis_source_names(&mut analysis, bound_names)
+        {
+            return error_response(id, -32001, &message);
         }
         let request = match analysis {
             Analysis::PssAutonomous {
@@ -2696,8 +2664,10 @@ impl McpServer {
     /// in every measure and persisted re-run through the spice supply
     /// entry point; the supplied name addresses a schematic instance
     /// and is resolved to its flattened bound name before the call
-    /// ([`resolve_bound_supply_source`]), with unresolved names
-    /// passed through so the spice refusal surfaces as-is. Absent,
+    /// ([`resolve_bound_supply_source`]), with unmatched names
+    /// passed through so the spice refusal surfaces as-is and an
+    /// ambiguous name refused by name at the tool level (`-32001`,
+    /// the shared resolution error). Absent,
     /// every run is byte-identical legacy. Per value, the
     /// measure closure mirrors the CLI exactly: overridden copy via
     /// [`Schematic::with_overridden_parameters`], flattened over the
@@ -3030,17 +3000,23 @@ impl McpServer {
                 // The caller's supply name addresses a schematic
                 // instance; resolve it to the flattened bound element
                 // name the spice entry point matches on (see
-                // `resolve_bound_supply_source`). Unresolved names pass
-                // through verbatim so spice's named refusal surfaces.
-                let bound_supply_source: Option<String> =
-                    corner.supply_source.as_ref().map(|source| {
-                        resolve_bound_supply_source(top_circuit.instances().keys(), source)
-                    });
+                // `resolve_bound_supply_source`). Unmatched names pass
+                // through verbatim so spice's named refusal surfaces;
+                // an ambiguous name is the shared named resolution
+                // error, promoted to the tool-level `-32001` below.
+                let bound_supply_source: Option<String> = match corner.supply_source.as_ref() {
+                    Some(source) => Some(resolve_bound_supply_source(
+                        top_circuit.instances().keys(),
+                        source,
+                    )?),
+                    None => None,
+                };
                 // A DC quad's caller-named source resolves to the
                 // flattened bound element name per evaluation (see
                 // `bound_experiment_analysis`); any other analysis is
                 // unchanged.
-                let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys());
+                let analysis =
+                    bound_experiment_analysis(&analysis, top_circuit.instances().keys())?;
                 for instance in top_circuit.instances().values() {
                     if instance.kind != DeviceKind::Mosfet {
                         continue;
@@ -3144,6 +3120,19 @@ impl McpServer {
             });
             outcome.map(|(voltage, _)| voltage)
         });
+        // An ambiguous typed source name is a request-level
+        // resolution refusal, not a per-corner failure: promote it
+        // to the tool-level `-32001` the `simulate` arms return
+        // (before any history line is recorded), exactly as the
+        // shared helper names it. Every other per-corner error
+        // keeps its slot below.
+        if let Some(message) = results
+            .iter()
+            .filter_map(|(_, result)| result.as_ref().err())
+            .find(|error| is_ambiguous_source_error(error))
+        {
+            return error_response(id, -32001, message);
+        }
         let successful: Vec<f64> = results
             .iter()
             .filter_map(|(_, result)| result.as_ref().ok().copied())
@@ -3396,8 +3385,10 @@ impl McpServer {
     /// byte-identical output included) and this call's supply pair
     /// (the supplied name addresses a schematic instance and is resolved
     /// to its flattened bound name before the call, see
-    /// [`resolve_bound_supply_source`], with unresolved names passed
-    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// [`resolve_bound_supply_source`], with unmatched names passed
+    /// through so the spice refusal surfaces as-is and an ambiguous
+    /// name refused by name at the tool level (`-32001`, the shared
+    /// resolution error); `None`/0.0 when
     /// absent -- exactly the legacy behaviour and run identity), and
     /// node-voltage extraction with
     /// per-sample errors naming the measure node and the available
@@ -3709,16 +3700,23 @@ impl McpServer {
                 // The caller's supply name addresses a schematic
                 // instance; resolve it to the flattened bound element
                 // name the spice entry point matches on (see
-                // `resolve_bound_supply_source`). Unresolved names pass
-                // through verbatim so spice's named refusal surfaces.
-                let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
-                    resolve_bound_supply_source(top_circuit.instances().keys(), source)
-                });
+                // `resolve_bound_supply_source`). Unmatched names pass
+                // through verbatim so spice's named refusal surfaces;
+                // an ambiguous name is the shared named resolution
+                // error (promoted to `-32001` by this arm).
+                let bound_supply_source: Option<String> = match supply.as_ref() {
+                    Some((source, _)) => Some(resolve_bound_supply_source(
+                        top_circuit.instances().keys(),
+                        source,
+                    )?),
+                    None => None,
+                };
                 // A DC quad's caller-named source resolves to the
                 // flattened bound element name per evaluation (see
                 // `bound_experiment_analysis`); any other analysis is
                 // unchanged.
-                let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys());
+                let analysis =
+                    bound_experiment_analysis(&analysis, top_circuit.instances().keys())?;
                 for instance in top_circuit.instances().values() {
                     if instance.kind != DeviceKind::Mosfet {
                         continue;
@@ -3822,6 +3820,16 @@ impl McpServer {
                 result,
                 persisted_run,
             });
+        }
+        // An ambiguous typed source name is a request-level
+        // resolution refusal, not a per-sample failure: promote it
+        // to the tool-level `-32001` (see `experiment.corners`).
+        if let Some(message) = results
+            .iter()
+            .filter_map(|sample| sample.result.as_ref().err())
+            .find(|error| is_ambiguous_source_error(error))
+        {
+            return error_response(id, -32001, message);
         }
         let successful: Vec<f64> = results
             .iter()
@@ -4067,8 +4075,10 @@ impl McpServer {
     /// byte-identical output included) and this call's supply pair
     /// (the supplied name addresses a schematic instance and is resolved
     /// to its flattened bound name before the call, see
-    /// [`resolve_bound_supply_source`], with unresolved names passed
-    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// [`resolve_bound_supply_source`], with unmatched names passed
+    /// through so the spice refusal surfaces as-is and an ambiguous
+    /// name refused by name at the tool level (`-32001`, the shared
+    /// resolution error); `None`/0.0 when
     /// absent -- exactly the legacy behaviour and run identity), and
     /// node-voltage extraction with
     /// per-draw errors naming the measure node and the available nodes.
@@ -4413,16 +4423,23 @@ impl McpServer {
                 // The caller's supply name addresses a schematic
                 // instance; resolve it to the flattened bound element
                 // name the spice entry point matches on (see
-                // `resolve_bound_supply_source`). Unresolved names pass
-                // through verbatim so spice's named refusal surfaces.
-                let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
-                    resolve_bound_supply_source(top_circuit.instances().keys(), source)
-                });
+                // `resolve_bound_supply_source`). Unmatched names pass
+                // through verbatim so spice's named refusal surfaces;
+                // an ambiguous name is the shared named resolution
+                // error (promoted to `-32001` by this arm).
+                let bound_supply_source: Option<String> = match supply.as_ref() {
+                    Some((source, _)) => Some(resolve_bound_supply_source(
+                        top_circuit.instances().keys(),
+                        source,
+                    )?),
+                    None => None,
+                };
                 // A DC quad's caller-named source resolves to the
                 // flattened bound element name per evaluation (see
                 // `bound_experiment_analysis`); any other analysis is
                 // unchanged.
-                let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys());
+                let analysis =
+                    bound_experiment_analysis(&analysis, top_circuit.instances().keys())?;
                 for instance in top_circuit.instances().values() {
                     if instance.kind != DeviceKind::Mosfet {
                         continue;
@@ -4515,6 +4532,11 @@ impl McpServer {
         // the counts and only printed when `persist` is true.
         let mut passing = 0usize;
         let mut failed_measures = 0usize;
+        // The first ambiguous-source resolution error, if any sample
+        // hits one: promoted to the tool-level `-32001` after the
+        // loop (see `experiment.corners`), since this arm otherwise
+        // discards per-sample error strings.
+        let mut ambiguous_source: Option<String> = None;
         let mut persisted_runs: Vec<Option<String>> = Vec::with_capacity(draws.len());
         for draw in &draws {
             // Drawn values are absolute base units: the `{}` Display text
@@ -4532,11 +4554,17 @@ impl McpServer {
                         failed_measures += 1;
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     persisted_runs.push(None);
                     failed_measures += 1;
+                    if ambiguous_source.is_none() && is_ambiguous_source_error(&error) {
+                        ambiguous_source = Some(error);
+                    }
                 }
             }
+        }
+        if let Some(message) = ambiguous_source {
+            return error_response(id, -32001, &message);
         }
         let outcome = experiment_yield_outcome(passing, draws.len());
         let body = experiment_yield_json(
@@ -4775,8 +4803,10 @@ impl McpServer {
     /// byte-identical output included) and this call's supply pair
     /// (the supplied name addresses a schematic instance and is resolved
     /// to its flattened bound name before the call, see
-    /// [`resolve_bound_supply_source`], with unresolved names passed
-    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// [`resolve_bound_supply_source`], with unmatched names passed
+    /// through so the spice refusal surfaces as-is and an ambiguous
+    /// name refused by name at the tool level (`-32001`, the shared
+    /// resolution error); `None`/0.0 when
     /// absent -- exactly the legacy behaviour and run identity), and
     /// node-voltage extraction. A present supply pair overrides the
     /// named voltage source's DC value in every objective evaluation
@@ -5147,16 +5177,22 @@ impl McpServer {
             // The caller's supply name addresses a schematic
             // instance; resolve it to the flattened bound element
             // name the spice entry point matches on (see
-            // `resolve_bound_supply_source`). Unresolved names pass
-            // through verbatim so spice's named refusal surfaces.
-            let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
-                resolve_bound_supply_source(top_circuit.instances().keys(), source)
-            });
+            // `resolve_bound_supply_source`). Unmatched names pass
+            // through verbatim so spice's named refusal surfaces; an
+            // ambiguous name is the shared named resolution error
+            // (promoted to `-32001` by this arm).
+            let bound_supply_source: Option<String> = match supply.as_ref() {
+                Some((source, _)) => Some(resolve_bound_supply_source(
+                    top_circuit.instances().keys(),
+                    source,
+                )?),
+                None => None,
+            };
             // A DC quad's caller-named source resolves to the
             // flattened bound element name per evaluation (see
             // `bound_experiment_analysis`); any other analysis is
             // unchanged.
-            let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys());
+            let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys())?;
             for instance in top_circuit.instances().values() {
                 if instance.kind != DeviceKind::Mosfet {
                     continue;
@@ -5229,6 +5265,20 @@ impl McpServer {
                 step_scale: defaults.step_scale,
             },
         );
+        // An ambiguous typed source name is a request-level
+        // resolution refusal, not an optimization outcome: when
+        // the run failed (`NaN` objective), re-probe the measure
+        // once -- an ambiguous name fails at resolution before any
+        // simulation, so the probe costs a flatten only -- and
+        // promote that one error to the tool-level `-32001` (see
+        // `experiment.corners`). Every other failure keeps the
+        // structured `NaN` outcome below.
+        if !result.objective.is_finite()
+            && let Err(error) = measure_candidate(&result.parameters, false)
+            && is_ambiguous_source_error(&error)
+        {
+            return error_response(id, -32001, &error);
+        }
         // A failed run reports a `NaN` objective and still succeeds as a
         // structured result (see the method docs): the JSON carries the
         // outcome.
@@ -5488,8 +5538,10 @@ impl McpServer {
     /// byte-identical output included) and this call's supply pair
     /// (the supplied name addresses a schematic instance and is resolved
     /// to its flattened bound name before the call, see
-    /// [`resolve_bound_supply_source`], with unresolved names passed
-    /// through so the spice refusal surfaces as-is; `None`/0.0 when
+    /// [`resolve_bound_supply_source`], with unmatched names passed
+    /// through so the spice refusal surfaces as-is and an ambiguous
+    /// name refused by name at the tool level (`-32001`, the shared
+    /// resolution error); `None`/0.0 when
     /// absent -- exactly the legacy behaviour and run identity), and
     /// node-voltage extraction. A present supply pair overrides the
     /// named voltage source's DC value in every evaluation (nominal,
@@ -5853,16 +5905,22 @@ impl McpServer {
             // The caller's supply name addresses a schematic
             // instance; resolve it to the flattened bound element
             // name the spice entry point matches on (see
-            // `resolve_bound_supply_source`). Unresolved names pass
-            // through verbatim so spice's named refusal surfaces.
-            let bound_supply_source: Option<String> = supply.as_ref().map(|(source, _)| {
-                resolve_bound_supply_source(top_circuit.instances().keys(), source)
-            });
+            // `resolve_bound_supply_source`). Unmatched names pass
+            // through verbatim so spice's named refusal surfaces; an
+            // ambiguous name is the shared named resolution error
+            // (promoted to `-32001` by this arm).
+            let bound_supply_source: Option<String> = match supply.as_ref() {
+                Some((source, _)) => Some(resolve_bound_supply_source(
+                    top_circuit.instances().keys(),
+                    source,
+                )?),
+                None => None,
+            };
             // A DC quad's caller-named source resolves to the
             // flattened bound element name per evaluation (see
             // `bound_experiment_analysis`); any other analysis is
             // unchanged.
-            let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys());
+            let analysis = bound_experiment_analysis(&analysis, top_circuit.instances().keys())?;
             for instance in top_circuit.instances().values() {
                 if instance.kind != DeviceKind::Mosfet {
                     continue;
@@ -7887,8 +7945,8 @@ fn optional_supply(object: &JsonValue) -> Result<Option<(String, f64)>, String> 
     }
 }
 
-/// Resolves a caller-supplied `supplySource` to the bound element
-/// name the spice supply entry point matches on. Callers name the
+/// Resolves a caller-supplied source name to the bound element
+/// name the spice entry point matches on. Callers name the
 /// schematic instance (for example `VDD`, or a nested path such as
 /// `X1/VDD`), while a flattened schematic netlist binds primitive
 /// instances as `{designator}_{encoded instance path}` (so that
@@ -7896,32 +7954,44 @@ fn optional_supply(object: &JsonValue) -> Result<Option<(String, f64)>, String> 
 /// directly. Resolution, against the flattened top circuit's
 /// instance names: an exact match wins; otherwise the unique name
 /// equal to `V_<source>` or ending in `_<source>`/`/<source>` is the
-/// bound name. Anything else (no match, or an ambiguous suffix) is
-/// returned unresolved, so the spice entry point's own named refusal
-/// for the supplied name surfaces as-is.
+/// bound name. An ambiguous suffix is a named error
+/// (`ambiguous independent source '<source>'; matches: ...`, the
+/// CLI wording shared with [`resolve_schematic_input_source`]):
+/// call sites surface it as `-32001` before anything runs. A name
+/// with no match passes through verbatim, so the spice entry
+/// point's own named refusal for the supplied name surfaces as-is.
 fn resolve_bound_supply_source<'a>(
     instance_names: impl Iterator<Item = &'a String>,
     source: &str,
-) -> String {
+) -> Result<String, String> {
     let (exact, candidates) = bound_source_match(instance_names, source);
     if exact {
-        return source.to_string();
+        return Ok(source.to_string());
     }
     match candidates.as_slice() {
-        [only] => (*only).clone(),
-        _ => source.to_string(),
+        [only] => Ok((*only).clone()),
+        [] => Ok(source.to_string()),
+        many => Err(format!(
+            "ambiguous independent source '{source}'; matches: {}",
+            bounded_names(
+                &many
+                    .iter()
+                    .map(|name| (*name).clone())
+                    .collect::<Vec<String>>()
+            )
+        )),
     }
 }
 
 /// The candidate rule shared by [`resolve_bound_supply_source`]
-/// (the MCP experiment supply/DC/PAC resolution) and
+/// (the MCP experiment supply/DC/PAC/Noise resolution) and
 /// [`resolve_schematic_input_source`] (the `simulate`
-/// schematic-branch PAC/PXF resolution): reports whether `source`
+/// schematic-branch resolution): reports whether `source`
 /// itself is among `names` (an exact bound name), plus every name
 /// equal to `V_<source>` or ending in `_<source>`/`/<source>`.
-/// Callers decide what a non-unique candidate list means; this
-/// helper only collects it, preserving the experiment helper's
-/// exact/no-match behaviour above.
+/// This helper only collects the candidate list; the shared
+/// exact/unique/unmatched/ambiguous decision lives in
+/// [`resolve_bound_supply_source`].
 fn bound_source_match<'a>(
     instance_names: impl Iterator<Item = &'a String>,
     source: &str,
@@ -7945,7 +8015,7 @@ fn bound_source_match<'a>(
 
 /// The bound independent-source element names of a loaded
 /// circuit, in element order: the voltage- and current-source
-/// names the core PAC/PXF resolution compares against.
+/// names the core source resolution compares against.
 fn bound_independent_source_names(circuit: &Circuit) -> Vec<String> {
     circuit
         .elements()
@@ -7959,42 +8029,97 @@ fn bound_independent_source_names(circuit: &Circuit) -> Vec<String> {
         .collect()
 }
 
-/// Resolves one caller-typed `simulate` schematic-branch PAC/PXF
-/// input source against the bound circuit's independent-source
-/// names (see the `simulate` tool docs): an exact bound name
-/// wins verbatim; else the unique candidate under the shared
-/// [`bound_source_match`] rule resolves to that bound name. An
-/// ambiguous candidate list is a named error (`-32001` at the
-/// call site) in the CLI wording
-/// `ambiguous independent source '<source>'; matches: ...`
-/// (the `resolve_independent_source` wording in `icstudio-cli`):
-/// the MCP experiment helper above cannot report this case --
-/// it returns both ambiguous and unmatched names verbatim -- so
-/// this simulate-branch helper separates them, while unmatched
-/// names still pass through verbatim here and surface the
-/// core's named `unknown independent source '<source>'` runtime
-/// refusal, preserving the MCP simulate arms' existing unknown
-/// surface (the experiment precedent in
-/// `bound_experiment_analysis`, not the CLI simulate arm's
-/// pre-refusal with an available list).
+/// Resolves one caller-typed `simulate` source name against the
+/// bound circuit's independent-source names (see the `simulate`
+/// tool docs). This is the same decision
+/// [`resolve_bound_supply_source`] makes for the experiment arms
+/// -- exact wins verbatim, the unique candidate resolves, an
+/// ambiguous candidate list is the named `-32001` error in the
+/// CLI wording, and an unmatched name passes through verbatim to
+/// the core's named `unknown independent source '<source>'`
+/// runtime refusal -- shared verbatim so the `simulate` and
+/// `experiment.*` surfaces cannot drift apart again.
 fn resolve_schematic_input_source(bound_names: &[String], source: &str) -> Result<String, String> {
-    let (exact, candidates) = bound_source_match(bound_names.iter(), source);
-    if exact {
-        return Ok(source.to_string());
+    resolve_bound_supply_source(bound_names.iter(), source)
+}
+
+/// Whether `message` is the ambiguous-source resolution error
+/// minted by [`resolve_bound_supply_source`] above (the one
+/// wording both resolution helpers share). The experiment arms
+/// whose evaluations keep per-evaluation error slots use this to
+/// promote that one resolution refusal to the tool-level
+/// `-32001` the `simulate` arms already return, while every
+/// other per-evaluation error keeps its existing slot.
+fn is_ambiguous_source_error(message: &str) -> bool {
+    message.starts_with("ambiguous independent source '")
+}
+
+/// Whether `analysis` carries a caller-named source field that
+/// typed-name resolution applies to (see
+/// [`resolve_analysis_source_names`]): a DC sweep's `source`, a
+/// PAC probe, every PXF probe, a PNoise referral probe, and a
+/// Noise input source. Blank PAC/PNoise/Noise names select the
+/// core defaults (or referral off) and need no bound circuit.
+fn analysis_has_typed_source(analysis: &Analysis) -> bool {
+    match analysis {
+        Analysis::Dc { source, .. } => !source.trim().is_empty(),
+        Analysis::Pac { input_source, .. } => !input_source.trim().is_empty(),
+        Analysis::Pxf { .. } => true,
+        Analysis::Pnoise {
+            input_source: Some(source),
+            ..
+        } => !source.trim().is_empty(),
+        Analysis::Noise {
+            input_source: Some(source),
+            ..
+        } => !source.trim().is_empty(),
+        _ => false,
     }
-    match candidates.as_slice() {
-        [only] => Ok((*only).clone()),
-        [] => Ok(source.to_string()),
-        many => Err(format!(
-            "ambiguous independent source '{source}'; matches: {}",
-            bounded_names(
-                &many
-                    .iter()
-                    .map(|name| (*name).clone())
-                    .collect::<Vec<String>>()
-            )
-        )),
+}
+
+/// Resolves every caller-named source field of `analysis`
+/// against `bound_names` in place, through the shared
+/// [`resolve_schematic_input_source`] helper: a DC sweep's
+/// `source`, a non-blank PAC `input_source`, each PXF probe in
+/// list order (duplicates preserved, exactly as typed), a
+/// non-blank PNoise referral probe, and a non-blank Noise
+/// `input_source`. Blank PAC/PNoise/Noise names are left
+/// untouched (core defaults / referral off); an ambiguous name
+/// is the shared named error, which call sites surface as
+/// `-32001` before anything runs.
+fn resolve_analysis_source_names(
+    analysis: &mut Analysis,
+    bound_names: &[String],
+) -> Result<(), String> {
+    match analysis {
+        Analysis::Dc { source, .. } => {
+            *source = resolve_schematic_input_source(bound_names, source)?;
+        }
+        Analysis::Pac { input_source, .. } if !input_source.trim().is_empty() => {
+            *input_source = resolve_schematic_input_source(bound_names, input_source)?;
+        }
+        Analysis::Pxf { input_sources, .. } => {
+            let mut resolved_sources = Vec::with_capacity(input_sources.len());
+            for requested in input_sources.iter() {
+                resolved_sources.push(resolve_schematic_input_source(bound_names, requested)?);
+            }
+            *input_sources = resolved_sources;
+        }
+        Analysis::Pnoise {
+            input_source: Some(source),
+            ..
+        } if !source.trim().is_empty() => {
+            *source = resolve_schematic_input_source(bound_names, source)?;
+        }
+        Analysis::Noise {
+            input_source: Some(source),
+            ..
+        } if !source.trim().is_empty() => {
+            *source = resolve_schematic_input_source(bound_names, source)?;
+        }
+        _ => {}
     }
+    Ok(())
 }
 
 /// Appends `,"supplySource":"<name>","supplyVolts":<value>` as the
@@ -9984,13 +10109,15 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
 /// validated experiment paths refuse a blank probe at `-32602`
 /// before this point, per the landed validator split). Any other
 /// analysis is returned cloned unchanged, byte-identical.
-/// Unresolved names pass through verbatim so spice's named
-/// unknown-source refusal surfaces as-is in the arm's measure error
-/// surface.
+/// An ambiguous name is the shared named resolution error from
+/// [`resolve_bound_supply_source`] -- the same `-32001` wording the
+/// `simulate` arms return -- propagated to the caller; unmatched
+/// names pass through verbatim so spice's named unknown-source
+/// refusal surfaces as-is in the arm's measure error surface.
 fn bound_experiment_analysis<'a>(
     analysis: &Analysis,
     instance_names: impl Iterator<Item = &'a String>,
-) -> Analysis {
+) -> Result<Analysis, String> {
     // Collected once so the PXF arm can resolve every probe name
     // against the same instance list (the DC/PAC arms resolve their
     // single name against it identically).
@@ -10001,12 +10128,12 @@ fn bound_experiment_analysis<'a>(
             start,
             stop,
             step,
-        } => Analysis::Dc {
-            source: resolve_bound_supply_source(instance_names.iter().copied(), source),
+        } => Ok(Analysis::Dc {
+            source: resolve_bound_supply_source(instance_names.iter().copied(), source)?,
             start: *start,
             stop: *stop,
             step: *step,
-        },
+        }),
         Analysis::Pac {
             period,
             harmonics,
@@ -10015,19 +10142,19 @@ fn bound_experiment_analysis<'a>(
             stop_frequency,
             points,
             trajectory_steps,
-        } => Analysis::Pac {
+        } => Ok(Analysis::Pac {
             period: *period,
             harmonics: *harmonics,
             input_source: if input_source.trim().is_empty() {
                 String::new()
             } else {
-                resolve_bound_supply_source(instance_names.iter().copied(), input_source)
+                resolve_bound_supply_source(instance_names.iter().copied(), input_source)?
             },
             start_frequency: *start_frequency,
             stop_frequency: *stop_frequency,
             points: *points,
             trajectory_steps: *trajectory_steps,
-        },
+        }),
         Analysis::Pxf {
             period,
             harmonics,
@@ -10036,18 +10163,18 @@ fn bound_experiment_analysis<'a>(
             stop_frequency,
             points,
             trajectory_steps,
-        } => Analysis::Pxf {
+        } => Ok(Analysis::Pxf {
             period: *period,
             harmonics: *harmonics,
             input_sources: input_sources
                 .iter()
                 .map(|source| resolve_bound_supply_source(instance_names.iter().copied(), source))
-                .collect(),
+                .collect::<Result<Vec<String>, String>>()?,
             start_frequency: *start_frequency,
             stop_frequency: *stop_frequency,
             points: *points,
             trajectory_steps: *trajectory_steps,
-        },
+        }),
         Analysis::Pnoise {
             period,
             harmonics,
@@ -10058,7 +10185,7 @@ fn bound_experiment_analysis<'a>(
             trajectory_steps,
             input_source,
             conversion_sideband,
-        } => Analysis::Pnoise {
+        } => Ok(Analysis::Pnoise {
             period: *period,
             harmonics: *harmonics,
             output_node: output_node.clone(),
@@ -10068,10 +10195,11 @@ fn bound_experiment_analysis<'a>(
             trajectory_steps: *trajectory_steps,
             input_source: input_source
                 .as_ref()
-                .map(|source| resolve_bound_supply_source(instance_names.iter().copied(), source)),
+                .map(|source| resolve_bound_supply_source(instance_names.iter().copied(), source))
+                .transpose()?,
             conversion_sideband: *conversion_sideband,
-        },
-        other => other.clone(),
+        }),
+        other => Ok(other.clone()),
     }
 }
 
@@ -14226,9 +14354,14 @@ mod diode_identity_tests {
     }
 }
 
-/// Unit pins for the `simulate` schematic-branch PAC/PXF
-/// input-source resolver: exact wins, unique typed resolves,
-/// ambiguous is named, unmatched passes through verbatim.
+/// Unit pins for the shared typed-source resolver behind the
+/// `simulate` schematic/parameters branches and the
+/// `experiment.*` arms: exact wins, unique typed resolves,
+/// ambiguous is named, unmatched passes through verbatim. The
+/// experiment helper previously passed ambiguous names through
+/// verbatim (the deliberate split this module pinned); it now
+/// shares the `simulate` helper's semantics exactly, pinned by
+/// the last test below.
 #[cfg(test)]
 mod schematic_input_source_tests {
     use super::{resolve_bound_supply_source, resolve_schematic_input_source};
@@ -14287,17 +14420,39 @@ mod schematic_input_source_tests {
     }
 
     #[test]
-    fn experiment_helper_keeps_pass_through_semantics() {
-        // `bound_experiment_analysis`'s helper is unchanged: exact
-        // and unique resolve, ambiguous and unmatched pass through.
-        let ambiguous = names(&["V_X1/VDD", "V_X2/VDD"]);
-        assert_eq!(resolve_bound_supply_source(ambiguous.iter(), "VDD"), "VDD");
+    fn experiment_helper_shares_the_simulate_ambiguity_semantics() {
+        // Deliberate unification (was: the experiment helper passed
+        // ambiguous names through verbatim while the `simulate`
+        // helper pre-refused them): exact and unique still resolve
+        // and unmatched still passes through verbatim, so every
+        // previously-resolved run id is unchanged -- but an
+        // ambiguous name is now the same named error both helpers
+        // mint, instead of a verbatim pass-through to the core.
+        let bound = names(&["V_APROBE", "APROBE"]);
+        assert_eq!(
+            resolve_bound_supply_source(bound.iter(), "APROBE").unwrap(),
+            "APROBE"
+        );
         let unique = names(&["V_APROBE"]);
         assert_eq!(
-            resolve_bound_supply_source(unique.iter(), "APROBE"),
+            resolve_bound_supply_source(unique.iter(), "APROBE").unwrap(),
             "V_APROBE"
         );
-        assert_eq!(resolve_bound_supply_source(unique.iter(), "NOPE"), "NOPE");
+        assert_eq!(
+            resolve_bound_supply_source(unique.iter(), "NOPE").unwrap(),
+            "NOPE"
+        );
+        let ambiguous = names(&["V_X1/VDD", "V_X2/VDD"]);
+        let experiment_error = resolve_bound_supply_source(ambiguous.iter(), "VDD").unwrap_err();
+        assert_eq!(
+            experiment_error,
+            "ambiguous independent source 'VDD'; matches: V_X1/VDD, V_X2/VDD"
+        );
+        assert_eq!(
+            experiment_error,
+            resolve_schematic_input_source(&ambiguous, "VDD").unwrap_err(),
+            "both helpers must mint the identical ambiguous error"
+        );
     }
 }
 
