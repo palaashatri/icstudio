@@ -159,6 +159,29 @@ pub enum Analysis {
     /// shooting cost at large step counts is unmeasured beyond
     /// those fixtures.
     ///
+    /// Autonomous selection: `autonomous == true` (with
+    /// `trajectory_steps > 0`, required — see below) selects
+    /// instead [`PacTrajectory::PssAutonomous`] with
+    /// `steps_per_period == trajectory_steps`: `period` is then
+    /// only the initial-period GUESS, the core solves for the
+    /// period, and the solved period echoes in the summary's
+    /// `period` field (taken from `solution.period`, never the
+    /// guess). Summaries/JSON gain NO new keys (the existing
+    /// trajectory JSON distinguishes via
+    /// `"trajectory":"pss-autonomous"`). The core rho guard
+    /// (`rho >= 3e-2` against the SOLVED harmonics, a named
+    /// runtime refusal) applies, as does the trajectory work cap
+    /// `(n + 2) * steps <= 200_000` in the core trajectory
+    /// acquisition. `autonomous == true` with
+    /// `trajectory_steps == 0` is NOT pre-checked here or in
+    /// `resolve`: it reaches the core, whose steps floor
+    /// (`4 * harmonics + 1 <= steps <= 20_000`,
+    /// `validate_with_trajectory`) refuses it by name at run
+    /// time. `autonomous == false` is the legacy behaviour
+    /// byte-identically (identity, JSON, run ids). Experiments
+    /// remain deferred for autonomous runs too (no experiment
+    /// surface is wired in this slice; see below).
+    ///
     /// Experiments remain HB-trajectory only (deferred
     /// PSS-trajectory experiments): no experiment/measurement
     /// surface is wired to PSS-trajectory PAC runs in this slice,
@@ -175,7 +198,9 @@ pub enum Analysis {
     /// S4 decision), in both the PAC and the underlying trajectory
     /// ratios.
     Pac {
-        /// LO period in seconds (the trajectory period).
+        /// LO period in seconds (the trajectory period; on the
+        /// autonomous trajectory only the initial-period guess —
+        /// the solved period is reported in the summary).
         period: f64,
         /// Number of retained sidebands each way, `H` (1..=10,
         /// enforced by the core PAC validation at run time).
@@ -197,6 +222,17 @@ pub enum Analysis {
         /// period (`4 * harmonics + 1 <= n <= 20_000`, enforced by
         /// the core at run time; see the variant docs).
         trajectory_steps: usize,
+        /// Autonomous trajectory selection: `false` = legacy
+        /// HB / driven-PSS behaviour, byte-identical run
+        /// identity; `true` = autonomous PSS shooting
+        /// trajectory ([`PacTrajectory::PssAutonomous`]) at
+        /// `trajectory_steps` steps (REQUIRED `> 0` — the core
+        /// steps floor refuses `0` by name at run time, unchecked
+        /// in `resolve`), where `period` is only the initial
+        /// guess and the solved period is reported. See the
+        /// variant docs (rho guard, work cap, deferred
+        /// experiments).
+        autonomous: bool,
     },
     /// Periodic transfer functions (PXF): the PAC sideband block
     /// system solved for several named probe drives about a
@@ -232,6 +268,22 @@ pub enum Analysis {
     /// shooting cost at large step counts is unmeasured beyond
     /// those fixtures.
     ///
+    /// Autonomous selection matches [`Self::Pac`]: `autonomous
+    /// == true` (with `trajectory_steps > 0`, required) selects
+    /// [`PacTrajectory::PssAutonomous`] — `period` is only the
+    /// initial-period GUESS, the core solves for the period, and
+    /// the solved period echoes in the summary's `period` field
+    /// (from `solution.period`). No new summary/JSON keys (the
+    /// trajectory JSON reads `"trajectory":"pss-autonomous"`);
+    /// the core rho guard (`rho >= 3e-2` at the SOLVED harmonics,
+    /// named) and the trajectory work cap
+    /// `(n + 2) * steps <= 200_000` apply, and
+    /// `autonomous == true` with `trajectory_steps == 0` is
+    /// refused by name by the core steps floor at run time (not
+    /// pre-checked in `resolve`). `autonomous == false` is
+    /// legacy byte-identically. Experiments remain deferred for
+    /// autonomous runs too.
+    ///
     /// Experiments remain HB-trajectory only (deferred
     /// PSS-trajectory experiments): no experiment/measurement
     /// surface is wired to PSS-trajectory PXF runs in this slice,
@@ -257,7 +309,9 @@ pub enum Analysis {
     /// reported, not gated (the spike S4 decision), in both the
     /// PXF and the underlying trajectory ratios.
     Pxf {
-        /// LO period in seconds (the trajectory period).
+        /// LO period in seconds (the trajectory period; on the
+        /// autonomous trajectory only the initial-period guess —
+        /// the solved period is reported in the summary).
         period: f64,
         /// Number of retained sidebands each way, `H` (1..=10,
         /// enforced by the core PXF validation at run time).
@@ -280,6 +334,16 @@ pub enum Analysis {
         /// period (`4 * harmonics + 1 <= n <= 20_000`, enforced by
         /// the core at run time; see the variant docs).
         trajectory_steps: usize,
+        /// Autonomous trajectory selection: `false` = legacy
+        /// HB / driven-PSS behaviour, byte-identical run
+        /// identity; `true` = autonomous PSS shooting
+        /// trajectory ([`PacTrajectory::PssAutonomous`]) at
+        /// `trajectory_steps` steps (REQUIRED `> 0` — core steps
+        /// floor refuses `0` by name at run time, unchecked in
+        /// `resolve`), where `period` is only the initial guess
+        /// and the solved period is reported. See the variant
+        /// docs.
+        autonomous: bool,
     },
     /// Periodic noise (PNoise): the one-sided output noise power
     /// density (V^2/Hz) at `output_node` about a periodic
@@ -358,6 +422,25 @@ pub enum Analysis {
     /// and the DC-crossing rejection) surface as named runtime
     /// errors.
     ///
+    /// Autonomous selection matches [`Self::Pac`]:
+    /// `autonomous == true` (with `trajectory_steps > 0`,
+    /// required) selects [`PacTrajectory::PssAutonomous`] —
+    /// `period` is only the initial-period GUESS, the core
+    /// solves for the period, and the solved period echoes in
+    /// the summary's `period` field (from `solution.period`).
+    /// No new summary/JSON keys (the trajectory JSON reads
+    /// `"trajectory":"pss-autonomous"`); the core rho guard
+    /// (`rho >= 3e-2` at the SOLVED harmonics, named) and the
+    /// trajectory work cap `(n + 2) * steps <= 200_000` apply,
+    /// and `autonomous == true` with `trajectory_steps == 0` is
+    /// refused by name by the core steps floor at run time (not
+    /// pre-checked in `resolve`). Autonomous composes with input
+    /// referral (below): the derived-axis guard is then applied
+    /// at the SOLVED `f0` in the core (`PNoise conversion
+    /// autonomous`), before the output-axis guard.
+    /// `autonomous == false` is legacy byte-identically.
+    /// Experiments remain deferred for autonomous runs too.
+    ///
     /// Input referral (phase-2 surface of the landed D1 core
     /// pair; see the core module docs in [`crate::pnoise`]):
     /// `input_source = Some(p)` with `conversion_sideband = κ`
@@ -393,7 +476,9 @@ pub enum Analysis {
     /// non-ground node (filled in by `resolve`, mirroring the
     /// noise output-node default; see [`Analysis::resolve`]).
     Pnoise {
-        /// LO period in seconds (the trajectory period).
+        /// LO period in seconds (the trajectory period; on the
+        /// autonomous trajectory only the initial-period guess —
+        /// the solved period is reported in the summary).
         period: f64,
         /// Number of retained sidebands each way, `H` (1..=10,
         /// enforced by the core PNoise validation at run time).
@@ -427,6 +512,17 @@ pub enum Analysis {
         /// requires `input_source = Some(..)`). With referral
         /// off it must be `0`. See the variant docs.
         conversion_sideband: i32,
+        /// Autonomous trajectory selection: `false` = legacy
+        /// HB / driven-PSS behaviour, byte-identical run
+        /// identity; `true` = autonomous PSS shooting
+        /// trajectory ([`PacTrajectory::PssAutonomous`]) at
+        /// `trajectory_steps` steps (REQUIRED `> 0` — core steps
+        /// floor refuses `0` by name at run time, unchecked in
+        /// `resolve`), where `period` is only the initial guess
+        /// and the solved period is reported. Composes with
+        /// input referral (derived-axis rho guard at the solved
+        /// `f0`). See the variant docs.
+        autonomous: bool,
     },
     /// Small-signal noise sweep at the operating point.
     Noise {
@@ -519,13 +615,15 @@ impl Analysis {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             } => format!(
                 "analysis: pac period={} harmonics={harmonics} input={input_source} \
-                 start={} stop={} points={points}{}\n",
+                 start={} stop={} points={points}{}{}\n",
                 canonical_number(*period),
                 canonical_number(*start_frequency),
                 canonical_number(*stop_frequency),
-                pac_trajectory_identity(*trajectory_steps)
+                pac_trajectory_identity(*trajectory_steps),
+                pac_autonomous_identity(*autonomous)
             ),
             Analysis::Pxf {
                 period,
@@ -535,14 +633,16 @@ impl Analysis {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             } => format!(
                 "analysis: pxf period={} harmonics={harmonics} inputs={} \
-                 start={} stop={} points={points}{}\n",
+                 start={} stop={} points={points}{}{}\n",
                 canonical_number(*period),
                 pxf_identity_sources(input_sources),
                 canonical_number(*start_frequency),
                 canonical_number(*stop_frequency),
-                pac_trajectory_identity(*trajectory_steps)
+                pac_trajectory_identity(*trajectory_steps),
+                pac_autonomous_identity(*autonomous)
             ),
             Analysis::Pnoise {
                 period,
@@ -554,13 +654,15 @@ impl Analysis {
                 trajectory_steps,
                 input_source,
                 conversion_sideband,
+                autonomous,
             } => format!(
                 "analysis: pnoise period={} harmonics={harmonics} output={output_node} \
-                 start={} stop={} points={points}{}{}{}\n",
+                 start={} stop={} points={points}{}{}{}{}\n",
                 canonical_number(*period),
                 canonical_number(*start_frequency),
                 canonical_number(*stop_frequency),
                 pac_trajectory_identity(*trajectory_steps),
+                pac_autonomous_identity(*autonomous),
                 pnoise_flicker_identity(&NoiseParameters::default()),
                 pnoise_referral_identity(input_source.as_deref(), *conversion_sideband)
             ),
@@ -600,7 +702,11 @@ impl Analysis {
     /// the bound circuit (the PAC check per source, in the noise
     /// voice), while the empty list and blank entries pass through
     /// unchanged so the core PXF validation surfaces its named
-    /// errors for them at run time.
+    /// errors for them at run time. The autonomous selection
+    /// (`autonomous`) passes through untouched for
+    /// PAC/PXF/PNoise: in particular `autonomous == true` with
+    /// `trajectory_steps == 0` is NOT refused here — the core
+    /// steps floor owns that named refusal at run time.
     ///
     /// Every surface goes through this, so an omitted default and an explicit
     /// value produce the same analysis, and therefore the same run id.
@@ -614,6 +720,7 @@ impl Analysis {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             } => Ok(Analysis::Pac {
                 period: *period,
                 harmonics: *harmonics,
@@ -622,6 +729,7 @@ impl Analysis {
                 stop_frequency: *stop_frequency,
                 points: *points,
                 trajectory_steps: *trajectory_steps,
+                autonomous: *autonomous,
             }),
             Analysis::Pxf {
                 period,
@@ -631,6 +739,7 @@ impl Analysis {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             } => Ok(Analysis::Pxf {
                 period: *period,
                 harmonics: *harmonics,
@@ -639,6 +748,7 @@ impl Analysis {
                 stop_frequency: *stop_frequency,
                 points: *points,
                 trajectory_steps: *trajectory_steps,
+                autonomous: *autonomous,
             }),
             Analysis::Pnoise {
                 period,
@@ -650,6 +760,7 @@ impl Analysis {
                 trajectory_steps,
                 input_source,
                 conversion_sideband,
+                autonomous,
             } => Ok(Analysis::Pnoise {
                 period: *period,
                 harmonics: *harmonics,
@@ -660,6 +771,7 @@ impl Analysis {
                 trajectory_steps: *trajectory_steps,
                 input_source: resolve_pnoise_input_source(circuit, input_source)?,
                 conversion_sideband: *conversion_sideband,
+                autonomous: *autonomous,
             }),
             Analysis::Noise {
                 start_frequency,
@@ -904,6 +1016,22 @@ fn pac_trajectory_identity(trajectory_steps: usize) -> String {
     }
 }
 
+/// The autonomous-trajectory selection as folded into the run
+/// identity (see [`Analysis::identity_text`]): `""` for
+/// `autonomous == false` (byte-identical legacy identity on
+/// every PAC/PXF/PNoise run), and `" autonomous"` for
+/// `autonomous == true`, appended AFTER the trajectory-steps
+/// token ([`pac_trajectory_identity`]) and BEFORE the
+/// flicker/referral tokens (PNoise) — e.g. an autonomous PSS
+/// PAC fold ends `points=2 trajectory=pss steps=2000 autonomous\n`,
+/// an autonomous HB-steps-`0` fold ends `points=2 autonomous\n`
+/// (refused by the core steps floor at run time; the identity
+/// is still definable), and an autonomous PNoise fold reads
+/// `... steps=2000 autonomous flicker kf=... input=<p> sb=<k>\n`.
+fn pac_autonomous_identity(autonomous: bool) -> &'static str {
+    if autonomous { " autonomous" } else { "" }
+}
+
 /// The PNoise flicker parameters as folded into the run identity
 /// (see [`Analysis::identity_text`]), presence-keyed on
 /// `flicker_kf > 0` exactly like the temperature fold: `""` at
@@ -1037,13 +1165,41 @@ fn pac_trajectory_for_steps(trajectory_steps: usize) -> PacTrajectory {
     }
 }
 
-/// The trajectory keys of a PAC/PXF summary JSON block, appended
-/// after `hbTailRatio` (and before the block's closing brace) ONLY
-/// on the PSS path: for [`PacTrajectory::Pss`] this is
-/// `,"trajectory":"pss","trajectorySteps":<n>,"trajectoryPhaseTime":<t>,"pssPeriodEvaluations":<e>`
-/// (`<t>` via [`format_voltage`]); for [`PacTrajectory::Hb`] it is
-/// the empty string, so HB PAC/PXF JSON is byte-identical to its
-/// pre-trajectory form (legacy keys and values unchanged).
+/// The trajectory a `(trajectory_steps, autonomous)` selection
+/// maps to in `run_bound`: `autonomous == true` is
+/// [`PacTrajectory::PssAutonomous`] with
+/// `steps_per_period == trajectory_steps` (the `period` carried
+/// in the core options is then only the initial-period guess;
+/// the solved period echoes in the solution); otherwise the
+/// legacy [`pac_trajectory_for_steps`] mapping. No step count
+/// is pre-checked here or in `resolve`: `autonomous == true`
+/// with `trajectory_steps == 0` maps to
+/// `PssAutonomous { steps_per_period: 0 }` and the core's
+/// `validate_with_trajectory` steps floor refuses it by name
+/// at run time (the core owns that refusal).
+fn pac_trajectory_for(trajectory_steps: usize, autonomous: bool) -> PacTrajectory {
+    if autonomous {
+        PacTrajectory::PssAutonomous {
+            steps_per_period: trajectory_steps,
+        }
+    } else {
+        pac_trajectory_for_steps(trajectory_steps)
+    }
+}
+
+/// The trajectory keys of a PAC/PXF/PNoise summary JSON block,
+/// appended after `hbTailRatio` (and before the block's closing
+/// brace) ONLY on the PSS paths: for [`PacTrajectory::Pss`] this
+/// is
+/// `,"trajectory":"pss","trajectorySteps":<n>,"trajectoryPhaseTime":<t>,"pssPeriodEvaluations":<e>`,
+/// for [`PacTrajectory::PssAutonomous`] it is the same shape
+/// with `"trajectory":"pss-autonomous"` (`<t>` via
+/// [`format_voltage`]); for [`PacTrajectory::Hb`] it is the
+/// empty string, so HB PAC/PXF/PNoise JSON is byte-identical to
+/// its pre-trajectory form (legacy keys and values unchanged).
+/// No autonomous-specific keys exist beyond this existing
+/// trajectory distinguishing (the solved period rides in the
+/// block's existing `period` field).
 fn pac_trajectory_json(
     trajectory: PacTrajectory,
     phase_time: f64,
@@ -1295,6 +1451,14 @@ impl SimulationRequest {
     /// trajectory selection — a breaking-within-workspace builder
     /// change (in-workspace callers pass `0` for the historical HB
     /// behaviour and run identity).
+    ///
+    /// Note: `autonomous` is a trailing parameter added with
+    /// autonomous-trajectory selection — a further
+    /// breaking-within-workspace builder change (in-workspace
+    /// callers pass `false` for the historical behaviour and run
+    /// identity). With `autonomous == true`, `period` is the
+    /// initial-period guess and `trajectory_steps` is required
+    /// `> 0` (core floor, refused by name at run time).
     #[allow(clippy::too_many_arguments)]
     pub fn pac(
         schematic_name: impl Into<String>,
@@ -1305,6 +1469,7 @@ impl SimulationRequest {
         stop_frequency: f64,
         points: usize,
         trajectory_steps: usize,
+        autonomous: bool,
     ) -> Self {
         Self::new(
             schematic_name,
@@ -1316,6 +1481,7 @@ impl SimulationRequest {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             },
         )
     }
@@ -1345,6 +1511,14 @@ impl SimulationRequest {
     /// trajectory selection — a breaking-within-workspace builder
     /// change (in-workspace callers pass `0` for the historical HB
     /// behaviour and run identity).
+    ///
+    /// Note: `autonomous` is a trailing parameter added with
+    /// autonomous-trajectory selection — a further
+    /// breaking-within-workspace builder change (in-workspace
+    /// callers pass `false` for the historical behaviour and run
+    /// identity). With `autonomous == true`, `period` is the
+    /// initial-period guess and `trajectory_steps` is required
+    /// `> 0` (core floor, refused by name at run time).
     #[allow(clippy::too_many_arguments)]
     pub fn pxf(
         schematic_name: impl Into<String>,
@@ -1355,6 +1529,7 @@ impl SimulationRequest {
         stop_frequency: f64,
         points: usize,
         trajectory_steps: usize,
+        autonomous: bool,
     ) -> Self {
         Self::new(
             schematic_name,
@@ -1366,6 +1541,7 @@ impl SimulationRequest {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                autonomous,
             },
         )
     }
@@ -1402,6 +1578,16 @@ impl SimulationRequest {
     /// parameters added with referral — a breaking-within-workspace
     /// builder change (in-workspace callers pass `None` / `0` for
     /// the historical referral-off behaviour and run identity).
+    ///
+    /// Note: `autonomous` is a trailing parameter added with
+    /// autonomous-trajectory selection — a further
+    /// breaking-within-workspace builder change (in-workspace
+    /// callers pass `false` for the historical behaviour and run
+    /// identity). With `autonomous == true`, `period` is the
+    /// initial-period guess and `trajectory_steps` is required
+    /// `> 0` (core floor, refused by name at run time);
+    /// autonomous composes with referral (derived-axis guard at
+    /// the solved `f0`, in the core).
     #[allow(clippy::too_many_arguments)]
     pub fn pnoise(
         schematic_name: impl Into<String>,
@@ -1414,6 +1600,7 @@ impl SimulationRequest {
         trajectory_steps: usize,
         input_source: Option<String>,
         conversion_sideband: i32,
+        autonomous: bool,
     ) -> Self {
         Self::new(
             schematic_name,
@@ -1427,6 +1614,7 @@ impl SimulationRequest {
                 trajectory_steps,
                 input_source,
                 conversion_sideband,
+                autonomous,
             },
         )
     }
@@ -1786,12 +1974,14 @@ pub struct HbSummary {
 /// the solution's: `Hb` / `0.0` / `0` on the HB path, and
 /// `Pss { steps_per_period }` with the PSS phase time and shoot
 /// period-evaluation count otherwise. In summary JSON the
-/// trajectory keys are emitted ONLY on the PSS path (omitted when
+/// trajectory keys are emitted ONLY on the PSS paths (omitted when
 /// HB), so HB PAC JSON stays byte-identical to its pre-trajectory
 /// form; the struct fields are always present with the HB defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PacSummary {
-    /// LO period in seconds.
+    /// Trajectory period in seconds: the given period on the
+    /// HB/driven-PSS paths, the SOLVED period on the autonomous
+    /// path (from `solution.period`, never the guess).
     pub period: f64,
     /// Number of retained sidebands each way, `H`.
     pub harmonics: usize,
@@ -1819,8 +2009,9 @@ pub struct PacSummary {
     /// HB highest-retained-harmonic tail ratio (reported)
     /// (PSS path: `0.0`).
     pub hb_tail_ratio: f64,
-    /// Trajectory linearized about: [`PacTrajectory::Hb`] or
-    /// [`PacTrajectory::Pss`] with its `steps_per_period`.
+    /// Trajectory linearized about: [`PacTrajectory::Hb`],
+    /// [`PacTrajectory::Pss`], or [`PacTrajectory::PssAutonomous`]
+    /// with its `steps_per_period`.
     pub trajectory: PacTrajectory,
     /// Trajectory phase origin in seconds: `0.0` for HB, the PSS
     /// `t_phase` otherwise.
@@ -1851,12 +2042,14 @@ pub struct PacSummary {
 /// `trajectory` / `trajectory_phase_time` /
 /// `pss_period_evaluations` fields mirror the solution's (see
 /// [`PacSummary`]); in summary JSON the trajectory keys are
-/// emitted ONLY on the PSS path (omitted when HB), so HB PXF JSON
+/// emitted ONLY on the PSS paths (omitted when HB), so HB PXF JSON
 /// stays byte-identical to its pre-trajectory form; the struct
 /// fields are always present with the HB defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PxfSummary {
-    /// LO period in seconds.
+    /// Trajectory period in seconds: the given period on the
+    /// HB/driven-PSS paths, the SOLVED period on the autonomous
+    /// path (from `solution.period`, never the guess).
     pub period: f64,
     /// Number of retained sidebands each way, `H`.
     pub harmonics: usize,
@@ -1888,8 +2081,9 @@ pub struct PxfSummary {
     /// HB highest-retained-harmonic tail ratio (reported)
     /// (PSS path: `0.0`).
     pub hb_tail_ratio: f64,
-    /// Trajectory linearized about: [`PacTrajectory::Hb`] or
-    /// [`PacTrajectory::Pss`] with its `steps_per_period`.
+    /// Trajectory linearized about: [`PacTrajectory::Hb`],
+    /// [`PacTrajectory::Pss`], or [`PacTrajectory::PssAutonomous`]
+    /// with its `steps_per_period`.
     pub trajectory: PacTrajectory,
     /// Trajectory phase origin in seconds: `0.0` for HB, the PSS
     /// `t_phase` otherwise.
@@ -1936,7 +2130,9 @@ pub struct PxfSummary {
 /// pre-referral form.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PnoiseSummary {
-    /// LO period in seconds.
+    /// Trajectory period in seconds: the given period on the
+    /// HB/driven-PSS paths, the SOLVED period on the autonomous
+    /// path (from `solution.period`, never the guess).
     pub period: f64,
     /// Number of retained sidebands each way, `H`.
     pub harmonics: usize,
@@ -1956,8 +2152,9 @@ pub struct PnoiseSummary {
     /// Adjoint sideband tail ratio, maximum over the output
     /// frequencies (reported, not gated).
     pub tail_ratio: f64,
-    /// Trajectory linearized about: [`PacTrajectory::Hb`] or
-    /// [`PacTrajectory::Pss`] with its `steps_per_period`.
+    /// Trajectory linearized about: [`PacTrajectory::Hb`],
+    /// [`PacTrajectory::Pss`], or [`PacTrajectory::PssAutonomous`]
+    /// with its `steps_per_period`.
     pub trajectory: PacTrajectory,
     /// Trajectory phase origin in seconds: `0.0` for HB, the PSS
     /// `t_phase` otherwise.
@@ -4817,13 +5014,17 @@ fn run_bound_with_extra_identity(
             stop_frequency,
             points,
             trajectory_steps,
+            autonomous,
         } => {
             // Periodic AC about the selected trajectory at these
             // options (library trajectory budgets; the run's
             // accuracy mode threads into the core solve):
             // `trajectory_steps == 0` is the HB trajectory, any
             // positive count is the PSS shooting trajectory (see
-            // `pac_trajectory_for_steps`). The input source is
+            // `pac_trajectory_for`, with `autonomous` selecting
+            // the autonomous-PSS trajectory at the guess period;
+            // no step pre-check — the core floor owns it). The
+            // input source is
             // resolved here with the `resolve` pattern as well as
             // in `Analysis::resolve`: entry points resolve before
             // dispatch, so this is idempotent there, and a direct
@@ -4858,7 +5059,7 @@ fn run_bound_with_extra_identity(
             };
             let solution = circuit.periodic_ac_with_trajectory(
                 &options,
-                pac_trajectory_for_steps(*trajectory_steps),
+                pac_trajectory_for(*trajectory_steps, *autonomous),
                 accuracy,
             )?;
             let unit = pac_probe_unit(circuit, &input_source);
@@ -4893,6 +5094,7 @@ fn run_bound_with_extra_identity(
             stop_frequency,
             points,
             trajectory_steps,
+            autonomous,
         } => {
             // Periodic transfer functions about the selected
             // trajectory at these options (library trajectory
@@ -4900,7 +5102,7 @@ fn run_bound_with_extra_identity(
             // core solve): `trajectory_steps == 0` is the HB
             // trajectory, any positive count is one PSS shooting
             // trajectory shared by every probe (see
-            // `pac_trajectory_for_steps`). Each named probe is
+            // `pac_trajectory_for`). Each named probe is
             // resolved here with the `resolve_pxf_input_sources`
             // pattern as well as in `Analysis::resolve`: entry
             // points resolve before dispatch, so this is
@@ -4943,7 +5145,7 @@ fn run_bound_with_extra_identity(
             };
             let solution = circuit.periodic_pxf_with_trajectory(
                 &options,
-                pac_trajectory_for_steps(*trajectory_steps),
+                pac_trajectory_for(*trajectory_steps, *autonomous),
                 accuracy,
             )?;
             let probe_units: Vec<&str> = solution
@@ -4985,13 +5187,14 @@ fn run_bound_with_extra_identity(
             trajectory_steps,
             input_source,
             conversion_sideband,
+            autonomous,
         } => {
             // Periodic noise about the selected trajectory at
             // these options (library trajectory budgets; the
             // run's accuracy mode threads into the core solve):
             // `trajectory_steps == 0` is the HB trajectory, any
             // positive count is the PSS shooting trajectory (see
-            // `pac_trajectory_for_steps`). The output node is
+            // `pac_trajectory_for`). The output node is
             // resolved here with the `resolve_pnoise_output_node`
             // pattern as well as in `Analysis::resolve`: entry
             // points resolve before dispatch, so this is
@@ -5073,7 +5276,7 @@ fn run_bound_with_extra_identity(
             };
             let solution = circuit.periodic_noise_with_trajectory(
                 &options,
-                pac_trajectory_for_steps(*trajectory_steps),
+                pac_trajectory_for(*trajectory_steps, *autonomous),
                 accuracy,
             )?;
             summary.iterations = solution.hb_newton_iterations;
@@ -5894,6 +6097,7 @@ mod tests {
             trajectory_steps: 0,
             input_source: None,
             conversion_sideband: 0,
+            autonomous: false,
         };
         let present = build(false);
         let expected = format!(
@@ -8351,6 +8555,7 @@ mod tests {
                 trajectory_steps: 0,
                 input_source: None,
                 conversion_sideband: 0,
+                autonomous: false,
             },
             AccuracyMode::Moderate,
             false,
@@ -8563,6 +8768,7 @@ mod tests {
                 trajectory_steps: 0,
                 input_source: Some("VLO".to_string()),
                 conversion_sideband: 0,
+                autonomous: false,
             },
             AccuracyMode::Moderate,
             false,
@@ -9412,6 +9618,7 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps: 0,
+            autonomous: false,
         }
     }
 
@@ -9448,6 +9655,7 @@ mod tests {
                 stop_frequency,
                 points,
                 trajectory_steps: 0,
+                autonomous: false,
             }
         };
         let analysis = variant(1e-3, 1, "VPROBE", 300.0, 1700.0, 2);
@@ -9500,7 +9708,8 @@ mod tests {
 
         // The builder mirrors `hb()`: same defaults, PAC analysis
         // only, and the generic setters chain onto it.
-        let request = SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2, 0);
+        let request =
+            SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2, 0, false);
         assert_eq!(request.schematic_name, "pacrc");
         assert_eq!(request.analysis, analysis);
         assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
@@ -9512,7 +9721,7 @@ mod tests {
         assert!(request.with_persist(true).persist);
         // An empty builder input source is carried as the empty
         // string (the documented default); `resolve` fills it.
-        let defaulted = SimulationRequest::pac("pacrc", 1e-3, 1, "", 300.0, 1700.0, 2, 0);
+        let defaulted = SimulationRequest::pac("pacrc", 1e-3, 1, "", 300.0, 1700.0, 2, 0, false);
         assert_eq!(defaulted.analysis, variant(1e-3, 1, "", 300.0, 1700.0, 2));
     }
 
@@ -9850,6 +10059,7 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps: 0,
+            autonomous: false,
         };
         let summary = run_bound(
             &root,
@@ -9911,6 +10121,7 @@ mod tests {
                 stop_frequency: 1_000.0,
                 points: 1,
                 trajectory_steps: 0,
+                autonomous: false,
             },
             AccuracyMode::Moderate,
             false,
@@ -9931,6 +10142,7 @@ mod tests {
                 stop_frequency: 1700.0,
                 points: 65,
                 trajectory_steps: 0,
+                autonomous: false,
             },
             AccuracyMode::Moderate,
             false,
@@ -9994,6 +10206,7 @@ mod tests {
                 stop_frequency: 1700.0,
                 points: 64,
                 trajectory_steps: 0,
+                autonomous: false,
             },
             AccuracyMode::Moderate,
             false,
@@ -10083,6 +10296,7 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps: 0,
+            autonomous: false,
         }
     }
 
@@ -10120,6 +10334,7 @@ mod tests {
                 stop_frequency,
                 points,
                 trajectory_steps: 0,
+                autonomous: false,
             }
         };
         let both = ["VPROBE", "IPROBE"];
@@ -10210,6 +10425,7 @@ mod tests {
             1700.0,
             2,
             0,
+            false,
         );
         assert_eq!(request.schematic_name, "pxfrc");
         assert_eq!(request.analysis, analysis);
@@ -10220,7 +10436,8 @@ mod tests {
         assert!(!request.adaptive);
         assert_eq!(request.temperature_k, None);
         assert!(request.with_persist(true).persist);
-        let empty = SimulationRequest::pxf("pxfrc", 1e-3, 1, Vec::new(), 300.0, 1700.0, 2, 0);
+        let empty =
+            SimulationRequest::pxf("pxfrc", 1e-3, 1, Vec::new(), 300.0, 1700.0, 2, 0, false);
         assert_eq!(empty.analysis, variant(1e-3, 1, &[], 300.0, 1700.0, 2));
     }
 
@@ -10819,6 +11036,7 @@ mod tests {
                 stop_frequency: 1_000.0,
                 points: 1,
                 trajectory_steps: 0,
+                autonomous: false,
             },
             AccuracyMode::Moderate,
             false,
@@ -10918,6 +11136,7 @@ mod tests {
                 stop_frequency: 1700.0,
                 points: 3,
                 trajectory_steps: 0,
+                autonomous: false,
             },
             AccuracyMode::Moderate,
             false,
@@ -10977,6 +11196,7 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps: 0,
+            autonomous: false,
         };
         let pac_pss = Analysis::Pac {
             period: 1e-3,
@@ -10986,6 +11206,7 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps: 2_000,
+            autonomous: false,
         };
         assert_eq!(pac_hb.name(), "pac");
         assert_eq!(pac_pss.name(), "pac");
@@ -11017,6 +11238,7 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps: 0,
+            autonomous: false,
         };
         let pxf_pss = Analysis::Pxf {
             period: 1e-3,
@@ -11026,6 +11248,7 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps: 2_000,
+            autonomous: false,
         };
         assert_eq!(pxf_hb.name(), "pxf");
         assert_eq!(pxf_pss.name(), "pxf");
@@ -11052,15 +11275,16 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps: 4_000,
+            autonomous: false,
         };
         assert_ne!(pac_pss.identity_text(), pac_pss_other.identity_text());
 
         // The builders carry the trailing selection verbatim.
         let pac_request =
-            SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2, 2_000);
+            SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2, 2_000, false);
         assert_eq!(pac_request.analysis, pac_pss);
         let pac_hb_request =
-            SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2, 0);
+            SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2, 0, false);
         assert_eq!(pac_hb_request.analysis, pac_hb);
         let pxf_request = SimulationRequest::pxf(
             "pxfrc",
@@ -11071,6 +11295,7 @@ mod tests {
             1700.0,
             2,
             2_000,
+            false,
         );
         assert_eq!(pxf_request.analysis, pxf_pss);
     }
@@ -11363,6 +11588,7 @@ mod tests {
             stop_frequency: PAC_PSS_F_IN,
             points: 1,
             trajectory_steps,
+            autonomous: false,
         };
         let hb_summary = run_bound_for_test(
             &root,
@@ -11456,6 +11682,7 @@ mod tests {
             stop_frequency: PAC_PSS_F_IN,
             points: 1,
             trajectory_steps,
+            autonomous: false,
         };
 
         // HB-trajectory contrast: refused by name (the core HB
@@ -11562,6 +11789,7 @@ mod tests {
                 stop_frequency: 1700.0,
                 points: 2,
                 trajectory_steps: 2_000,
+                autonomous: false,
             },
             AccuracyMode::Moderate,
             false,
@@ -11578,6 +11806,7 @@ mod tests {
                 stop_frequency: 1700.0,
                 points: 2,
                 trajectory_steps: 2_000,
+                autonomous: false,
             },
             AccuracyMode::Moderate,
             false,
@@ -11674,6 +11903,7 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps,
+            autonomous: false,
         };
         for steps in [1usize, 4] {
             let error = run_bound_for_test(
@@ -11717,6 +11947,7 @@ mod tests {
             stop_frequency: 1700.0,
             points: 2,
             trajectory_steps,
+            autonomous: false,
         };
         for steps in [1usize, 4, 20_001] {
             let error = run_bound_for_test(
@@ -11791,6 +12022,766 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // --- Autonomous PAC/PXF/PNoise trajectory selection ---
+
+    /// Period guess for the autonomous ring fixture (~8.5 ns
+    /// crossing estimate; autonomous PSS re-estimates from its
+    /// seed, so the guess need only be in bounds) — the
+    /// `tests/pac_autonomous.rs` shape.
+    const PAC_AUTONOMOUS_PERIOD_GUESS: f64 = 8.5e-9;
+    /// Step count for the simulate-level autonomous gates (the
+    /// core gate-5 refusal count; fast while above every floor
+    /// used here).
+    const PAC_AUTONOMOUS_STEPS: usize = 200;
+
+    /// Three-inverter ring + one-shot kick + zero-DC `IPROBE`
+    /// current probe at `n1` (mirrors
+    /// `tests/pac_autonomous.rs::ring_oscillator(true, true)`):
+    /// a voltage probe would pin a ring node, and the current
+    /// probe's stored value is zero, so it participates in the
+    /// trajectory exactly as the kick does on the seed only.
+    fn pac_autonomous_ring_circuit() -> Circuit {
+        fn nmos(lambda: f64) -> MosfetModel {
+            MosfetModel {
+                lambda,
+                ..MosfetModel::nmos(0.4, 1.0e-3)
+            }
+        }
+        fn pmos(lambda: f64) -> MosfetModel {
+            MosfetModel {
+                lambda,
+                ..MosfetModel::pmos(0.4, 5.0e-4)
+            }
+        }
+        fn inverter(
+            circuit: &mut Circuit,
+            stage: &str,
+            input: usize,
+            output: usize,
+            vdd: usize,
+            ground: usize,
+        ) {
+            circuit.mosfet(
+                &format!("MN{stage}"),
+                output,
+                input,
+                ground,
+                ground,
+                10.0,
+                1.0,
+                nmos(0.02),
+            );
+            circuit.mosfet(
+                &format!("MP{stage}"),
+                output,
+                input,
+                vdd,
+                vdd,
+                20.0,
+                1.0,
+                pmos(0.02),
+            );
+        }
+        let mut circuit = Circuit::new();
+        let vdd = circuit.node("vdd");
+        let ground = circuit.ground();
+        let nodes = [circuit.node("n1"), circuit.node("n2"), circuit.node("n3")];
+        circuit.voltage_source("VDD", vdd, ground, 2.0);
+        inverter(&mut circuit, "1", nodes[0], nodes[1], vdd, ground);
+        inverter(&mut circuit, "2", nodes[1], nodes[2], vdd, ground);
+        inverter(&mut circuit, "3", nodes[2], nodes[0], vdd, ground);
+        for (index, node) in nodes.iter().enumerate() {
+            circuit.capacitor(&format!("CL{index}"), *node, ground, 10.0e-12);
+        }
+        circuit.current_source("KICK", nodes[0], ground, 0.0);
+        for element in circuit.elements_mut() {
+            if let Element::CurrentSource { name, waveform, .. } = element
+                && name == "KICK"
+            {
+                *waveform = Some(crate::Waveform::Pulse {
+                    initial: 0.0,
+                    pulsed: 1.0e-4,
+                    delay: 0.0,
+                    rise: 0.0,
+                    fall: 0.0,
+                    width: 2.0e-9,
+                    period: 0.0,
+                });
+            }
+        }
+        circuit.current_source("IPROBE", nodes[0], ground, 0.0);
+        circuit
+    }
+
+    /// Standalone autonomous PSS period at `steps` with the
+    /// fixture guess at Moderate accuracy — the reference the
+    /// `run_bound` autonomous acquisition must reproduce exactly
+    /// (`pac_trajectory_data` builds its
+    /// `AutonomousPssOptions` from `..default()` the same way).
+    fn pac_autonomous_standalone_period(circuit: &Circuit, steps: usize) -> f64 {
+        let options = AutonomousPssOptions {
+            initial_period: PAC_AUTONOMOUS_PERIOD_GUESS,
+            steps_per_period: steps,
+            ..AutonomousPssOptions::default()
+        };
+        let solution = circuit
+            .periodic_steady_state_autonomous(&options, AccuracyMode::Moderate)
+            .unwrap();
+        println!(
+            "standalone autonomous PSS steps={steps}: period={:e} shooting={} \
+             evals={} residual={:e}",
+            solution.period,
+            solution.shooting_iterations,
+            solution.period_evaluations,
+            solution.residual_ratio
+        );
+        solution.period
+    }
+
+    #[test]
+    fn pac_pxf_pnoise_autonomous_identity_folds_only_when_true_after_trajectory_steps() {
+        // `autonomous == false` is byte-identical to the legacy
+        // folds pinned by the `pac_identity_*` / `pxf_identity_*` /
+        // `pnoise_identity_*` tests (unmodified below); `true`
+        // appends exactly ` autonomous` AFTER the
+        // trajectory-steps token and BEFORE the flicker/referral
+        // tokens. Different step counts fold differently.
+        assert_eq!(pac_autonomous_identity(false), "");
+        assert_eq!(pac_autonomous_identity(true), " autonomous");
+        assert_eq!(
+            pac_trajectory_for(0, true),
+            PacTrajectory::PssAutonomous {
+                steps_per_period: 0
+            }
+        );
+        assert_eq!(
+            pac_trajectory_for(200, true),
+            PacTrajectory::PssAutonomous {
+                steps_per_period: 200
+            }
+        );
+        assert_eq!(pac_trajectory_for(0, false), PacTrajectory::Hb);
+        assert_eq!(
+            pac_trajectory_for(200, false),
+            PacTrajectory::Pss {
+                steps_per_period: 200
+            }
+        );
+
+        let pac = |steps: usize, autonomous: bool| Analysis::Pac {
+            period: 1e-3,
+            harmonics: 1,
+            input_source: "VPROBE".to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps: steps,
+            autonomous,
+        };
+        assert_eq!(pac(0, false).name(), "pac");
+        assert_eq!(pac(0, true).name(), "pac");
+        assert_eq!(
+            pac(0, false).identity_text(),
+            "analysis: pac period=0.001 harmonics=1 input=VPROBE \
+             start=300 stop=1700 points=2\n"
+        );
+        assert_eq!(
+            pac(2_000, false).identity_text(),
+            "analysis: pac period=0.001 harmonics=1 input=VPROBE \
+             start=300 stop=1700 points=2 trajectory=pss steps=2000\n"
+        );
+        assert_eq!(
+            pac(2_000, true).identity_text(),
+            "analysis: pac period=0.001 harmonics=1 input=VPROBE \
+             start=300 stop=1700 points=2 trajectory=pss steps=2000 autonomous\n"
+        );
+        assert_eq!(
+            pac(0, true).identity_text(),
+            "analysis: pac period=0.001 harmonics=1 input=VPROBE \
+             start=300 stop=1700 points=2 autonomous\n"
+        );
+        assert_ne!(
+            pac(2_000, true).identity_text(),
+            pac(2_000, false).identity_text()
+        );
+        assert_ne!(
+            pac(2_000, true).identity_text(),
+            pac(4_000, true).identity_text()
+        );
+        assert_eq!(
+            SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2, 2_000, true)
+                .analysis,
+            pac(2_000, true)
+        );
+
+        let pxf = |steps: usize, autonomous: bool| Analysis::Pxf {
+            period: 1e-3,
+            harmonics: 1,
+            input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps: steps,
+            autonomous,
+        };
+        assert_eq!(
+            pxf(2_000, false).identity_text(),
+            "analysis: pxf period=0.001 harmonics=1 inputs=[6:VPROBE,6:IPROBE] \
+             start=300 stop=1700 points=2 trajectory=pss steps=2000\n"
+        );
+        assert_eq!(
+            pxf(2_000, true).identity_text(),
+            "analysis: pxf period=0.001 harmonics=1 inputs=[6:VPROBE,6:IPROBE] \
+             start=300 stop=1700 points=2 trajectory=pss steps=2000 autonomous\n"
+        );
+        assert_eq!(
+            SimulationRequest::pxf(
+                "pxfrc",
+                1e-3,
+                1,
+                vec!["VPROBE".to_string(), "IPROBE".to_string()],
+                300.0,
+                1700.0,
+                2,
+                2_000,
+                true,
+            )
+            .analysis,
+            pxf(2_000, true)
+        );
+
+        let pnoise =
+            |steps: usize, autonomous: bool, probe: Option<&str>, kappa: i32| Analysis::Pnoise {
+                period: 1e-3,
+                harmonics: 1,
+                output_node: "out".to_string(),
+                start_frequency: 300.0,
+                stop_frequency: 1700.0,
+                points: 2,
+                trajectory_steps: steps,
+                input_source: probe.map(str::to_string),
+                conversion_sideband: kappa,
+                autonomous,
+            };
+        let flicker = " flicker kf=0.0000000000000000000000001 af=1 \
+                       gamma=0.6666666666666666 cox=0.017265666234960002";
+        assert_eq!(
+            pnoise(0, false, None, 0).identity_text(),
+            format!(
+                "analysis: pnoise period=0.001 harmonics=1 output=out \
+                 start=300 stop=1700 points=2{flicker}\n"
+            )
+        );
+        assert_eq!(
+            pnoise(2_000, false, None, 0).identity_text(),
+            format!(
+                "analysis: pnoise period=0.001 harmonics=1 output=out \
+                 start=300 stop=1700 points=2 trajectory=pss steps=2000{flicker}\n"
+            )
+        );
+        let autonomous_pnoise = pnoise(2_000, true, None, 0).identity_text();
+        assert_eq!(
+            autonomous_pnoise,
+            format!(
+                "analysis: pnoise period=0.001 harmonics=1 output=out \
+                 start=300 stop=1700 points=2 trajectory=pss steps=2000 autonomous{flicker}\n"
+            )
+        );
+        let autonomous_referral = pnoise(2_000, true, Some("IPROBE"), 1).identity_text();
+        assert_eq!(
+            autonomous_referral,
+            format!(
+                "analysis: pnoise period=0.001 harmonics=1 output=out \
+                 start=300 stop=1700 points=2 trajectory=pss steps=2000 autonomous\
+                 {flicker} input=IPROBE sb=1\n"
+            )
+        );
+        // Position pin: steps token < autonomous < flicker < referral.
+        let pos = |text: &str, needle: &str| text.find(needle).expect(needle);
+        assert!(
+            pos(&autonomous_referral, "steps=2000") < pos(&autonomous_referral, " autonomous")
+                && pos(&autonomous_referral, " autonomous") < pos(&autonomous_referral, " flicker")
+                && pos(&autonomous_referral, " flicker") < pos(&autonomous_referral, " input="),
+            "{autonomous_referral}"
+        );
+        assert_ne!(
+            pnoise(2_000, true, None, 0).identity_text(),
+            pnoise(4_000, true, None, 0).identity_text()
+        );
+        assert_eq!(
+            SimulationRequest::pnoise(
+                "pnoiserc",
+                1e-3,
+                1,
+                "out",
+                300.0,
+                1700.0,
+                2,
+                2_000,
+                Some("IPROBE".to_string()),
+                1,
+                true,
+            )
+            .analysis,
+            pnoise(2_000, true, Some("IPROBE"), 1)
+        );
+    }
+
+    #[test]
+    fn pac_autonomous_run_bound_period_echoes_solved_and_k0_matches_direct() {
+        // E2E through `run_bound`: the summary period is the
+        // SOLVED period (exactly the standalone autonomous PSS
+        // period at the same guess/steps/accuracy, and the core
+        // direct `periodic_ac_with_trajectory` period), JSON
+        // carries it in the existing `period` field with
+        // `"trajectory":"pss-autonomous"` and no new keys, and
+        // the k=0 preview magnitude matches the direct core
+        // solution within rel 1e-12.
+        let root = package_unique_temp();
+        let circuit = pac_autonomous_ring_circuit();
+        let steps = PAC_AUTONOMOUS_STEPS;
+        let standalone = pac_autonomous_standalone_period(&circuit, steps);
+        let f = (1.0 / standalone) * 1.1;
+        let analysis = Analysis::Pac {
+            period: PAC_AUTONOMOUS_PERIOD_GUESS,
+            harmonics: 5,
+            input_source: "IPROBE".to_string(),
+            start_frequency: f,
+            stop_frequency: f,
+            points: 1,
+            trajectory_steps: steps,
+            autonomous: true,
+        };
+        let summary =
+            run_bound_for_test(&root, &circuit, &analysis, AccuracyMode::Moderate, false).unwrap();
+        println!("pac-autonomous summary: {}", summary.to_json());
+        let counters = summary.pac().expect("pac counters");
+        assert_eq!(
+            counters.trajectory,
+            PacTrajectory::PssAutonomous {
+                steps_per_period: steps
+            }
+        );
+        assert_eq!(
+            counters.period, standalone,
+            "summary period is the solved period"
+        );
+        assert_eq!(counters.samples_per_period, steps);
+        let json = summary.to_json();
+        assert!(
+            json.contains(&format!(
+                "\"pac\":{{\"period\":{},",
+                format_voltage(standalone)
+            )),
+            "JSON period field must carry the solved period: {json}"
+        );
+        assert!(
+            json.contains(
+                "\"trajectory\":\"pss-autonomous\",\"trajectorySteps\":200,\
+                 \"trajectoryPhaseTime\":"
+            ),
+            "{json}"
+        );
+        let direct = circuit
+            .periodic_ac_with_trajectory(
+                &PacOptions {
+                    period: PAC_AUTONOMOUS_PERIOD_GUESS,
+                    harmonics: 5,
+                    input_source: "IPROBE".to_string(),
+                    input_frequencies: vec![f],
+                },
+                PacTrajectory::PssAutonomous {
+                    steps_per_period: steps,
+                },
+                AccuracyMode::Moderate,
+            )
+            .unwrap();
+        assert_eq!(direct.period, standalone);
+        let via_summary = pac_k0_node_magnitude(&summary, "n1").unwrap();
+        let via_direct = direct.value_at(0, 0, "n1").unwrap().magnitude();
+        let rel = (via_summary - via_direct).abs() / via_direct;
+        println!(
+            "pac-autonomous k0 n1: summary={via_summary:e} direct={via_direct:e} rel={rel:e} \
+             period={standalone:e} guess={PAC_AUTONOMOUS_PERIOD_GUESS:e} \
+             rel_vs_guess={:e}",
+            (standalone - PAC_AUTONOMOUS_PERIOD_GUESS).abs() / PAC_AUTONOMOUS_PERIOD_GUESS
+        );
+        assert!(via_summary.is_finite() && via_summary > 0.0);
+        assert!(rel <= 1e-12, "run_bound vs direct core k0 rel {rel:e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pxf_autonomous_k0_matches_pac_autonomous() {
+        // PXF (single probe) k=0 equals PAC at the same probe,
+        // frequency, steps, and guess through `run_bound` (the
+        // core gate-4 identity, band rel 1e-12 here measured).
+        let root = package_unique_temp();
+        let circuit = pac_autonomous_ring_circuit();
+        let steps = PAC_AUTONOMOUS_STEPS;
+        let standalone = pac_autonomous_standalone_period(&circuit, steps);
+        let f = (1.0 / standalone) * 1.1;
+        let pac_summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Pac {
+                period: PAC_AUTONOMOUS_PERIOD_GUESS,
+                harmonics: 5,
+                input_source: "IPROBE".to_string(),
+                start_frequency: f,
+                stop_frequency: f,
+                points: 1,
+                trajectory_steps: steps,
+                autonomous: true,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        let pxf_summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Pxf {
+                period: PAC_AUTONOMOUS_PERIOD_GUESS,
+                harmonics: 5,
+                input_sources: vec!["IPROBE".to_string()],
+                start_frequency: f,
+                stop_frequency: f,
+                points: 1,
+                trajectory_steps: steps,
+                autonomous: true,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("pxf-autonomous summary: {}", pxf_summary.to_json());
+        let counters = pxf_summary.pxf().expect("pxf counters");
+        assert_eq!(
+            counters.trajectory,
+            PacTrajectory::PssAutonomous {
+                steps_per_period: steps
+            }
+        );
+        assert_eq!(counters.period, standalone);
+        assert!(
+            pxf_summary
+                .to_json()
+                .contains("\"trajectory\":\"pss-autonomous\"")
+        );
+        let pac_k0 = pac_k0_node_magnitude(&pac_summary, "n1").unwrap();
+        let pxf_k0 = pxf_first_k0_node_magnitude(&pxf_summary, "n1").unwrap();
+        let rel = (pxf_k0 - pac_k0).abs() / pac_k0;
+        println!("pxf-autonomous k0 n1: pac={pac_k0:e} pxf={pxf_k0:e} rel={rel:e}");
+        assert!(pxf_k0.is_finite() && pxf_k0 > 0.0);
+        assert!(
+            rel <= 1e-12,
+            "PXF-autonomous vs PAC-autonomous k0 rel {rel:e}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnoise_autonomous_finite_and_slope_spot() {
+        // Simulate-level slope spot (coarse band, mirroring the
+        // core gate-6 derivation at the arm's default flicker,
+        // where the KF=1e-25 POST term is negligible against the
+        // white term and the slope is the white rho^-2 pole
+        // slope): densities at rho=0.03 and rho=0.1 from the m=1
+        // harmonic of the SOLVED f0, ascending-frequency sweep,
+        // log-slope in the coarse band [-2.8, -1.2].
+        let root = package_unique_temp();
+        let circuit = pac_autonomous_ring_circuit();
+        let steps = PAC_AUTONOMOUS_STEPS;
+        let standalone = pac_autonomous_standalone_period(&circuit, steps);
+        let f0 = 1.0 / standalone;
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Pnoise {
+                period: PAC_AUTONOMOUS_PERIOD_GUESS,
+                harmonics: 5,
+                output_node: "n1".to_string(),
+                start_frequency: f0 * 1.03,
+                stop_frequency: f0 * 1.1,
+                points: 2,
+                trajectory_steps: steps,
+                input_source: None,
+                conversion_sideband: 0,
+                autonomous: true,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("pnoise-autonomous summary: {}", summary.to_json());
+        let counters = summary.pnoise().expect("pnoise counters");
+        assert_eq!(
+            counters.trajectory,
+            PacTrajectory::PssAutonomous {
+                steps_per_period: steps
+            }
+        );
+        assert_eq!(counters.period, standalone);
+        assert!(
+            summary
+                .to_json()
+                .contains("\"trajectory\":\"pss-autonomous\"")
+        );
+        let sweep = summary.sweep().expect("pnoise sweep");
+        let signal = sweep
+            .signals
+            .iter()
+            .find(|signal| signal.name == "outputDensity")
+            .expect("outputDensity");
+        assert_eq!(signal.preview.len(), 2);
+        // Ascending axis: preview[0] is rho=0.03, preview[1] rho=0.1.
+        let (s_rho03, s_rho10) = (signal.preview[0].1, signal.preview[1].1);
+        assert!(
+            s_rho03.is_finite() && s_rho03 > 0.0,
+            "S(rho=.03)={s_rho03:e}"
+        );
+        assert!(
+            s_rho10.is_finite() && s_rho10 > 0.0,
+            "S(rho=.1)={s_rho10:e}"
+        );
+        let slope = (s_rho03 / s_rho10).ln() / (0.03f64 / 0.1f64).ln();
+        println!(
+            "pnoise-autonomous slope spot: S(rho=0.03)={s_rho03:e} S(rho=0.1)={s_rho10:e} \
+             slope={slope:e} (coarse band [-2.8, -1.2], white limit -2)"
+        );
+        assert!(s_rho03 > s_rho10, "density must rise toward the m=1 pole");
+        assert!(
+            (-2.8..=-1.2).contains(&slope),
+            "slope {slope:e} outside coarse band [-2.8, -1.2] \
+             (S_rho03={s_rho03:e}, S_rho10={s_rho10:e})"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnoise_autonomous_referral_runs_and_derived_rho_refusal_surfaces_named() {
+        // Autonomous + referral composes: the admitted pair
+        // (f_in at rho=0.1 from m=1, f_out = f_in + f0_solved at
+        // rho=0.1 from m=2, kappa=1) runs with finite referred
+        // density, and the derived-axis rho refusal (f_in at
+        // rho=0.01) surfaces by name as a Runtime error from the
+        // core conversion guard at the solved f0.
+        let root = package_unique_temp();
+        let circuit = pac_autonomous_ring_circuit();
+        let steps = PAC_AUTONOMOUS_STEPS;
+        let standalone = pac_autonomous_standalone_period(&circuit, steps);
+        let f0 = 1.0 / standalone;
+        let make = |f_out: f64| Analysis::Pnoise {
+            period: PAC_AUTONOMOUS_PERIOD_GUESS,
+            harmonics: 5,
+            output_node: "n1".to_string(),
+            start_frequency: f_out,
+            stop_frequency: f_out,
+            points: 1,
+            trajectory_steps: steps,
+            input_source: Some("IPROBE".to_string()),
+            conversion_sideband: 1,
+            autonomous: true,
+        };
+        let admitted = run_bound_for_test(
+            &root,
+            &circuit,
+            &make(f0 * 2.1),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("pnoise-autonomous referral summary: {}", admitted.to_json());
+        let counters = admitted.pnoise().expect("pnoise counters");
+        assert_eq!(
+            counters.trajectory,
+            PacTrajectory::PssAutonomous {
+                steps_per_period: steps
+            }
+        );
+        assert_eq!(counters.period, standalone);
+        assert_eq!(counters.input_source, Some("IPROBE".to_string()));
+        assert_eq!(counters.conversion_sideband, 1);
+        assert!(counters.integrated_input_variance.is_some());
+        let referred = pnoise_referred_density(&admitted, "n1").unwrap();
+        let sweep = admitted.sweep().expect("referral sweep");
+        assert_eq!(
+            sweep.signals.len(),
+            2,
+            "{:?}",
+            sweep.signals.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+        println!(
+            "pnoise-autonomous referral: referred_sqrt={referred:e} \
+             output_preview={:?} referred_preview={:?}",
+            sweep.signals[0].preview, sweep.signals[1].preview
+        );
+        assert!(referred.is_finite() && referred > 0.0);
+        assert!(sweep.signals[0].preview[0].1.is_finite() && sweep.signals[0].preview[0].1 > 0.0);
+        assert!(sweep.signals[1].preview[0].1.is_finite() && sweep.signals[1].preview[0].1 > 0.0);
+
+        // Derived-axis guard refusal: f_in = f0*1.01 (rho=0.01
+        // from m=1), f_out = f_in + f0_solved.
+        let refused_f_out = f0 * 1.01 + f0;
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &make(refused_f_out),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        println!("pnoise-autonomous derived rho refusal (expected): {error}");
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error.message().contains("PNoise conversion autonomous"),
+            "{error}"
+        );
+        assert!(error.message().contains("RHO_MIN"), "{error}");
+        assert!(error.message().contains("f0_solved"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pac_autonomous_rho_and_steps_floor_refusals_surface_named() {
+        // Rho guard: a PAC input exactly at the solved f0
+        // (rho=0 from m=1) is refused by name as Runtime after
+        // the trajectory acquisition. Steps floor:
+        // autonomous with steps=0 is NOT pre-checked in resolve
+        // and is refused by the core floor by name at run time
+        // (PAC and PXF share the trajectory validation label).
+        let root = package_unique_temp();
+        let circuit = pac_autonomous_ring_circuit();
+        let steps = PAC_AUTONOMOUS_STEPS;
+        let standalone = pac_autonomous_standalone_period(&circuit, steps);
+        let f0 = 1.0 / standalone;
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Pac {
+                period: PAC_AUTONOMOUS_PERIOD_GUESS,
+                harmonics: 5,
+                input_source: "IPROBE".to_string(),
+                start_frequency: f0,
+                stop_frequency: f0,
+                points: 1,
+                trajectory_steps: steps,
+                autonomous: true,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        println!("pac-autonomous rho refusal (expected): {error}");
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(error.message().contains("PAC autonomous"), "{error}");
+        assert!(error.message().contains("RHO_MIN"), "{error}");
+        assert!(error.message().contains("f0_solved"), "{error}");
+
+        for analysis in [
+            Analysis::Pac {
+                period: PAC_AUTONOMOUS_PERIOD_GUESS,
+                harmonics: 1,
+                input_source: "IPROBE".to_string(),
+                start_frequency: 300.0,
+                stop_frequency: 300.0,
+                points: 1,
+                trajectory_steps: 0,
+                autonomous: true,
+            },
+            Analysis::Pxf {
+                period: PAC_AUTONOMOUS_PERIOD_GUESS,
+                harmonics: 1,
+                input_sources: vec!["IPROBE".to_string()],
+                start_frequency: 300.0,
+                stop_frequency: 300.0,
+                points: 1,
+                trajectory_steps: 0,
+                autonomous: true,
+            },
+        ] {
+            // resolve passes it through untouched (core owns it).
+            assert_eq!(
+                analysis.resolve(&circuit).unwrap(),
+                analysis,
+                "{analysis:?}"
+            );
+            let error =
+                run_bound_for_test(&root, &circuit, &analysis, AccuracyMode::Moderate, false)
+                    .unwrap_err();
+            println!("autonomous steps=0 floor refusal (expected): {error}");
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+            assert!(
+                error.message().contains(
+                    "PAC autonomous PSS trajectory steps_per_period 0 is below the minimum 5"
+                ),
+                "{error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pac_autonomous_trajectory_work_cap_refusal_surfaces_named() {
+        // n=42 ladder (41 non-ground nodes + the VLO branch, as
+        // in `pnoise_run_bound_referral_named_refusals_surface`)
+        // at steps=20_000 autonomous: work = (42 + 2) * 20_000 =
+        // 880_000 > 200_000, refused by name BEFORE any shooting.
+        let root = package_unique_temp();
+        let mut ladder = Circuit::new();
+        let mut previous = ladder.node("n0");
+        let ground = ladder.ground();
+        ladder.voltage_waveform(
+            "VLO",
+            previous,
+            ground,
+            crate::Waveform::Sine {
+                offset: 0.0,
+                amplitude: 2.0,
+                frequency: 1.0e3,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        for index in 1..=40 {
+            let node = ladder.node(&format!("n{index}"));
+            ladder.resistor(&format!("R{index}"), previous, node, 1_000.0);
+            previous = node;
+        }
+        let n = ladder.unknowns();
+        println!("pac-autonomous work-cap ladder unknowns n={n}");
+        assert_eq!(n, 42, "ladder fixture must be the n=42 cap fixture");
+        let error = run_bound_for_test(
+            &root,
+            &ladder,
+            &Analysis::Pac {
+                period: 1e-3,
+                harmonics: 1,
+                input_source: "VLO".to_string(),
+                start_frequency: 300.0,
+                stop_frequency: 300.0,
+                points: 1,
+                trajectory_steps: 20_000,
+                autonomous: true,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        println!("pac-autonomous work-cap refusal (expected): {error}");
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error
+                .message()
+                .contains("PAC autonomous PSS trajectory work estimate 880000")
+                && error.message().contains("(42 + 2) * 20000")
+                && error.message().contains("exceeds the cap 200000"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // --- Analysis::Pnoise (periodic noise) ---
 
     /// LTI resistive divider on a large 1 kHz sine LO (`VLO`, 2 V,
@@ -11832,6 +12823,7 @@ mod tests {
             trajectory_steps: 0,
             input_source: None,
             conversion_sideband: 0,
+            autonomous: false,
         }
     }
 
@@ -11961,6 +12953,7 @@ mod tests {
                 trajectory_steps,
                 input_source: None,
                 conversion_sideband: 0,
+                autonomous: false,
             }
         };
         let analysis = variant(1e-3, 1, "out", 300.0, 1700.0, 2, 0);
@@ -12030,8 +13023,9 @@ mod tests {
         // analysis only, trailing `trajectory_steps`, generic
         // setters chain onto it, an empty output node is carried
         // as the empty string (the documented default).
-        let request =
-            SimulationRequest::pnoise("pnoiserc", 1e-3, 1, "out", 300.0, 1700.0, 2, 0, None, 0);
+        let request = SimulationRequest::pnoise(
+            "pnoiserc", 1e-3, 1, "out", 300.0, 1700.0, 2, 0, None, 0, false,
+        );
         assert_eq!(request.schematic_name, "pnoiserc");
         assert_eq!(request.analysis, analysis);
         assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
@@ -12042,7 +13036,7 @@ mod tests {
         assert_eq!(request.temperature_k, None);
         assert!(request.with_persist(true).persist);
         let defaulted =
-            SimulationRequest::pnoise("pnoiserc", 1e-3, 1, "", 300.0, 1700.0, 2, 0, None, 0);
+            SimulationRequest::pnoise("pnoiserc", 1e-3, 1, "", 300.0, 1700.0, 2, 0, None, 0, false);
         assert_eq!(
             defaulted.analysis,
             variant(1e-3, 1, "", 300.0, 1700.0, 2, 0)
@@ -12074,6 +13068,7 @@ mod tests {
             trajectory_steps: 0,
             input_source: None,
             conversion_sideband: 0,
+            autonomous: false,
         };
         assert!(
             analysis.identity_text().ends_with(&format!("{token}\n")),
@@ -12540,6 +13535,7 @@ mod tests {
             trajectory_steps: 0,
             input_source: None,
             conversion_sideband: 0,
+            autonomous: false,
         };
         let summary =
             run_bound_for_test(&root, &circuit, &analysis, AccuracyMode::Moderate, false).unwrap();
@@ -12705,6 +13701,7 @@ mod tests {
             trajectory_steps: 0,
             input_source: None,
             conversion_sideband: 0,
+            autonomous: false,
         };
         let summary = run_bound(
             &root,
@@ -12884,6 +13881,7 @@ mod tests {
             trajectory_steps: 0,
             input_source: None,
             conversion_sideband: 0,
+            autonomous: false,
         };
         let error =
             run_bound_for_test(&root, &circuit, &many, AccuracyMode::Moderate, false).unwrap_err();
@@ -12902,6 +13900,7 @@ mod tests {
             trajectory_steps: 0,
             input_source: None,
             conversion_sideband: 0,
+            autonomous: false,
         };
         let error = run_bound_for_test(&root, &circuit, &crossing, AccuracyMode::Moderate, false)
             .unwrap_err();
@@ -12969,6 +13968,7 @@ mod tests {
             trajectory_steps: steps,
             input_source: input_source.map(str::to_string),
             conversion_sideband: kappa,
+            autonomous: false,
         };
         let flicker = " flicker kf=0.0000000000000000000000001 af=1 \
                        gamma=0.6666666666666666 cox=0.017265666234960002";
@@ -13034,6 +14034,7 @@ mod tests {
             0,
             Some("VLO".to_string()),
             0,
+            false,
         );
         assert_eq!(built.analysis, referral(Some("VLO"), 0, 0));
     }
@@ -13114,6 +14115,7 @@ mod tests {
             trajectory_steps: 0,
             input_source: input_source.map(str::to_string),
             conversion_sideband: 0,
+            autonomous: false,
         };
         assert_eq!(
             referral(None).resolve(&circuit).unwrap(),
@@ -13409,6 +14411,7 @@ mod tests {
             stop_frequency: stop,
             points,
             trajectory_steps: 0,
+            autonomous: false,
             input_source,
             conversion_sideband: kappa,
         };
