@@ -1005,3 +1005,399 @@ fn bsim4_flicker_card_legacy_pin_and_resurrection_op() {
     assert!(resurrected.output_density[0] > thermal.output_density[0]);
     assert_eq!(resurrected.output_density, reference.output_density);
 }
+
+// ---------------------------------------------------------------------
+// Temperature corners in OP noise: the Level-1 `gm`/`Id` evaluation
+// and the diode `4 k T` prefactor follow the noise-effective
+// temperature (circuit temperature when set, otherwise the explicit
+// `NoiseParameters::temperature_k`); the BSIM4 arm follows its
+// temperature-adjusted card (circuit temperature when set, otherwise
+// the card's own temperature), as the stamps do. Expectations are
+// closed forms derived in-test from the model fields and the
+// operating-point voltages -- never from engine noise internals.
+// ---------------------------------------------------------------------
+
+/// Common-source Level-1 fixture for the temperature gates: supply
+/// 100 V, gate bias 0.5 V (nominal overdrive 0.1 V, so the
+/// `kt1=-1e-3` shift at 350 K is a large fraction of the overdrive
+/// and the hot/nominal `gm` separation is >1% -- at 0.6 V the
+/// `kt1`/`ute` factors nearly cancel in `gm`), `RD = 1e5` ohm,
+/// `W/L = 10`, `lambda = gamma(card) = 0`. With `lambda = 0` the
+/// drain-node transfer for either current source (`RD`'s own or the
+/// MOSFET's drain-source source, both in parallel with `RD` between
+/// AC grounds) is exactly `Z = RD`, and in saturation
+/// `gm = beta(T) * (Vgs - Vth(T))` with
+/// `Vth(T) = VTO + kt1 (T - TNOM)` and
+/// `beta(T) = kp W/L (T / TNOM)^ute`. Flicker is zeroed through the
+/// parameters in every gate below, isolating the thermal term.
+fn level1_temperature_fixture(kt1: f64, ute: f64) -> Circuit {
+    let mut circuit = Circuit::new();
+    let vdd = circuit.node("vdd");
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd, ground, 100.0);
+    circuit.voltage_source_ac("VIN", input, ground, 0.5, Complex::real(1.0));
+    circuit.resistor("RD", vdd, output, 1.0e5);
+    let driver = MosfetModel {
+        lambda: 0.0,
+        gamma: 0.0,
+        kt1,
+        ute,
+        ..MosfetModel::nmos(0.4, 1.0e-3)
+    };
+    circuit.mosfet("M1", output, input, ground, ground, 10.0, 1.0, driver);
+    circuit
+}
+
+/// Saturation `gm` of [`level1_temperature_fixture`] at gate voltage
+/// `vgs`, evaluated closed-form at device temperature `t_eval` from
+/// the card fields (`kp = 1e-3`, `VTO = 0.4`, `W/L = 10`).
+fn level1_gm_closed_form(vgs: f64, t_eval: f64, kt1: f64, ute: f64) -> f64 {
+    let vth = 0.4 + kt1 * (t_eval - TEMPERATURE);
+    let beta = 1.0e-3 * 10.0 / 1.0 * (t_eval / TEMPERATURE).powf(ute);
+    let vov = vgs - vth;
+    assert!(
+        vov > 0.0,
+        "temperature gate must stay in saturation: vov={vov:e}"
+    );
+    beta * vov
+}
+
+/// Expected output density of [`level1_temperature_fixture`] at
+/// 1 kHz with flicker zeroed: `RD^2 * 4 k T_pref * (1/RD + gamma gm)`,
+/// with `gamma = 2/3` (the default `NoiseParameters::gamma`).
+fn level1_expected_density(vgs: f64, t_prefactor: f64, t_eval: f64, kt1: f64, ute: f64) -> f64 {
+    let gm = level1_gm_closed_form(vgs, t_eval, kt1, ute);
+    let load = 1.0e5;
+    load * load * 4.0 * BOLTZMANN * t_prefactor * (1.0 / load + (2.0 / 3.0) * gm)
+}
+
+#[test]
+fn level1_op_noise_gm_uses_effective_temperature() {
+    // Audit repro, closed. Pre-change (measured by running this
+    // fixture before the fix): actual density at 350 K was
+    // 1.3079348193333328e-13 on every path -- the nominal-`gm`
+    // prediction to ~4e-16 relative -- while the at-temperature
+    // prediction is 1.5528237233746298e-13. Post-change the density
+    // must equal the at-temperature prediction (1e-9 band) and
+    // differ from the nominal prediction measurably (>1% and in
+    // bits). Paths: explicit parameter temperature alone, circuit
+    // corner with parameter temperature, and circuit corner with a
+    // nominal parameter temperature (circuit temperature wins the
+    // evaluation; the `4 k T` prefactor still follows the
+    // parameters, as every arm's does).
+    const BAND: f64 = 1.0e-9;
+    const HOT: f64 = 350.0;
+    let parameters_hot = NoiseParameters {
+        temperature_k: HOT,
+        flicker_kf: 0.0,
+        ..NoiseParameters::default()
+    };
+    let parameters_nominal = NoiseParameters {
+        flicker_kf: 0.0,
+        ..NoiseParameters::default()
+    };
+    for (label, circuit_temp, parameters, t_prefactor) in [
+        ("params350-only", None, &parameters_hot, HOT),
+        ("circuit350+params350", Some(HOT), &parameters_hot, HOT),
+        (
+            "circuit350+paramsNominal",
+            Some(HOT),
+            &parameters_nominal,
+            TEMPERATURE,
+        ),
+    ] {
+        let mut circuit = level1_temperature_fixture(-1.0e-3, -1.5);
+        if let Some(t) = circuit_temp {
+            circuit.set_temperature_k(Some(t)).unwrap();
+        }
+        let op = circuit.operating_point().unwrap();
+        let vgs = op.voltage("in").unwrap();
+        let vds = op.voltage("out").unwrap() - op.voltage("0").unwrap_or(0.0);
+        let vov_hot = vgs - (0.4 + (-1.0e-3) * (HOT - TEMPERATURE));
+        assert!(
+            vds > vov_hot && vov_hot > 0.0,
+            "saturation gate ({label}): vds={vds:e} vov_hot={vov_hot:e}"
+        );
+        let expected_hot = level1_expected_density(vgs, t_prefactor, HOT, -1.0e-3, -1.5);
+        let expected_nominal =
+            level1_expected_density(vgs, t_prefactor, TEMPERATURE, -1.0e-3, -1.5);
+        let result = circuit
+            .noise_with_parameters("out", "VIN", 1.0e3, 1.0e3, 1, parameters)
+            .unwrap();
+        let actual = result.output_density[0];
+        println!(
+            "L1 effective-temp {label}: vgs={vgs:e} vds={vds:e} actual={actual:e} \
+             expected_hot={expected_hot:e} rel_hot={:e} expected_nominal={expected_nominal:e} \
+             rel_vs_nominal={:e} bits_differ={}",
+            relative(actual, expected_hot),
+            relative(actual, expected_nominal),
+            actual.to_bits() != expected_nominal.to_bits()
+        );
+        assert!(
+            relative(actual, expected_hot) < BAND,
+            "L1 noise gm must evaluate at the effective temperature ({label}): \
+             expected {expected_hot:e}, got {actual:e}"
+        );
+        assert!(
+            relative(actual, expected_nominal) > 0.01,
+            "hot density must differ measurably from the nominal prediction ({label}): \
+             actual {actual:e} vs nominal {expected_nominal:e}"
+        );
+        assert_ne!(
+            actual.to_bits(),
+            expected_nominal.to_bits(),
+            "hot density must not be the nominal-evaluator value ({label})"
+        );
+    }
+}
+
+#[test]
+fn level1_op_noise_zero_temperature_coefficients_bit_identical_at_350k() {
+    // Hard guard for the fix above: a `kt1 = ute = 0` card evaluates
+    // bit-identically at any temperature. The constants below were
+    // recorded by running this exact fixture BEFORE the fix (gate
+    // 0.5 V / 100 V / 1e5 ohm, 1 kHz, flicker zeroed) and are pinned
+    // exactly -- the pre-change 350 K density was
+    // 1.3079348193333328e-13 (bits 0x3d426854f1a140c9) on both the
+    // explicit-parameter and circuit-corner paths. The unmodified
+    // pre-existing noise goldens in this file must also keep passing.
+    let recorded_350 = 1.3079348193333328e-13_f64;
+    let recorded_nominal = 1.1216475314939994e-13_f64;
+    let parameters_hot = NoiseParameters {
+        temperature_k: 350.0,
+        flicker_kf: 0.0,
+        ..NoiseParameters::default()
+    };
+    let parameters_nominal = NoiseParameters {
+        flicker_kf: 0.0,
+        ..NoiseParameters::default()
+    };
+    for (label, circuit_temp, parameters, recorded) in [
+        ("params350-only", None, &parameters_hot, recorded_350),
+        (
+            "circuit350+params350",
+            Some(350.0),
+            &parameters_hot,
+            recorded_350,
+        ),
+        (
+            "circuit350+paramsNominal",
+            Some(350.0),
+            &parameters_nominal,
+            recorded_nominal,
+        ),
+    ] {
+        let mut circuit = level1_temperature_fixture(0.0, 0.0);
+        if let Some(t) = circuit_temp {
+            circuit.set_temperature_k(Some(t)).unwrap();
+        }
+        let result = circuit
+            .noise_with_parameters("out", "VIN", 1.0e3, 1.0e3, 1, parameters)
+            .unwrap();
+        let actual = result.output_density[0];
+        println!(
+            "L1 zero-coeff {label}: actual={actual:e} recorded={recorded:e} bits match={}",
+            actual.to_bits() == recorded.to_bits()
+        );
+        assert_eq!(
+            actual, recorded,
+            "zero-coefficient card must be bit-identical to the pre-change density ({label})"
+        );
+    }
+}
+
+#[test]
+fn diode_op_noise_prefactor_uses_effective_temperature() {
+    // The diode evaluator already ran at the circuit-effective
+    // temperature (the stamp temperature); its `4 k T` prefactor
+    // took `parameters.temperature_k` verbatim. Post-change the
+    // prefactor follows the noise-effective temperature (circuit
+    // temperature when set, otherwise the parameters), so when a
+    // circuit corner is set evaluator and prefactor coincide even
+    // under a nominal explicit parameter temperature. Fixture:
+    // `xti = 2` diode (so the evaluator temperature moves the
+    // saturation current), `vd` target 0.5 V at 350 K, derived
+    // closed-form in-test (`Is(T) = Is (T/TNOM)^2`, `vt` is the
+    // unrescaled card field). Pre-change measured (this fixture,
+    // circuit 350 K + nominal parameters): actual =
+    // 1.7095424669005972e-16, the nominal-prefactor prediction;
+    // the aligned prediction is 1.8897559212328884e-16 at the OP
+    // voltage (recomputed below at the same voltage).
+    const BAND: f64 = 1.0e-9;
+    const HOT: f64 = 350.0;
+    let model = DiodeModel {
+        xti: 2.0,
+        ..DiodeModel::default()
+    };
+    let resistance = 100_000.0;
+    let vt = model.emission * model.thermal_voltage;
+    let is_hot = model.saturation_current * (HOT / TEMPERATURE).powf(model.xti);
+    let vd_target = 0.5;
+    assert!(
+        vd_target
+            < diode_vcrit(&DiodeModel {
+                saturation_current: is_hot,
+                ..model
+            }),
+        "diode temperature gate must stay below the evaluator cap"
+    );
+    let id_target = is_hot * ((vd_target / vt).exp() - 1.0);
+    let bias = vd_target + id_target * resistance;
+    let (mut circuit, output) = diode_to_ground(model, resistance, bias);
+    circuit.set_temperature_k(Some(HOT)).unwrap();
+    let op = circuit.operating_point().unwrap();
+    let vd = op.voltage_at(output);
+    println!("diode effective-temp: vd_op={vd:e} (target {vd_target:e}) Is_hot={is_hot:e}");
+    assert!(
+        (vd - vd_target).abs() < 1e-6,
+        "OP must land on the target bias: {vd:e}"
+    );
+    let exponential = (vd / vt).exp();
+    let id = is_hot * (exponential - 1.0);
+    let gd = is_hot / vt * exponential;
+    let transfer = 1.0 / (1.0 / resistance + gd);
+    for (label, params_temp) in [
+        ("circuit350+params350", HOT),
+        ("circuit350+paramsNominal", TEMPERATURE),
+    ] {
+        let parameters = NoiseParameters {
+            temperature_k: params_temp,
+            flicker_kf: 0.0,
+            ..NoiseParameters::default()
+        };
+        // Resistor prefactor follows the parameters (every arm);
+        // the diode thermal prefactor follows the noise-effective
+        // temperature (350 K here: the circuit corner wins).
+        let expected = transfer
+            * transfer
+            * (4.0 * BOLTZMANN * params_temp / resistance
+                + 2.0 * ELECTRON_CHARGE * id.abs()
+                + 4.0 * BOLTZMANN * HOT * gd);
+        let result = circuit
+            .noise_with_parameters("out", "VIN", 1.0e3, 1.0e3, 1, &parameters)
+            .unwrap();
+        let actual = result.output_density[0];
+        println!(
+            "diode effective-temp {label}: Id={id:e} gd={gd:e} actual={actual:e} \
+             expected={expected:e} rel_dev={:e}",
+            relative(actual, expected)
+        );
+        assert!(
+            relative(actual, expected) < BAND,
+            "diode prefactor must follow the circuit corner ({label}): \
+             expected {expected:e}, got {actual:e}"
+        );
+    }
+}
+
+#[test]
+fn bsim4_op_noise_gm_uses_circuit_temperature() {
+    // The BSIM4 arm was already temperature-aware: it evaluates
+    // through `bsim4_card_at_temperature` (circuit temperature when
+    // set, otherwise the card's own `temperature_k`), exactly like
+    // the OP/AC stamps, so its `gm` follows the circuit corner at
+    // every path. This pins that with a 350 K circuit corner
+    // against a prediction derived in-test from the public card
+    // equations (`terminal_currents` of the demo card spread to
+    // 350 K) at the operating-point voltages -- not from engine
+    // noise internals. The params-only path is pinned to the card's
+    // own (nominal) temperature resolution, documenting that an
+    // explicit `NoiseParameters` temperature alone does not move
+    // the BSIM4 evaluator (nor the stamps); only its `4 k T`
+    // prefactor follows the parameters there.
+    const BAND: f64 = 1.0e-9;
+    const HOT: f64 = 350.0;
+    let make = || {
+        let mut card = match DeviceModelPackage::open_demo_bsim4().device("nmos") {
+            Some(DeviceModel::Bsim4(card)) => *card,
+            other => panic!("open_demo_bsim4 must declare an nmos card: {other:?}"),
+        };
+        card.width = 1.0e-3;
+        card.u0 = 0.8;
+        card.flicker_kf = Some(0.0);
+        let mut circuit = Circuit::new();
+        let vdd = circuit.node("vdd");
+        let gate = circuit.node("gate");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_source("VDD", vdd, ground, 1.8);
+        circuit.voltage_source_ac("VG", gate, ground, 0.9, Complex::real(1.0));
+        circuit.resistor("RD", vdd, output, 2_000.0);
+        circuit.bsim4_mosfet("M1", output, gate, ground, ground, card);
+        (circuit, card)
+    };
+    // (circuit temp, params temp, card temp for the prediction)
+    for (label, circuit_temp, params_temp, card_temp) in [
+        ("circuit350+params350", Some(HOT), HOT, HOT),
+        ("params350-only", None, HOT, TEMPERATURE),
+        ("circuit350+paramsNominal", Some(HOT), TEMPERATURE, HOT),
+    ] {
+        let (mut circuit, card) = make();
+        if let Some(t) = circuit_temp {
+            circuit.set_temperature_k(Some(t)).unwrap();
+        }
+        let op = circuit.operating_point().unwrap();
+        let vgs = op.voltage("gate").unwrap();
+        let vds = op.voltage("out").unwrap();
+        assert!(
+            vds > 0.0,
+            "BSIM4 fixture must be in forward mode: vds={vds:e}"
+        );
+        let mut card_at = card;
+        card_at.temperature_k = card_temp;
+        let currents = card_at.terminal_currents(vgs, vds, 0.0);
+        // Gate and bulk are AC grounds (ideal sources), so the
+        // drain-node admittance seen by either current source is
+        // `1/RD + gds` and the transfer impedance is its reciprocal.
+        let transfer = 1.0 / (1.0 / 2_000.0 + currents.gds);
+        let expected = transfer
+            * transfer
+            * (4.0 * BOLTZMANN * params_temp / 2_000.0
+                + 4.0 * BOLTZMANN * params_temp * (2.0 / 3.0) * currents.gm);
+        let parameters = NoiseParameters {
+            temperature_k: params_temp,
+            flicker_kf: 0.0,
+            ..NoiseParameters::default()
+        };
+        let result = circuit
+            .noise_with_parameters("out", "VG", 1.0e3, 1.0e3, 1, &parameters)
+            .unwrap();
+        let actual = result.output_density[0];
+        println!(
+            "BSIM4 effective-temp {label}: vds={vds:e} gm={:e} gds={:e} actual={actual:e} \
+             expected={expected:e} rel_dev={:e}",
+            currents.gm,
+            currents.gds,
+            relative(actual, expected)
+        );
+        assert!(
+            relative(actual, expected) < BAND,
+            "BSIM4 noise gm must evaluate at the card temperature ({label}): \
+             expected {expected:e}, got {actual:e}"
+        );
+        if circuit_temp.is_some() {
+            // The corner must actually move the answer: the
+            // nominal-card prediction at the same voltages and
+            // prefactor differs measurably (probe: ~4.7%).
+            let mut card_nominal = card;
+            card_nominal.temperature_k = TEMPERATURE;
+            let nominal_currents = card_nominal.terminal_currents(vgs, vds, 0.0);
+            let nominal_transfer = 1.0 / (1.0 / 2_000.0 + nominal_currents.gds);
+            let expected_nominal = nominal_transfer
+                * nominal_transfer
+                * (4.0 * BOLTZMANN * params_temp / 2_000.0
+                    + 4.0 * BOLTZMANN * params_temp * (2.0 / 3.0) * nominal_currents.gm);
+            println!(
+                "BSIM4 effective-temp {label}: expected_nominal_card={expected_nominal:e} \
+                 rel_vs_nominal={:e}",
+                relative(actual, expected_nominal)
+            );
+            assert!(
+                relative(actual, expected_nominal) > 0.01,
+                "BSIM4 corner density must differ measurably from the nominal card ({label})"
+            );
+        }
+    }
+}

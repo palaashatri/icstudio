@@ -45,6 +45,29 @@
 //! The absolute drain current is used, so the equations apply to both
 //! polarities. The absolute diode current is used for the same reason.
 //!
+//! # Temperature
+//!
+//! The Level-1 OP-noise evaluation (the `gm` and `Id` behind both the
+//! thermal and flicker terms) now runs at the noise-effective device
+//! temperature: the circuit temperature when one is set
+//! ([`Circuit::set_temperature_k`]), otherwise
+//! [`NoiseParameters::temperature_k`]. That is the same resolution
+//! the diode prefactor below uses, and on the [`Circuit::noise`]
+//! default path -- which sets the parameter temperature from the
+//! circuit temperature -- it coincides with the circuit-effective
+//! temperature the OP/AC stamps evaluate at, so the noise `gm` is the
+//! stamped `gm` at the corner. (Previously the Level-1 arm called
+//! the nominal-temperature evaluator while the stamps and the `4 k T`
+//! prefactors followed the effective temperature, so a `kt1`/`ute`
+//! card's noise `gm`/`Id` ignored the corner entirely.) The BSIM4
+//! arm already evaluated through its temperature-adjusted card
+//! (circuit temperature when set, otherwise the card's own
+//! `temperature_k`, exactly as the stamps do) and is unchanged. A
+//! Level-1 card with `kt1 = ute = 0` evaluates bit-identically at
+//! every temperature (both temperature factors are exactly neutral),
+//! so zero-coefficient cards -- and every pre-existing noise golden
+//! on such cards -- are unchanged.
+//!
 //! # Input-referred noise
 //!
 //! `S_in(f) = S_out(f) / |A(f)|^2`, where `A` is the gain from the named
@@ -89,7 +112,8 @@
 
 use crate::{
     Circuit, Complex, Element, SimError, ac_frequencies, bsim4_operating_point,
-    diode_current_at_temperature, invalid, linalg::solve_complex, mosfet_operating_point,
+    diode_current_at_temperature, invalid, linalg::solve_complex,
+    mosfet_operating_point_at_temperature,
 };
 use icstudio_models::{
     BOLTZMANN_CONSTANT, ELECTRON_CHARGE, NOMINAL_TEMPERATURE_K, OXIDE_RELATIVE_PERMITTIVITY,
@@ -452,6 +476,15 @@ impl Circuit {
         parameters: &NoiseParameters,
     ) -> Vec<NoiseSource> {
         let four_kt = 4.0 * BOLTZMANN_CONSTANT * parameters.temperature_k;
+        // Noise-effective device temperature for the device
+        // evaluations below: the circuit temperature when one is set
+        // (the corner the OP/AC stamps use), otherwise the explicit
+        // noise temperature. Via `Circuit::noise` the parameter
+        // temperature is already the circuit-effective temperature,
+        // so the two resolutions coincide on the default path. The
+        // `4 k T` prefactor above still follows
+        // `parameters.temperature_k`, like every arm's prefactor.
+        let noise_temperature_k = self.temperature_k().unwrap_or(parameters.temperature_k);
         let mut sources = Vec::new();
         for element in self.elements() {
             match element {
@@ -473,7 +506,12 @@ impl Circuit {
                     model,
                     ..
                 } => {
-                    let device = mosfet_operating_point(
+                    // At the noise-effective temperature (module
+                    // docs, "Temperature"), not the nominal form:
+                    // the `kt1` threshold shift and `ute` mobility
+                    // factor then move `gm`/`Id` with the corner,
+                    // exactly as the OP/AC stamps evaluate them.
+                    let device = mosfet_operating_point_at_temperature(
                         point.voltage_at(*drain),
                         point.voltage_at(*gate),
                         point.voltage_at(*source),
@@ -481,6 +519,7 @@ impl Circuit {
                         *width,
                         *length,
                         model,
+                        noise_temperature_k,
                     );
                     let effective =
                         effective_noise_parameters(parameters, model.flicker_kf, model.flicker_af);
@@ -537,19 +576,26 @@ impl Circuit {
                     // temperature: the same temperature (and the same
                     // returned conductance) the AC stamp uses, exactly
                     // as the BSIM4 arm above uses its temperature-
-                    // adjusted card. This avoids importing the
-                    // Level-1 arm's nominal-temperature evaluator
-                    // inconsistency into the diode term. The `4 k T`
-                    // prefactor inside `diode_noise_psd` follows
-                    // `parameters.temperature_k`, like every other arm;
-                    // via `noise()` that is the circuit temperature, so
-                    // the two temperatures coincide on the default path.
+                    // adjusted card. The `4 k T` prefactor inside
+                    // `diode_noise_psd` now follows the same
+                    // noise-effective temperature as the Level-1 arm
+                    // (`noise_temperature_k`: circuit temperature when
+                    // set, otherwise `parameters.temperature_k`), so
+                    // evaluator and prefactor coincide whenever a
+                    // circuit temperature is set and on the default
+                    // `noise()` path (which sets the parameter
+                    // temperature from the circuit temperature). With
+                    // no circuit temperature and an explicit parameter
+                    // temperature the evaluator stays at the stamp
+                    // (nominal) temperature while the prefactor follows
+                    // the parameter temperature, like the `4 k T`
+                    // prefactors of every other arm.
                     let (current, conductance) =
                         diode_current_at_temperature(vd, model, self.effective_temperature_k());
                     sources.push(NoiseSource {
                         from: *anode,
                         to: *cathode,
-                        white: diode_noise_psd(current, conductance, parameters.temperature_k),
+                        white: diode_noise_psd(current, conductance, noise_temperature_k),
                         flicker: 0.0,
                     });
                 }
@@ -609,9 +655,11 @@ impl Circuit {
 /// model artifact beyond `vcrit`; the noise there follows the
 /// stamp-conductance convention above and the analytic gates keep
 /// `vd < vcrit`. `temperature_k` is the temperature of the `4 k T`
-/// prefactor supplied by the caller (OP: `NoiseParameters` temperature;
-/// periodic noise: the HB-context temperature, which is also the
-/// evaluator temperature there). `q` is [`ELECTRON_CHARGE`]
+/// prefactor supplied by the caller (OP noise: the noise-effective
+/// temperature, circuit temperature when set otherwise the
+/// `NoiseParameters` temperature; periodic noise: the HB-context
+/// temperature, which is also the evaluator temperature there).
+/// `q` is [`ELECTRON_CHARGE`]
 /// (1.602176634e-19 C, exact SI, from `icstudio-models`).
 pub(crate) fn diode_noise_psd(current_a: f64, conductance_s: f64, temperature_k: f64) -> f64 {
     2.0 * ELECTRON_CHARGE * current_a.abs()
