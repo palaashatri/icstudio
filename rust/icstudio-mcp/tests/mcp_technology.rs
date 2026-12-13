@@ -579,7 +579,7 @@ fn technology_update_rejects_stale_and_zero_revisions_and_writes_nothing() {
             "{{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":{expected}}}"
         );
         let responses = serve(&server, &[tool_call(id, "technology.update", &arguments)]);
-        assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+        assert_eq!(error_code(&responses[0]), -32004, "{responses:?}");
         assert_eq!(
             error_message(&responses[0]),
             format!("revision conflict: expected {expected}, current 2")

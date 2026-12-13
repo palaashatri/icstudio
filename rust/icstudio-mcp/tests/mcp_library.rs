@@ -666,7 +666,8 @@ fn view_manager_stale_revision_and_unknowns_write_nothing() {
             ),
         ],
     );
-    for response in &responses {
+    assert_eq!(error_code(&responses[0]), -32004, "{responses:?}");
+    for response in &responses[1..] {
         assert_eq!(error_code(response), -32001, "{response:?}");
     }
     assert_eq!(
@@ -783,7 +784,7 @@ fn stale_manager_revision_conflicts_and_writes_nothing() {
             ),
         ],
     );
-    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert_eq!(error_code(&responses[0]), -32004, "{responses:?}");
     assert_eq!(
         error_message(&responses[0]),
         format!("revision conflict: expected {stale}, current {revision}")
@@ -1069,7 +1070,7 @@ fn tools_list_advertises_the_twelve_new_tools_with_honest_annotations() {
         .filter_map(JsonValue::as_str)
         .collect();
     mutating.sort();
-    assert_eq!(mutating.len(), 37);
+    assert_eq!(mutating.len(), 47);
 
     let find = |name: &str| {
         tools

@@ -11,7 +11,8 @@
 //! `-32602`-before-`-32003` validation matrix (including stray
 //! steps arguments), the core step caps as named runtime
 //! refusals, and the additive `tools/list` schema. Experiments
-//! gain no trajectory argument (HB-only, deferred).
+//! accept the trajectory steps through their
+//! `pacSteps`/`pxfSteps`/`pnoiseSteps` keys.
 
 use std::io::Cursor;
 use std::path::PathBuf;

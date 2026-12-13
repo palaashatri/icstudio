@@ -1,6 +1,7 @@
 //! Replays the recorded JSON-RPC transcript and compares every response line
-//! with the M1 gateway. The scoped architecture claim is the only deliberate
-//! difference, exactly as in the M1 conformance suite. The M2 write surface
+//! with the M1 gateway. The scoped architecture claim and the `initialize`
+//! instructions are deliberate differences (normalized below), exactly as in
+//! the M1 conformance suite. The M2 write surface
 //! appends tool definitions to `tools/list` and result resources to
 //! `resources/list`; those responses are compared as the recorded prefix plus
 //! a validated, documented extension.
@@ -8,7 +9,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use icstudio_mcp::{CLAIM, McpServer};
+use icstudio_mcp::{CLAIM, INSTRUCTIONS, McpServer};
 use icstudio_platform::json::escape;
 
 fn oracle_root() -> PathBuf {
@@ -54,6 +55,10 @@ fn project_copy(snapshot: &str, target: &Path) -> PathBuf {
 /// The architecture claim recorded in the M1 transcript.
 const RECORDED_CLAIM: &str =
     "Java 25 Swing migration in progress; Rust M1 retained as conformance oracle";
+
+/// The `initialize` instructions recorded in the M1 transcript.
+const RECORDED_INSTRUCTIONS: &str =
+    "M1 read-only project gateway. Project mutations and solver execution are not exposed.";
 
 /// The recorded `tools/list` response the M2 surface deliberately extends.
 const RECORDED_TOOLS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":13,";
@@ -312,7 +317,9 @@ fn transcript_matches_the_m1_gateway_line_for_line() {
             assert_prompts_extension(expected, actual);
             continue;
         }
-        let normalized = actual.replace(&escape(CLAIM), &escape(RECORDED_CLAIM));
+        let normalized = actual
+            .replace(&escape(CLAIM), &escape(RECORDED_CLAIM))
+            .replace(&escape(INSTRUCTIONS), &escape(RECORDED_INSTRUCTIONS));
         assert_eq!(*expected, normalized, "response {index}");
     }
     let _ = std::fs::remove_dir_all(temporary);

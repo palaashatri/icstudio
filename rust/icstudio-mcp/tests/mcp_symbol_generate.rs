@@ -227,7 +227,7 @@ fn overwrite_uses_the_store_revision_matrix() {
             "{\"schematic\":\"amp\",\"overwrite\":true,\"expectedRevision\":99}",
         )],
     );
-    assert_eq!(error_code(&responses[0]), -32001);
+    assert_eq!(error_code(&responses[0]), -32004);
     assert_eq!(
         error_message(&responses[0]),
         "revision conflict: expected 99, current 1"
@@ -244,7 +244,7 @@ fn overwrite_uses_the_store_revision_matrix() {
             "{\"schematic\":\"amp\",\"overwrite\":true,\"expectedRevision\":0}",
         )],
     );
-    assert_eq!(error_code(&responses[0]), -32001);
+    assert_eq!(error_code(&responses[0]), -32004);
     assert_eq!(
         error_message(&responses[0]),
         "revision conflict: expected 0, current 1"
@@ -320,7 +320,7 @@ fn new_symbol_expected_revision_must_be_absent_or_zero() {
             "{\"schematic\":\"amp2\",\"expectedRevision\":5}",
         )],
     );
-    assert_eq!(error_code(&responses[0]), -32001);
+    assert_eq!(error_code(&responses[0]), -32004);
     assert_eq!(
         error_message(&responses[0]),
         "revision conflict: expected 5, current 0"
@@ -421,7 +421,7 @@ fn tools_list_advertises_symbol_generate_as_mutating_after_schematic_export() {
         .filter_map(|tool| tool.get("name"))
         .filter_map(JsonValue::as_str)
         .collect();
-    assert_eq!(mutating.len(), 37);
+    assert_eq!(mutating.len(), 47);
     assert!(mutating.contains(&"symbol.generate"));
 
     let names: Vec<&str> = tools

@@ -8,7 +8,8 @@
 //! fix-ups the service performs after the snapshot commits. Every manager
 //! tool takes an explicit `expectedRevision` guard; a stale guard is the
 //! service's `revision conflict: expected N, current M` wording verbatim
-//! as a `-32001` execution failure, and nothing is written. On success
+//! as a `-32004` execution failure (other failures `-32001`), and
+//! nothing is written. On success
 //! the structured result is the post-commit project summary
 //! ([`icstudio_project::ProjectSnapshot::summary_json`]), exactly the
 //! shape the CLI `project add-*` mutations print and `project.inspect`
@@ -82,8 +83,8 @@ fn manager_expected_revision(arguments: &JsonValue) -> Result<u64, String> {
 /// `mcp-<pid>-<expectedRevision>` and actor `mcp` (the CLI's
 /// `cli-<pid>-<revision>` / `cli` defaults under the MCP name), and the
 /// structured result is `service.snapshot().summary_json()` after the
-/// commit. Every service failure -- revision conflict included -- is a
-/// `-32001` carrying the service wording verbatim.
+/// commit. Every service failure is a `-32001` carrying the service
+/// wording verbatim, except a revision conflict, which is `-32004`.
 fn commit_manager_tool(
     server: &McpServer,
     id: &str,
@@ -109,7 +110,10 @@ fn commit_manager_tool(
         operation,
     ) {
         Ok(_) => tool_result(id, &service.snapshot().summary_json()),
-        Err(error) => error_response(id, -32001, &error.to_string()),
+        Err(error) => {
+            let message = error.to_string();
+            error_response(id, crate::execution_error_code(&message), &message)
+        }
     }
 }
 
@@ -162,8 +166,8 @@ impl McpServer {
     /// active-project requirement (`-32003`). An unknown source and an
     /// existing `newName` are the project model's named `-32001`
     /// errors (`library '<name>' does not exist` / `library '<name>'
-    /// already exists`), as is a stale `expectedRevision` (the
-    /// service's `revision conflict: expected N, current M` verbatim);
+    /// already exists`); a stale `expectedRevision` is the service's
+    /// `revision conflict: expected N, current M` verbatim as `-32004`;
     /// none of them writes anything. On success the structured result
     /// is the post-commit project summary, at the bumped revision.
     pub(crate) fn project_copy_library_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -191,7 +195,7 @@ impl McpServer {
     ///
     /// `oldName`/`newName`/`expectedRevision` validation, the
     /// `-32602`-before-`-32003` ordering, and the stale-revision
-    /// `-32001` are exactly as for `project.copyLibrary`; an unknown
+    /// `-32004` are exactly as for `project.copyLibrary` (other failures `-32001`); an unknown
     /// `oldName` is `library '<name>' does not exist` and an existing
     /// `newName` (including renaming to itself) is `library '<name>'
     /// already exists`, neither of which writes anything. On success
@@ -225,8 +229,8 @@ impl McpServer {
     /// Missing or wrong-typed `name`/`expectedRevision` fields and a
     /// wrong-typed `cascade` are invalid parameters (`-32602`), checked
     /// before the active-project requirement (`-32003`); an unknown
-    /// library is `library '<name>' does not exist` (`-32001`), as is a
-    /// stale `expectedRevision`. On success the structured result is
+    /// library is `library '<name>' does not exist` (`-32001`); a
+    /// stale `expectedRevision` is `-32004`. On success the structured result is
     /// the post-commit project summary.
     pub(crate) fn project_delete_library_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match named_required_string(arguments, "name") {
@@ -264,8 +268,8 @@ impl McpServer {
     /// invalid parameters (`-32602`), checked before the
     /// active-project requirement (`-32003`). An unknown source
     /// library/cell or destination library and an existing destination
-    /// cell are the project model's named `-32001` errors, as is a
-    /// stale `expectedRevision`; none of them writes anything. On
+    /// cell are the project model's named `-32001` errors; a stale
+    /// `expectedRevision` is `-32004`; none of them writes anything. On
     /// success the structured result is the post-commit project
     /// summary.
     pub(crate) fn project_copy_cell_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -353,7 +357,7 @@ impl McpServer {
     /// fields and a wrong-typed `cascade` are invalid parameters
     /// (`-32602`), checked before the active-project requirement
     /// (`-32003`); an unknown library or cell is the project model's
-    /// named `-32001`, as is a stale `expectedRevision`. On success
+    /// named `-32001`; a stale `expectedRevision` is `-32004`. On success
     /// the structured result is the post-commit project summary.
     pub(crate) fn project_delete_cell_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let library = match named_required_string(arguments, "library") {
@@ -401,7 +405,7 @@ impl McpServer {
     /// the active-project requirement (`-32003`). An unknown source
     /// library/cell/view or destination library/cell and an existing
     /// destination view are the project model's named `-32001`
-    /// errors, as is a stale `expectedRevision`; none of them writes
+    /// errors; a stale `expectedRevision` is `-32004`; none of them writes
     /// anything. On success the structured result is the post-commit
     /// project summary.
     pub(crate) fn project_copy_view_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -501,7 +505,7 @@ impl McpServer {
     /// `expectedRevision` fields are invalid parameters (`-32602`),
     /// checked before the active-project requirement (`-32003`); an
     /// unknown library, cell, or view is the project model's named
-    /// `-32001`, as is a stale `expectedRevision`. On success the
+    /// `-32001`; a stale `expectedRevision` is `-32004`. On success the
     /// structured result is the post-commit project summary.
     pub(crate) fn project_delete_view_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let library = match named_required_string(arguments, "library") {

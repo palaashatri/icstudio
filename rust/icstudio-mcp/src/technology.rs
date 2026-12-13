@@ -536,8 +536,9 @@ impl McpServer {
     /// failed update leaves the stored technology unchanged. The store
     /// then refuses an unknown name with its named `unknown technology
     /// '<name>'` error and a stale expectation with the store's
-    /// `revision conflict: expected N, current M` wording verbatim, both
-    /// `-32001` and both writing nothing; expected revision 0 is never
+    /// `revision conflict: expected N, current M` wording verbatim, the
+    /// former `-32001` and the conflict `-32004`, both writing nothing;
+    /// expected revision 0 is never
     /// valid for an update (a stored technology is at revision >= 1, so
     /// 0 conflicts against the current revision). On success the
     /// structured result is the CLI update summary
@@ -571,7 +572,10 @@ impl McpServer {
         };
         let revision = match TechnologyStore::save_at(active, &name, expected_revision, &library) {
             Ok(revision) => revision,
-            Err(error) => return error_response(id, -32001, &error.to_string()),
+            Err(error) => {
+                let message = error.to_string();
+                return error_response(id, crate::execution_error_code(&message), &message);
+            }
         };
         tool_result(
             id,

@@ -1175,8 +1175,9 @@ fn export_fst_is_advertised_with_the_waveform_export_annotations() {
             .unwrap_or_else(|| panic!("tool '{name}' advertised"))
     };
     // The new tool mirrors waveform.export / waveform.export_vcd:
-    // read-only hints despite writing a derived file, so it is not a
-    // mutating tool in the parity permission model.
+    // each export unconditionally writes its destination file, so
+    // none is read-only and all join the parity mutating inventory
+    // (destructiveHint stays false, as for layout.export).
     for name in [
         "waveform.export_fst",
         "waveform.export_vcd",
@@ -1185,7 +1186,7 @@ fn export_fst_is_advertised_with_the_waveform_export_annotations() {
         let annotations = find(name).get("annotations").expect("annotations");
         assert_eq!(
             annotations.get("readOnlyHint"),
-            Some(&JsonValue::Bool(true)),
+            Some(&JsonValue::Bool(false)),
             "{name}"
         );
         assert_eq!(
@@ -1534,12 +1535,13 @@ fn export_fst_advertises_the_optional_analog_argument() {
         analog_description.contains("'threshold' is rejected"),
         "{analog_description}"
     );
-    // Annotations are unchanged: the optional argument does not make
-    // this a mutating tool in the parity permission model.
+    // The export unconditionally writes its destination file, so
+    // it is not read-only (destructiveHint stays false, as for
+    // layout.export).
     let annotations = tool.get("annotations").expect("annotations");
     assert_eq!(
         annotations.get("readOnlyHint"),
-        Some(&JsonValue::Bool(true))
+        Some(&JsonValue::Bool(false))
     );
     assert_eq!(
         annotations.get("destructiveHint"),

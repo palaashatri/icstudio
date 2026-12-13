@@ -717,9 +717,14 @@ fn history_tool_list_entry_mirrors_the_corners_annotations() {
     };
     let history = find("experiment.history");
     let corners = find("experiment.corners");
-    // The annotations mirror the `experiment.corners` tool exactly:
-    // read-only, non-destructive, idempotent, closed-world.
-    assert_eq!(history.get("annotations"), corners.get("annotations"));
+    // Read-only, non-destructive, idempotent, closed-world (unlike
+    // `experiment.corners`, whose runs append the history lines
+    // this tool reads). The corners annotations are referenced so
+    // the contrast is explicit.
+    assert_eq!(
+        corners.get("annotations").unwrap().get("readOnlyHint"),
+        Some(&JsonValue::Bool(false))
+    );
     let annotations = history.get("annotations").expect("annotations");
     assert_eq!(
         annotations.get("readOnlyHint"),

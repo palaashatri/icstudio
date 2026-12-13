@@ -683,11 +683,12 @@ fn experiment_tools_list_the_pss_auto_properties_additively() {
             .iter()
             .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some(name))
             .unwrap_or_else(|| panic!("{name} tool"));
-        // Annotations are unchanged by the additive schema fields.
+        // The run tools append one history line per completed run, so
+        // they are not read-only annotations.
         assert_eq!(
             tool.get("annotations")
                 .and_then(|annotations| annotations.get("readOnlyHint")),
-            Some(&JsonValue::Bool(true)),
+            Some(&JsonValue::Bool(false)),
             "{name}: {tool:?}"
         );
         let schema = tool.get("inputSchema").expect("inputSchema");

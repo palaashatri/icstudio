@@ -527,10 +527,7 @@ impl McpServer {
                     saved.revision()
                 ),
             ),
-            Err(error) if error.0.starts_with("revision conflict") => {
-                error_response(id, -32004, &error.0)
-            }
-            Err(error) => error_response(id, -32001, &error.0),
+            Err(error) => error_response(id, crate::execution_error_code(&error.0), &error.0),
         }
     }
 
@@ -556,7 +553,7 @@ impl McpServer {
     /// contract precisely (a save commits at `expected + 1` only when the
     /// stored revision -- 0 when no symbol file exists -- equals the
     /// expectation, otherwise `revision conflict: expected N, current M`
-    /// verbatim, `-32001`):
+    /// verbatim, `-32004`; other save failures `-32001`):
     ///
     /// * A symbol of the same name already exists and `overwrite` is
     ///   false or absent: refused with `symbol '<name>' already exists`
@@ -630,7 +627,9 @@ impl McpServer {
         };
         let saved = match SymbolStore::save(active, expected, &generated) {
             Ok(saved) => saved,
-            Err(error) => return error_response(id, -32001, &error.0),
+            Err(error) => {
+                return error_response(id, crate::execution_error_code(&error.0), &error.0);
+            }
         };
         let pins = saved
             .pins()
@@ -973,10 +972,10 @@ impl McpServer {
     /// keys (PSS mode only). Cost is one adjoint LU per output
     /// point about one shared trajectory — HB by default, PSS
     /// shooting when `pnoiseSteps` is positive. The
-    /// `experiment.*` tools gain no `pnoise` trajectory argument
-    /// (HB-only experiments at the same defaults -- MOSFET
-    /// flicker included -- with PSS-trajectory experiments
-    /// documented deferred, as for `pac`/`pxf`).
+    /// `experiment.*` tools accept `pnoiseSteps` (as `pac`/`pxf`
+    /// accept `pacSteps`/`pxfSteps`), selecting a PSS trajectory
+    /// when positive; HB-only experiments run at the same defaults
+    /// (MOSFET flicker included).
     ///
     /// Schematic-branch `pac`/`pxf`/`pnoise`-referral input-source
     /// resolution: on the
@@ -14039,8 +14038,9 @@ mod pnoise_flicker_description_tests {
     /// `NoiseParameters` defaults): MOSFET flicker included,
     /// resistor/diode flicker zero, capacitor/inductor/Verilog-A
     /// excluded by name, HB-trajectory experiments at the same
-    /// defaults. The legacy "flicker excluded" wording must not
-    /// return.
+    /// defaults, and PSS-trajectory experiments via `pnoiseSteps`
+    /// at the same defaults. The legacy "flicker excluded" and
+    /// "experiments deferred" wordings must not return.
     #[test]
     fn simulate_description_states_flicker_included_at_defaults() {
         let tools = crate::TOOLS;
@@ -14052,13 +14052,22 @@ mod pnoise_flicker_description_tests {
             "diode shot+thermal included with diode flicker zero",
             "capacitor/inductor/Verilog-A noise excluded by name",
             "HB-trajectory experiments at the same defaults",
-            "PSS-trajectory experiments deferred",
+            "PSS-trajectory experiments via pnoiseSteps at the same defaults",
+            "experiments accept pxfSteps",
         ] {
             assert!(tools.contains(fragment), "{fragment} in TOOLS");
         }
         assert!(
             !tools.contains("flicker excluded"),
             "legacy flicker-excluded wording must not return"
+        );
+        assert!(
+            !tools.contains("experiments deferred"),
+            "legacy experiments-deferred wording must not return"
+        );
+        assert!(
+            !tools.contains("experiments HB-only"),
+            "legacy experiments-HB-only wording must not return"
         );
     }
 }

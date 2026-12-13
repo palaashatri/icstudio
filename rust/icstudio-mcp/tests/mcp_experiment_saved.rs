@@ -458,7 +458,9 @@ fn corrupt_saved_files_fail_list_show_and_run_with_named_errors() {
         assert!(error_message(response).contains("unknown kind 'bogus'"));
     }
 
-    // A shallow-invalid stored spec names the kind and the bare reason.
+    // A shallow-invalid stored spec names the kind and the bare reason:
+    // an invalid user spec (`-32602`, like `experiment.save` and the
+    // direct tools refuse the same spec), not a corrupt file.
     std::fs::remove_file(directory.join("bogus.json")).unwrap();
     std::fs::write(
         directory.join("thin.json"),
@@ -469,7 +471,7 @@ fn corrupt_saved_files_fail_list_show_and_run_with_named_errors() {
         &server,
         &[tool_call(6, "experiment.run", "{\"name\":\"thin\"}")],
     );
-    assert_eq!(error_code(&responses[0]), -32001);
+    assert_eq!(error_code(&responses[0]), -32602);
     let message = error_message(&responses[0]);
     assert!(message.contains("invalid experiment 'thin'"), "{message}");
     assert!(
@@ -917,11 +919,12 @@ fn saved_persist_false_run_matches_the_direct_call_without_persisted_runs() {
 }
 
 #[test]
-fn stored_wrong_typed_persist_fails_run_as_a_named_corrupt_spec() {
+fn stored_wrong_typed_persist_fails_run_as_a_named_invalid_spec() {
     // A hand-written stored file with a wrong-typed `persist` never reaches
     // run synthesis: the store's open-time shallow validation (the same
-    // validator as save) reports it as a corrupt spec, `-32001` naming
-    // `'persist'`. The `-32602` naming-`'persist'` case is the save tool.
+    // validator as save) reports it as an invalid spec, `-32602` naming
+    // `'persist'` -- the same code the save tool and the direct handlers
+    // give the same wrong-typed `persist`.
     let root = parameterized_divider_project();
     let server = McpServer::new(root.clone(), Some(root.clone()));
     let directory = ExperimentStore::root(&root);
@@ -936,7 +939,7 @@ fn stored_wrong_typed_persist_fails_run_as_a_named_corrupt_spec() {
         &server,
         &[tool_call(1, "experiment.run", "{\"name\":\"bad-persist\"}")],
     );
-    assert_eq!(error_code(&responses[0]), -32001);
+    assert_eq!(error_code(&responses[0]), -32602);
     let message = error_message(&responses[0]);
     assert!(
         message.contains("invalid experiment 'bad-persist'"),
@@ -946,7 +949,7 @@ fn stored_wrong_typed_persist_fails_run_as_a_named_corrupt_spec() {
 
     // The same open-first precedence holds for the kinds that gained
     // stored `persist` with this change: a hand-written optimize file
-    // with a wrong-typed `persist` is a named corrupt spec at open.
+    // with a wrong-typed `persist` is a named invalid spec at open.
     std::fs::write(
         directory.join("bad-opt-persist.json"),
         "{\"kind\":\"optimize\",\"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\
@@ -962,7 +965,7 @@ fn stored_wrong_typed_persist_fails_run_as_a_named_corrupt_spec() {
             "{\"name\":\"bad-opt-persist\"}",
         )],
     );
-    assert_eq!(error_code(&responses[0]), -32001);
+    assert_eq!(error_code(&responses[0]), -32602);
     let message = error_message(&responses[0]);
     assert!(
         message.contains("invalid experiment 'bad-opt-persist'"),
@@ -1080,9 +1083,9 @@ fn experiment_saved_tools_advertise_the_neighbouring_annotations() {
     );
     assert_eq!(required(delete), ["name"]);
 
-    // run persists nothing: it mirrors `experiment.corners` exactly
-    // (read-only, idempotent) and stays out of the parity mutating
-    // inventory.
+    // run mirrors `experiment.corners` exactly: the dispatched
+    // handler appends one history line per completed run, so it is
+    // not read-only and joins the parity mutating inventory.
     let run = find("experiment.run");
     assert_eq!(
         run.get("annotations"),
@@ -1090,7 +1093,7 @@ fn experiment_saved_tools_advertise_the_neighbouring_annotations() {
     );
     assert_eq!(
         run.get("annotations").unwrap().get("readOnlyHint"),
-        Some(&JsonValue::Bool(true))
+        Some(&JsonValue::Bool(false))
     );
     assert_eq!(required(run), ["name"]);
     let _ = std::fs::remove_dir_all(root);

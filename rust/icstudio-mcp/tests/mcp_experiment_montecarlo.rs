@@ -706,13 +706,18 @@ fn montecarlo_tool_list_entry_mirrors_the_simulate_annotations() {
     let montecarlo = find("experiment.montecarlo");
     let simulate = find("simulate");
     let corners = find("experiment.corners");
-    // The annotations mirror the `simulate` (and `experiment.corners`) tools exactly.
-    assert_eq!(montecarlo.get("annotations"), simulate.get("annotations"));
+    // The annotations mirror `experiment.corners` exactly, but not
+    // `simulate`: a completed run appends one history line, so the
+    // experiment run tools are not read-only.
+    assert_eq!(
+        simulate.get("annotations").unwrap().get("readOnlyHint"),
+        Some(&JsonValue::Bool(true))
+    );
     assert_eq!(montecarlo.get("annotations"), corners.get("annotations"));
     let annotations = montecarlo.get("annotations").expect("annotations");
     assert_eq!(
         annotations.get("readOnlyHint"),
-        Some(&JsonValue::Bool(true))
+        Some(&JsonValue::Bool(false))
     );
     assert_eq!(
         annotations.get("destructiveHint"),

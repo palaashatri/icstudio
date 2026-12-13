@@ -698,12 +698,16 @@ fn corners_tool_list_entry_mirrors_the_simulate_annotations() {
     };
     let corners = find("experiment.corners");
     let simulate = find("simulate");
-    // The annotations mirror the `simulate` tool exactly.
-    assert_eq!(corners.get("annotations"), simulate.get("annotations"));
+    // Not read-only (unlike `simulate`): a completed run appends
+    // one history line.
+    assert_eq!(
+        simulate.get("annotations").unwrap().get("readOnlyHint"),
+        Some(&JsonValue::Bool(true))
+    );
     let annotations = corners.get("annotations").expect("annotations");
     assert_eq!(
         annotations.get("readOnlyHint"),
-        Some(&JsonValue::Bool(true))
+        Some(&JsonValue::Bool(false))
     );
     assert_eq!(
         annotations.get("destructiveHint"),

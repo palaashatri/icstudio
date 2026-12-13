@@ -534,13 +534,18 @@ fn sensitivity_tool_list_entry_mirrors_the_corners_annotations() {
     let sensitivity = find("experiment.sensitivity");
     let corners = find("experiment.corners");
     let simulate = find("simulate");
-    // The annotations mirror `experiment.corners` (and `simulate`) exactly.
+    // The annotations mirror `experiment.corners` exactly, but not
+    // `simulate`: a completed run appends one history line, so the
+    // experiment run tools are not read-only.
     assert_eq!(sensitivity.get("annotations"), corners.get("annotations"));
-    assert_eq!(sensitivity.get("annotations"), simulate.get("annotations"));
+    assert_eq!(
+        simulate.get("annotations").unwrap().get("readOnlyHint"),
+        Some(&JsonValue::Bool(true))
+    );
     let annotations = sensitivity.get("annotations").expect("annotations");
     assert_eq!(
         annotations.get("readOnlyHint"),
-        Some(&JsonValue::Bool(true))
+        Some(&JsonValue::Bool(false))
     );
     assert_eq!(
         annotations.get("destructiveHint"),

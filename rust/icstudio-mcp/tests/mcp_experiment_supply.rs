@@ -1031,11 +1031,12 @@ fn tool_list_advertises_the_supply_pair_after_model_package_on_every_arm() {
             Some("number"),
             "{name} supplyVolts type"
         );
-        // Annotations unchanged.
+        // The run tools append one history line per completed run, so
+        // they are not read-only annotations.
         let annotations = tool.get("annotations").expect("annotations");
         assert_eq!(
             annotations.get("readOnlyHint"),
-            Some(&JsonValue::Bool(true)),
+            Some(&JsonValue::Bool(false)),
             "{name}"
         );
         assert_eq!(

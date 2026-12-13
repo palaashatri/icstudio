@@ -389,7 +389,7 @@ fn tools_list_advertises_pdk_import_symbols_after_technology_canonicalize() {
         .filter_map(|tool| tool.get("name"))
         .filter_map(JsonValue::as_str)
         .collect();
-    assert_eq!(mutating.len(), 37);
+    assert_eq!(mutating.len(), 47);
     assert!(mutating.contains(&"pdk.importSymbols"));
 
     let names: Vec<&str> = tools

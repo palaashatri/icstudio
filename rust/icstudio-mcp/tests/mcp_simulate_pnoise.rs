@@ -985,7 +985,7 @@ fn simulate_tools_list_advertises_pnoise_additively() {
         "full cross-term",
         "flicker",
         "diode",
-        "experiments deferred",
+        "PSS-trajectory experiments via pnoiseSteps",
     ] {
         assert!(
             description.contains(fragment),

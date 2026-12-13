@@ -658,15 +658,19 @@ fn check_tool_list_entry_mirrors_the_history_and_corners_annotations() {
             .unwrap_or_else(|| panic!("{name} tool"))
     };
     let check_tool = find("experiment.check");
-    // The annotations mirror experiment.history and experiment.corners
-    // exactly: read-only, non-destructive, idempotent, closed-world.
+    // The annotations mirror experiment.history exactly: read-only,
+    // non-destructive, idempotent, closed-world (unlike
+    // `experiment.corners`, whose runs append history lines).
     assert_eq!(
         check_tool.get("annotations"),
         find("experiment.history").get("annotations")
     );
     assert_eq!(
-        check_tool.get("annotations"),
-        find("experiment.corners").get("annotations")
+        find("experiment.corners")
+            .get("annotations")
+            .unwrap()
+            .get("readOnlyHint"),
+        Some(&JsonValue::Bool(false))
     );
     let annotations = check_tool.get("annotations").expect("annotations");
     assert_eq!(
