@@ -89,6 +89,7 @@ pub use library_technology::{
 mod store;
 pub use store::{
     ProjectStore, ProjectStoreError, SNAPSHOT_FILE, SNAPSHOT_TEMP_FILE, STATE_DIRECTORY,
+    replace_atomic,
 };
 
 /// Magic header of the `.icst` format (`ProjectCodec.FORMAT_MAGIC`).

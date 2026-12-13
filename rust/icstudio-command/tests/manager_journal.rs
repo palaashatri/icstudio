@@ -8,9 +8,9 @@
 //!
 //! The failpoints return `InjectedTermination` mid-commit, which
 //! models the on-disk state at a crash point (the commit lock guard
-//! is dropped on return, unlike a real process death that would
-//! also leave the lock sentinel behind — covered separately by the
-//! lock unit tests and the 30 s stale-steal bound).
+//! is dropped on return, releasing the flock; a real process death
+//! likewise releases it via the kernel — covered separately by the
+//! lock unit tests, including child-process death).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

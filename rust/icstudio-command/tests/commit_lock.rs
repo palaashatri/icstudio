@@ -2,8 +2,10 @@
 //! later writer slices in the CLI/MCP/GUI crates will adopt.
 //!
 //! Only fast, non-blocking paths are exercised here: the blocking
-//! poll/timeout and stale-steal seams need shortened timeouts and
-//! live in the crate's unit tests (`commit_lock_with_timeouts`).
+//! poll/timeout, paused-holder contention, process-death release,
+//! and threaded-contention cases need shortened timeouts, threads,
+//! or child processes and live in the crate's unit tests
+//! (`commit_lock_with_timeout`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +33,7 @@ fn lock_path(root: &Path) -> PathBuf {
 }
 
 #[test]
-fn public_helper_writes_pid_content_and_release_removes() {
+fn public_helper_writes_pid_content_and_release_keeps_file() {
     let root = tmpdir("public");
     let path = lock_path(&root);
 
@@ -52,7 +54,10 @@ fn public_helper_writes_pid_content_and_release_removes() {
     );
 
     drop(guard);
-    assert!(!path.exists(), "release must remove the lock file");
+    assert!(
+        path.exists(),
+        "release must keep the persistent lock file (flock released, never unlink)"
+    );
 
     // Reacquiring after release succeeds immediately.
     let _again = project_commit_lock(&root).unwrap();

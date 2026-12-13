@@ -75,8 +75,8 @@ Persistence
 Authoritative snapshot: `<root>/.icstudio/project.icst`, staged as
 `project.icst.tmp` (write, flush, fsync), then renamed over the snapshot.
 
-A transaction runs under the exclusive `.icstudio/commit.lock` sentinel
-(created with create_new; 30-second timeout):
+A transaction runs under a kernel-held exclusive flock on the persistent
+`.icstudio/commit.lock` file (30-second timeout):
 1. Re-open the snapshot and reject a stale expected revision.
 2. Apply the ordered commands (at least one) and increment the revision.
 3. Publish the journal: write and fsync

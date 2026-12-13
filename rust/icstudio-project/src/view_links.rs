@@ -28,8 +28,10 @@
 //! committed manager operation has not finished updating, only for
 //! the intent's roll-forward to silently overwrite it. The
 //! journal-owned after-image saves (manager commit step 4 and
-//! recovery roll-forward) use [`ViewLinks::save_journaled`]
-//! instead; see its documentation.
+//! recovery roll-forward) live in `icstudio-command`, not here:
+//! this crate exposes only the gated direct save above, because a
+//! journal-owned bypass here could not be restricted to callers
+//! holding the project commit lock.
 //!
 //! The `rename_*`/`drop_*`/`copy_*` fix-ups rekey this file after a
 //! project-model rename, delete, or copy. They are not transactional
@@ -331,31 +333,9 @@ impl ViewLinks {
         Self::save(root, self)
     }
 
-    /// Journal-owned counterpart of [`ViewLinks::save`] (and
-    /// [`ViewLinks::save_journaled_to`] of [`ViewLinks::save_to`]):
-    /// the same atomic write with *no* pending-intent check.
-    ///
-    /// Only for the journal owners in `icstudio-command`: the
-    /// manager-commit step-4 fix-up save and recovery roll-forward.
-    /// Both hold the project commit lock, have passed the recovery
-    /// gate (or are the recovery), and persist the exact
-    /// after-images of the intent they own — refusing there would
-    /// deadlock the roll-forward against its own intent. Direct
-    /// writers must use [`ViewLinks::save`] /
-    /// [`ViewLinks::save_to`].
-    pub fn save_journaled(root: &Path, links: &Self) -> Result<(), ViewLinksError> {
-        Self::save_inner(root, links)
-    }
-
-    /// Instance form of [`ViewLinks::save_journaled`]:
-    /// `links.save_journaled_to(root)`. See that method's
-    /// documentation for who may call this.
-    pub fn save_journaled_to(&self, root: &Path) -> Result<(), ViewLinksError> {
-        Self::save_journaled(root, self)
-    }
-
-    /// The legacy atomic save body shared by the gated and
-    /// journal-owned entry points.
+    /// The legacy atomic save body behind the gated entry point.
+    /// The journal-owned counterpart lives in `icstudio-command`
+    /// (see the module docs).
     fn save_inner(root: &Path, links: &Self) -> Result<(), ViewLinksError> {
         let state = ProjectStore::state_path(root);
         std::fs::create_dir_all(&state)?;
@@ -1041,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn save_refuses_while_manager_intent_pending_and_journaled_save_bypasses() {
+    fn save_refuses_while_manager_intent_pending() {
         let root = temporary("pending-intent-gate");
         let snapshot = snapshot();
         let mut links = ViewLinks::new();
@@ -1096,16 +1076,10 @@ mod tests {
         assert!(links.save_to(&root).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), before);
 
-        // The journal-owned bypass writes the same bytes.
-        links.save_journaled_to(&root).unwrap();
-        let journaled = std::fs::read(&file).unwrap();
-        assert_ne!(journaled, before);
-
-        // Once the intent clears, the gated save proceeds and is
-        // byte-identical to the journaled write.
+        // Once the intent clears, the gated save proceeds.
         std::fs::remove_file(&intent).unwrap();
         ViewLinks::save(&root, &links).unwrap();
-        assert_eq!(std::fs::read(&file).unwrap(), journaled);
+        assert_ne!(std::fs::read(&file).unwrap(), before);
         let _ = std::fs::remove_dir_all(root);
     }
 

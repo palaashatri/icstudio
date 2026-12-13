@@ -40,7 +40,7 @@ status = "frozen"
 
 [[schema]]
 file = "project-v1.txt"
-fnv1a64 = "fb138b2b584b1a0c"
+fnv1a64 = "5c6e384760481391"
 status = "frozen"
 
 [[schema]]
