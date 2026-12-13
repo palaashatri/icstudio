@@ -884,7 +884,45 @@ impl McpServer {
     /// a positive value selects the PSS trajectory with that many
     /// steps per period (core runtime range
     /// `[4*harmonics+1, 20000]` a named `-32001`; pulse LO only in
-    /// PSS mode; shooting cost added). `outputNode` is optional,
+    /// PSS mode; shooting cost added). Input referral (the D1
+    /// pair referral, SSB-style): the shared `inputSource`
+    /// argument also names the pnoise referral probe `p` paired
+    /// with the new signed-integer `conversionSideband` argument
+    /// `κ`, so the persisted `inputReferred` signal is the full
+    /// output density at `f_out` divided by
+    /// `|G_{p,κ}(f_in)|^2` at the derived `f_in = f_out - κ*f0`
+    /// (unit by probe kind: V^2/Hz for a voltage-source probe,
+    /// A^2/Hz for a current-source probe); the summary referral
+    /// keys appear only when referral is on, and `outputDensity`
+    /// is unchanged by referral. Validation continues the
+    /// `pnoise` order after `pnoiseSteps`: `conversionSideband`
+    /// is parsed next (a signed integer through
+    /// [`optional_i32`]; wrong type, non-integer, or `null` is
+    /// `-32602` naming `conversionSideband`), then `inputSource`
+    /// resolution (a wrong-typed value is `-32602` naming
+    /// `inputSource`). Unlike `pac`, an absent, empty, or
+    /// whitespace-only pnoise `inputSource` maps to `None` here
+    /// — referral OFF — following the landed `pac` trim check
+    /// (`trim().is_empty()`) but with pnoise semantics: there is
+    /// no core default-first-source for the referral probe
+    /// (`None` = off; `Some("")` would be a blank-probe core
+    /// refusal, so the surface never constructs it). An absent
+    /// `conversionSideband` with a probe defaults to `0` (the
+    /// carrier sideband); a present `conversionSideband` (any
+    /// value, including an explicit `0`) without a probe is
+    /// `-32602` naming `conversionSideband` requires
+    /// `inputSource`, mirroring the core pair rule shape-only.
+    /// `|κ| > harmonics`, a non-positive or DC-crossing derived
+    /// `f_in`, and a zero forward gain are deliberately NOT
+    /// pre-checked here: they surface as named core runtime
+    /// `-32001` refusals (the `pac` points-cap philosophy). A
+    /// `conversionSideband` present with any other known analysis
+    /// is `-32602` naming `conversionSideband` (the `steps`
+    /// stray precedent); `inputSource` stray semantics are
+    /// unchanged (it is the shared pac/noise/pnoise argument).
+    /// The `experiment.*` tools gain NO referral arguments
+    /// (experiments measure the output density only; referral
+    /// in experiments is deferred, documented). `outputNode` is optional,
     /// mirroring the landed core `resolve` contract in its
     /// `String` form (the `pac` `inputSource` precedent): an
     /// absent, empty, or whitespace-only value passes through to
@@ -939,9 +977,13 @@ impl McpServer {
     /// flicker included -- with PSS-trajectory experiments
     /// documented deferred, as for `pac`/`pxf`).
     ///
-    /// Schematic-branch `pac`/`pxf` input-source resolution: on the
+    /// Schematic-branch `pac`/`pxf`/`pnoise`-referral input-source
+    /// resolution: on the
     /// plain stored-schematic branch only (below), a non-empty
-    /// `inputSource` (after trim) and each `inputSources` entry are
+    /// `inputSource` (after trim), each `inputSources` entry, and
+    /// a pnoise referral probe (`Analysis::Pnoise` `input_source`
+    /// when `Some`, which by construction is already the
+    /// trim-checked non-blank name) are
     /// resolved against the bound circuit's independent-source
     /// element names before the request is built, exactly as the
     /// CLI `simulate` pac/pxf arms resolve each typed name through
@@ -969,7 +1011,16 @@ impl McpServer {
     /// entirely and keeps the core first-source default, and
     /// duplicate entries (including duplicates created by
     /// resolution) pass through to the core's named duplicate
-    /// refusal. The `netlist` and `parameters`-override branches
+    /// refusal. A pnoise referral probe follows the same
+    /// typed-resolution path (the shared
+    /// [`resolve_schematic_input_source`] helper): a typed
+    /// schematic instance name resolves to its bound name before
+    /// the builder, so typed and flattened spellings build the
+    /// identical resolved analysis and run id; an absent/blank
+    /// pnoise `inputSource` is already `None` (referral off) at
+    /// parse time, so it never reaches resolution and never
+    /// selects a default probe. The `netlist` and
+    /// `parameters`-override branches
     /// are unchanged by this resolution: their names are already
     /// bound-form (deck element names on the netlist branch, and
     /// flattened bound names from the overridden schematic on the
@@ -1329,6 +1380,26 @@ impl McpServer {
                 "invalid 'pnoiseSteps': 'pnoiseSteps' is only supported for pnoise analysis",
             );
         }
+        // `conversionSideband` is pnoise-only like `pnoiseSteps`
+        // above (the D1 referral pair's sideband): present with
+        // any other known analysis, it is refused by name here
+        // (before the `-32003`), never silently ignored. An
+        // unknown analysis name falls through to the
+        // unsupported-analysis refusal below.
+        if analysis.as_str() != "pnoise"
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb" | "pac" | "pxf" | "ac" | "noise"
+            )
+            && arguments.get("conversionSideband").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'conversionSideband': 'conversionSideband' is only supported \
+                 for pnoise analysis",
+            );
+        }
         let package_name = match optional_string(arguments, "package") {
             Ok(Some(package)) => package,
             Ok(None) => "sky130_style".to_string(),
@@ -1655,6 +1726,64 @@ impl McpServer {
                     Ok(value) => value,
                     Err(message) => return error_response(id, -32602, &message),
                 };
+                // After `pnoiseSteps`, the referral pair (see the
+                // tool docs): `conversionSideband` is a signed
+                // integer (absent = the `0` carrier default when a
+                // probe is named); its presence is remembered
+                // because a present sideband (any value, including
+                // an explicit `0`) without a probe is refused
+                // below, mirroring the core pair rule shape-only.
+                // `|κ| > harmonics` is deliberately NOT checked
+                // here: it is a named core runtime refusal.
+                let conversion_sideband_present = arguments.get("conversionSideband").is_some();
+                let conversion_sideband = match optional_i32(arguments, "conversionSideband") {
+                    Ok(value) => value.unwrap_or(0),
+                    Err(message) => {
+                        return error_response(
+                            id,
+                            -32602,
+                            &format!(
+                                "invalid 'conversionSideband': {message}; expected a \
+                                 signed integer"
+                            ),
+                        );
+                    }
+                };
+                // Then `inputSource` resolution: unlike `pac`,
+                // where an absent/empty (including
+                // whitespace-only, per the core `trim().is_empty()`
+                // check) value passes through to the core
+                // first-source default, pnoise has no default
+                // referral probe — absent, empty, and
+                // whitespace-only all map to `None` (referral off)
+                // explicitly here, so the core never sees
+                // `Some("")` (its blank-probe refusal). A
+                // wrong-typed value is refused naming the field,
+                // exactly as for `pac`.
+                let input_source = match optional_string(arguments, "inputSource") {
+                    Ok(source) => source.filter(|source| !source.trim().is_empty()),
+                    Err(message) => {
+                        return error_response(
+                            id,
+                            -32602,
+                            &format!("invalid 'inputSource': {message}; expected a string"),
+                        );
+                    }
+                };
+                if conversion_sideband_present && input_source.is_none() {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!(
+                            "invalid 'conversionSideband': 'conversionSideband' requires \
+                             inputSource; conversionSideband = {conversion_sideband} is \
+                             present while inputSource is absent or blank; name the \
+                             independent source element to drive with a unit phasor for \
+                             the referral (inputSource), or omit conversionSideband for \
+                             referral off"
+                        ),
+                    );
+                }
                 Analysis::Pnoise {
                     period,
                     harmonics,
@@ -1663,6 +1792,8 @@ impl McpServer {
                     stop_frequency,
                     points,
                     trajectory_steps,
+                    input_source,
+                    conversion_sideband,
                 }
             }
             "ac" => {
@@ -1983,7 +2114,8 @@ impl McpServer {
         // through the shared wrapper, as for `pss`.
         //
         // Only this schematic branch resolves `pac`/`pxf` input
-        // sources against the bound circuit before building (see
+        // sources and a pnoise referral probe against the bound
+        // circuit before building (see
         // the tool docs above): the bound names are the loaded
         // circuit's independent-source element names -- the same
         // set the core `resolve_pac_input_source` /
@@ -2005,6 +2137,24 @@ impl McpServer {
                 .ok()
                 .map(|circuit| bound_independent_source_names(&circuit))
             }
+            // The pnoise referral probe follows the same
+            // typed-resolution path as `pac` (shared helper
+            // below): `Some` here is already the trim-checked
+            // non-blank name (absent/blank mapped to `None`,
+            // referral off, at parse time), so only the `Some`
+            // case loads the bound circuit.
+            Analysis::Pnoise {
+                input_source: Some(source),
+                ..
+            } if !source.trim().is_empty() => load_circuit_with_device_package(
+                active,
+                &name,
+                &binding_package_name,
+                &model_package_name,
+                Some(&structural_package),
+            )
+            .ok()
+            .map(|circuit| bound_independent_source_names(&circuit)),
             Analysis::Pxf { .. } => load_circuit_with_device_package(
                 active,
                 &name,
@@ -2022,6 +2172,15 @@ impl McpServer {
                 Analysis::Pac { input_source, .. } if !input_source.trim().is_empty() => {
                     match resolve_schematic_input_source(bound_names, input_source) {
                         Ok(resolved) => *input_source = resolved,
+                        Err(message) => return error_response(id, -32001, &message),
+                    }
+                }
+                Analysis::Pnoise {
+                    input_source: Some(source),
+                    ..
+                } if !source.trim().is_empty() => {
+                    match resolve_schematic_input_source(bound_names, source) {
+                        Ok(resolved) => *source = resolved,
                         Err(message) => return error_response(id, -32001, &message),
                     }
                 }
@@ -2112,6 +2271,8 @@ impl McpServer {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                input_source,
+                conversion_sideband,
             } => SimulationRequest::pnoise(
                 name,
                 period,
@@ -2121,6 +2282,8 @@ impl McpServer {
                 stop_frequency,
                 points,
                 trajectory_steps,
+                input_source,
+                conversion_sideband,
             )
             .with_device_package(binding_package_name)
             .with_model_package(model_package_name)
@@ -9243,6 +9406,11 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             // 0 (absent or explicit 0) is the HB trajectory legacy;
             // > 0 selects the PSS shooting trajectory.
             trajectory_steps: steps,
+            // Experiments gain no referral arguments (deferred,
+            // documented): the experiment measure is the output
+            // density only, so referral stays off mechanically.
+            input_source: None,
+            conversion_sideband: 0,
         },
         None => Analysis::Op,
     }
@@ -10120,6 +10288,27 @@ fn optional_experiment_trajectory_steps(
         }
     }
     Ok(steps)
+}
+
+/// Reads an optional signed integer member confined to `i32` (the
+/// `simulate` `pnoise` `conversionSideband` argument — the signed
+/// counterpart of [`optional_usize`], mirroring its wording): absent
+/// is `None`; a present value (including `null`) must be an integer
+/// fitting `i32`, otherwise the refusal names `key` through the
+/// caller (wrong-typed, non-integer such as `1.5`, or out of `i32`
+/// range are all `-32602` at the call site before the `-32003`).
+/// Negative values are valid (conversion sidebands span `-H..=H`;
+/// the magnitude cap is a named core runtime refusal).
+fn optional_i32(object: &JsonValue, key: &str) -> Result<Option<i32>, String> {
+    match object.get(key) {
+        Some(value) => match value.as_i64() {
+            Some(number) => i32::try_from(number)
+                .map(Some)
+                .map_err(|_| format!("field '{key}' must be a signed integer")),
+            None => Err("JSON value is not an integer".to_string()),
+        },
+        None => Ok(None),
+    }
 }
 
 /// Reads an optional non-negative integer member, falling back to `default`.
