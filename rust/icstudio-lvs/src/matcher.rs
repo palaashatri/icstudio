@@ -509,17 +509,22 @@ fn best_alignment(
 
 /// Terminal index pairs for both symmetric orientations of a device.
 ///
-/// Diodes have no arm here, deliberately: expected diodes are excluded
-/// (see the `netlist` module) and extraction never yields one, so the
-/// identity-only fallback below is not diode support and is unreachable
-/// for diodes today. Never add `Diode` to the resistor/capacitor arm:
-/// that would match a reversed diode.
+/// A diode has exactly one alignment, the ordered (anode, cathode) →
+/// (anode, cathode) pairing: polarity is assigned on the layout side from
+/// junction material, so the swap alignment must never be offered for it
+/// (that would silently pass a reversed diode). The explicit arm — rather
+/// than the identity-only fallback below — pins that contract.
 fn alignments(extracted: &ExtractedDevice, expected: &ExpectedDevice) -> Vec<Vec<(usize, usize)>> {
     match extracted.kind {
         DeviceKind::Mosfet => {
             // Extracted order: drain, gate, source. Netlist order: drain, gate,
             // source, bulk. Bulk is unconstrained (not extracted).
             vec![vec![(0, 0), (1, 1), (2, 2)], vec![(0, 2), (1, 1), (2, 0)]]
+        }
+        DeviceKind::Diode => {
+            // Extracted order: anode (p-material net), cathode (n-material
+            // net). Netlist order: anode, cathode. Ordered only, never swapped.
+            vec![vec![(0, 0), (1, 1)]]
         }
         DeviceKind::Resistor | DeviceKind::Capacitor => {
             vec![vec![(0, 0), (1, 1)], vec![(0, 1), (1, 0)]]
@@ -532,7 +537,11 @@ fn alignments(extracted: &ExtractedDevice, expected: &ExpectedDevice) -> Vec<Vec
 }
 
 /// The first parameter both sides declare that is outside
-/// [`PARAMETER_TOLERANCE`]: `W/L` for MOSFETs, `value` for R/C.
+/// [`PARAMETER_TOLERANCE`]: `W/L` for MOSFETs, `value` for R/C. A diode
+/// declares no comparable parameter on either side (no W/L, and its
+/// `value` is `None` — model name and the dimensionless `area=` scaler are
+/// never compared, see the `netlist` module), so it can never mismatch
+/// here; it is scored by kind and ordered net agreement only.
 fn parameter_mismatch(
     extracted: &ExtractedDevice,
     expected: &ExpectedDevice,
@@ -618,6 +627,10 @@ fn escape(value: &str) -> String {
 }
 
 /// Structural signature of an extracted net: sorted incident descriptors.
+/// A diode descriptor is role-aware (`diode@anode|…` / `diode@cathode|…`):
+/// anode and cathode nets must not share a signature, or refinement could
+/// pair an extracted anode net with a netlist cathode net. All other kinds
+/// keep the kind-only descriptor (MOSFET D/S and R/C ends are symmetric).
 fn net_signatures(
     extraction: &Extraction,
     expected: &ExpectedGraph,
@@ -639,11 +652,18 @@ fn net_signatures(
                     None => "?".to_string(),
                 })
                 .collect();
-            descriptors.push(format!(
-                "{}|{}",
-                device.kind.canonical_name(),
-                others.into_iter().collect::<Vec<_>>().join(",")
-            ));
+            let others = others.into_iter().collect::<Vec<_>>().join(",");
+            if device.kind == DeviceKind::Diode {
+                let role = device
+                    .terminals
+                    .iter()
+                    .find(|(_, n)| *n == net)
+                    .map(|(role, _)| role.as_str())
+                    .unwrap_or("?");
+                descriptors.push(format!("{}@{role}|{others}", device.kind.canonical_name()));
+            } else {
+                descriptors.push(format!("{}|{others}", device.kind.canonical_name()));
+            }
         }
         descriptors.sort();
         signatures.insert(net, descriptors.join(";"));
@@ -652,6 +672,8 @@ fn net_signatures(
 }
 
 /// Structural signature of a netlist net: sorted incident descriptors.
+/// Diode descriptors are role-aware by SPICE position (index 0 anode,
+/// index 1 cathode), mirroring [`net_signatures`].
 fn expected_signatures(expected: &ExpectedGraph, map: &NetMap) -> BTreeMap<usize, String> {
     let x_index: BTreeMap<&str, usize> = expected
         .nets
@@ -682,14 +704,104 @@ fn expected_signatures(expected: &ExpectedGraph, map: &NetMap) -> BTreeMap<usize
                     }
                 })
                 .collect();
-            descriptors.push(format!(
-                "{}|{}",
-                device.kind.canonical_name(),
-                others.into_iter().collect::<Vec<_>>().join(",")
-            ));
+            let others = others.into_iter().collect::<Vec<_>>().join(",");
+            if device.kind == DeviceKind::Diode {
+                let role = terminal_indices
+                    .iter()
+                    .position(|index| *index == net)
+                    .map(|position| match position {
+                        0 => "anode",
+                        1 => "cathode",
+                        _ => "?",
+                    })
+                    .unwrap_or("?");
+                descriptors.push(format!("{}@{role}|{others}", device.kind.canonical_name()));
+            } else {
+                descriptors.push(format!("{}|{others}", device.kind.canonical_name()));
+            }
         }
         descriptors.sort();
         signatures.insert(net, descriptors.join(";"));
     }
     signatures
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::{ExtractedNet, TerminalRole};
+
+    fn diode_pair() -> (ExtractedDevice, ExpectedDevice) {
+        (
+            ExtractedDevice {
+                id: "D0".to_string(),
+                kind: DeviceKind::Diode,
+                terminals: vec![(TerminalRole::Anode, 0), (TerminalRole::Cathode, 1)],
+                width_dbu: None,
+                length_dbu: None,
+                model: None,
+                value: None,
+            },
+            ExpectedDevice {
+                name: "D1".to_string(),
+                kind: DeviceKind::Diode,
+                model: "dmod".to_string(),
+                terminals: vec!["a".to_string(), "k".to_string()],
+                width: None,
+                length: None,
+                width_unparseable: false,
+                length_unparseable: false,
+                value: None,
+            },
+        )
+    }
+
+    #[test]
+    fn diode_alignment_is_ordered_only() {
+        let (extracted, expected) = diode_pair();
+        // Exactly one alignment, (anode, cathode) -> (anode, cathode): the
+        // swapped pairing that would pass a reversed diode is absent.
+        assert_eq!(
+            alignments(&extracted, &expected),
+            vec![vec![(0, 0), (1, 1)]]
+        );
+    }
+
+    #[test]
+    fn diode_net_signatures_are_role_aware_on_both_sides() {
+        let (extracted_device, expected_device) = diode_pair();
+        let extraction = Extraction {
+            nets: vec![
+                ExtractedNet {
+                    id: 0,
+                    name: "N$0".to_string(),
+                    labelled: false,
+                    shapes: 1,
+                },
+                ExtractedNet {
+                    id: 1,
+                    name: "N$1".to_string(),
+                    labelled: false,
+                    shapes: 1,
+                },
+            ],
+            devices: vec![extracted_device],
+            conflicts: Vec::new(),
+        };
+        let expected = ExpectedGraph {
+            circuit: "top".to_string(),
+            ports: vec!["a".to_string(), "k".to_string()],
+            nets: vec!["a".to_string(), "k".to_string()],
+            devices: vec![expected_device],
+        };
+        let map = NetMap::new(2, 2);
+        let e_signatures = net_signatures(&extraction, &expected, &map);
+        let x_signatures = expected_signatures(&expected, &map);
+        // Anode and cathode nets carry distinct signatures, and the two
+        // sides agree role-for-role, so refinement cannot cross the ends.
+        assert_eq!(e_signatures[&0], "diode@anode|?");
+        assert_eq!(e_signatures[&1], "diode@cathode|?");
+        assert_eq!(x_signatures[&0], e_signatures[&0]);
+        assert_eq!(x_signatures[&1], e_signatures[&1]);
+    }
 }

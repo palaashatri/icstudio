@@ -20,6 +20,15 @@
 //! path gate falls back to cutting the path's bounding rectangle (bounded
 //! case, documented in `build`). Resistor bodies and capacitor markers are
 //! devices, not conductors, so they never merge the nets they touch.
+//!
+//! P-type (`pdiffusion`) and n-type (`ndiffusion`) diode material is cut by
+//! the opposite material in exactly the same three ways (rectangle
+//! subtraction, the polygon slab decomposition, or the bounded path
+//! rectangle fallback), so the positive-area overlap of a p/n pair — the
+//! junction — belongs to neither conducting piece, and the exclusive
+//! remainder of each shape keeps that shape's own net. A gate never cuts
+//! p/n material and a p/n shape is never MOSFET diffusion: the pairing is
+//! strictly `pdiffusion` × `ndiffusion`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +57,10 @@ pub enum TerminalRole {
     Plus,
     /// Second terminal of a two-terminal device (SPICE `n-`, lower end).
     Minus,
+    /// Diode anode: the net of the p-type (`pdiffusion`) exclusive region.
+    Anode,
+    /// Diode cathode: the net of the n-type (`ndiffusion`) exclusive region.
+    Cathode,
 }
 
 impl TerminalRole {
@@ -60,6 +73,8 @@ impl TerminalRole {
             TerminalRole::Bulk => "bulk",
             TerminalRole::Plus => "plus",
             TerminalRole::Minus => "minus",
+            TerminalRole::Anode => "anode",
+            TerminalRole::Cathode => "cathode",
         }
     }
 }
@@ -93,7 +108,7 @@ impl ExtractedNet {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtractedDevice {
     /// Deterministic id: `M0`, `M1`, ... for MOSFETs, `R0`, ... for resistors,
-    /// `C0`, ... for capacitors, each in geometric order.
+    /// `C0`, ... for capacitors, `D0`, ... for diodes, each in geometric order.
     pub id: String,
     /// Device class.
     pub kind: DeviceKind,
@@ -103,10 +118,15 @@ pub struct ExtractedDevice {
     pub width_dbu: Option<i64>,
     /// Channel length in database units (MOSFETs only).
     pub length_dbu: Option<i64>,
-    /// Model name: the deck binding name for R/C, `None` for MOSFETs.
+    /// Model name: the deck binding name for R/C, `None` for MOSFETs and
+    /// diodes (no single deck binding is the SPICE model name).
     pub model: Option<String>,
     /// Device value in SI units: ohms for resistors, farads for capacitors,
-    /// `None` for MOSFETs.
+    /// `None` for MOSFETs and diodes. A diode's junction area is never
+    /// reported here: it is not an ohms/farads value, and the netlist
+    /// `area=` parameter it might be compared against is a dimensionless
+    /// saturation-current scaler, not an area in m² (see the `netlist`
+    /// module).
     pub value: Option<f64>,
 }
 
@@ -975,7 +995,8 @@ fn slab_intervals(
     Ok(intervals)
 }
 
-/// Exact trapezoids of `diff` minus every gate polygon, by a y-slab sweep.
+/// Exact trapezoids of `diff` minus every cutter polygon (gates for MOSFET
+/// diffusion, opposite-material diffusion for a diode), by a y-slab sweep.
 ///
 /// Slab boundaries are all vertex heights and edge–edge meeting heights of
 /// the diffusion and gates, so within a slab the diffusion and gate
@@ -1259,6 +1280,16 @@ struct DeviceSeed {
     length: i64,
 }
 
+/// One recognised diode before ids are assigned.
+struct DiodeSeed {
+    /// Bounding rectangle of the junction overlap (ordering only).
+    junction: Rect,
+    pdiff: usize,
+    ndiff: usize,
+    anode: usize,
+    cathode: usize,
+}
+
 /// One recognised two-terminal device before ids are assigned.
 struct TwoTerminalSeed {
     body: Rect,
@@ -1282,23 +1313,32 @@ fn build(
     let diffs: Vec<usize> = (0..shapes.len())
         .filter(|index| role_of(*index) == Role::Diff)
         .collect();
+    let pdiffs: Vec<usize> = (0..shapes.len())
+        .filter(|index| role_of(*index) == Role::PDiffusion)
+        .collect();
+    let ndiffs: Vec<usize> = (0..shapes.len())
+        .filter(|index| role_of(*index) == Role::NDiffusion)
+        .collect();
     let labels: Vec<usize> = (0..shapes.len())
         .filter(|index| role_of(*index) == Role::Label)
         .collect();
 
     // One node per conducting shape; diffusion contributes one node per piece
-    // left after every gate is cut out. Labels, resistor bodies, and
+    // left after every cutter is cut out (gates for MOSFET diffusion, the
+    // opposite material for diode diffusion). Labels, resistor bodies, and
     // capacitor markers are not connectivity nodes: a resistor is a device
     // between its end nets, not a short, and a capacitor marker is dielectric.
     //
-    // Diffusion cutting keeps the rectangle path when the diffusion and
-    // every gate are rectangles. When the diffusion or any gate is a polygon
-    // (and none is a path), the cut is the exact slab decomposition of
-    // diffusion-minus-gates. A path diffusion or path gate falls back to
-    // cutting bounding rectangles — the bounded case for paths, whose
-    // footprint exactness is used for connectivity but not device splitting.
+    // Cutting keeps the rectangle path when the cut shape and every cutter
+    // are rectangles. When either is a polygon (and none is a path), the cut
+    // is the exact slab decomposition of shape-minus-cutters. A path cut
+    // shape or path cutter falls back to cutting bounding rectangles — the
+    // bounded case for paths, whose footprint exactness is used for
+    // connectivity but not device splitting.
     let mut nodes: Vec<Node> = Vec::new();
     let mut diff_pieces: Vec<Vec<usize>> = vec![Vec::new(); shapes.len()];
+    let mut pdiff_pieces: Vec<Vec<usize>> = vec![Vec::new(); shapes.len()];
+    let mut ndiff_pieces: Vec<Vec<usize>> = vec![Vec::new(); shapes.len()];
     let mut shape_node: Vec<Option<usize>> = vec![None; shapes.len()];
     let gates_are_rect = gates
         .iter()
@@ -1309,18 +1349,61 @@ fn build(
             ExactGeom::Rect(_) | ExactGeom::Polygon(_)
         )
     });
+    let pdiffs_are_rect = pdiffs
+        .iter()
+        .all(|&shape| matches!(shapes[shape].geom, ExactGeom::Rect(_)));
+    let pdiffs_are_rect_or_polygon = pdiffs.iter().all(|&shape| {
+        matches!(
+            shapes[shape].geom,
+            ExactGeom::Rect(_) | ExactGeom::Polygon(_)
+        )
+    });
+    let ndiffs_are_rect = ndiffs
+        .iter()
+        .all(|&shape| matches!(shapes[shape].geom, ExactGeom::Rect(_)));
+    let ndiffs_are_rect_or_polygon = ndiffs.iter().all(|&shape| {
+        matches!(
+            shapes[shape].geom,
+            ExactGeom::Rect(_) | ExactGeom::Polygon(_)
+        )
+    });
     for (index, shape) in shapes.iter().enumerate() {
         match role_of(index) {
             Role::Label | Role::Resistor | Role::Capacitor => {}
-            Role::Diff => {
+            Role::Diff | Role::PDiffusion | Role::NDiffusion => {
+                // MOSFET diffusion is cut by gates; diode material is cut by
+                // the opposite material, leaving only its exclusive region
+                // as conducting pieces. The junction overlap is removed
+                // from both materials, so it can join neither net.
+                let (cutters, cutters_are_rect, cutters_are_rect_or_polygon, out_pieces) =
+                    match role_of(index) {
+                        Role::PDiffusion => (
+                            ndiffs.as_slice(),
+                            ndiffs_are_rect,
+                            ndiffs_are_rect_or_polygon,
+                            &mut pdiff_pieces[index],
+                        ),
+                        Role::NDiffusion => (
+                            pdiffs.as_slice(),
+                            pdiffs_are_rect,
+                            pdiffs_are_rect_or_polygon,
+                            &mut ndiff_pieces[index],
+                        ),
+                        _ => (
+                            gates.as_slice(),
+                            gates_are_rect,
+                            gates_are_rect_or_polygon,
+                            &mut diff_pieces[index],
+                        ),
+                    };
                 let diff_is_rect_or_polygon =
                     matches!(shape.geom, ExactGeom::Rect(_) | ExactGeom::Polygon(_));
-                if matches!(shape.geom, ExactGeom::Rect(_)) && gates_are_rect {
+                if matches!(shape.geom, ExactGeom::Rect(_)) && cutters_are_rect {
                     let mut pieces = vec![shape.rect];
-                    for gate in &gates {
+                    for cutter in cutters {
                         pieces = pieces
                             .into_iter()
-                            .flat_map(|piece| subtract(piece, shapes[*gate].rect))
+                            .flat_map(|piece| subtract(piece, shapes[*cutter].rect))
                             .collect();
                     }
                     for piece in pieces {
@@ -1330,48 +1413,49 @@ fn build(
                             geom: ExactGeom::Rect(piece),
                             rect: piece,
                         });
-                        diff_pieces[index].push(node);
+                        out_pieces.push(node);
                     }
-                } else if diff_is_rect_or_polygon && gates_are_rect_or_polygon {
-                    let (Some(diff_polygon), Some(mut gate_polygons)) = (
+                } else if diff_is_rect_or_polygon && cutters_are_rect_or_polygon {
+                    let (Some(diff_polygon), Some(mut cutter_polygons)) = (
                         shape.geom.as_polygon(),
-                        gates
+                        cutters
                             .iter()
-                            .map(|&gate| shapes[gate].geom.as_polygon())
+                            .map(|&cutter| shapes[cutter].geom.as_polygon())
                             .collect::<Option<Vec<_>>>(),
                     ) else {
-                        // Degenerate (zero-area) diffusion or gate rectangle:
-                        // no polygon form, and no channel can form either.
+                        // Degenerate (zero-area) cut shape or cutter
+                        // rectangle: no polygon form, and no device (channel
+                        // or junction) can form either.
                         continue;
                     };
-                    // Only gates whose bounding box overlaps the diffusion
-                    // bounding box with positive area can cut it; keeping
-                    // the rest out of the sweep is a pure prefilter.
+                    // Only cutters whose bounding box overlaps the cut
+                    // shape's bounding box with positive area can cut it;
+                    // keeping the rest out of the sweep is a pure prefilter.
                     let diff_bounds = diff_polygon.bounds();
-                    gate_polygons.retain(|gate| {
-                        let gate_bounds = gate.bounds();
-                        gate_bounds.min_x.max(diff_bounds.min_x)
-                            < gate_bounds.max_x.min(diff_bounds.max_x)
-                            && gate_bounds.min_y.max(diff_bounds.min_y)
-                                < gate_bounds.max_y.min(diff_bounds.max_y)
+                    cutter_polygons.retain(|cutter| {
+                        let cutter_bounds = cutter.bounds();
+                        cutter_bounds.min_x.max(diff_bounds.min_x)
+                            < cutter_bounds.max_x.min(diff_bounds.max_x)
+                            && cutter_bounds.min_y.max(diff_bounds.min_y)
+                                < cutter_bounds.max_y.min(diff_bounds.max_y)
                     });
-                    for piece in slab_diff_minus_gates(&diff_polygon, &gate_polygons)? {
+                    for piece in slab_diff_minus_gates(&diff_polygon, &cutter_polygons)? {
                         let node = nodes.len();
                         nodes.push(Node {
                             spec: shape.spec,
                             rect: rational_bounds_rect(&piece),
                             geom: ExactGeom::Rational(piece),
                         });
-                        diff_pieces[index].push(node);
+                        out_pieces.push(node);
                     }
                 } else {
                     // Bounded path case: cut the bounding rectangle by the
-                    // gate bounding rectangles, as before exact paths.
+                    // cutter bounding rectangles, as before exact paths.
                     let mut pieces = vec![shape.rect];
-                    for gate in &gates {
+                    for cutter in cutters {
                         pieces = pieces
                             .into_iter()
-                            .flat_map(|piece| subtract(piece, shapes[*gate].rect))
+                            .flat_map(|piece| subtract(piece, shapes[*cutter].rect))
                             .collect();
                     }
                     for piece in pieces {
@@ -1381,7 +1465,7 @@ fn build(
                             geom: ExactGeom::Rect(piece),
                             rect: piece,
                         });
-                        diff_pieces[index].push(node);
+                        out_pieces.push(node);
                     }
                 }
             }
@@ -1892,6 +1976,79 @@ fn build(
         });
     }
 
+    // Diode recognition: a positive-area overlap of one p-type and one
+    // n-type diffusion shape is a junction. Polarity comes from the deck
+    // material role of each shape — never from coordinates — so a rotated
+    // or mirrored instance keeps the same anode/cathode assignment (the
+    // MOSFET drain/source coordinate rule is deliberately not repeated
+    // here). Each shape was already cut by the opposite material above, so
+    // its remaining pieces are its exclusive region(s); the anode net is
+    // that region's net when every piece resolves to one and the same net,
+    // and likewise for the cathode. A pair is not recognised (exactly as
+    // an unrecognised resistor/capacitor/MOSFET shape produces no device)
+    // when either side has no exclusive piece, when a side's exclusive
+    // pieces resolve to more than one net (no honest single terminal), or
+    // when both exclusive regions already sit on the same net (shorted
+    // junction). Recognition is pair-wise, mirroring MOSFET gate×diffusion
+    // pairing: a shape overlapping several opposite shapes yields one
+    // diode per overlapping pair, so shared-shape/multi-junction cases are
+    // counted per pair rather than merged.
+    let mut diode_seeds: Vec<DiodeSeed> = Vec::new();
+    for &pdiff in &pdiffs {
+        for &ndiff in &ndiffs {
+            let p_shape = &shapes[pdiff];
+            let n_shape = &shapes[ndiff];
+            let Some(junction) = overlap(p_shape.rect, n_shape.rect) else {
+                continue;
+            };
+            // Exact for rectangle/polygon pairs; bounding-rectangle
+            // fallback when a path is involved (bounded case, as above).
+            if exact_overlap_area(&p_shape.geom, &n_shape.geom, p_shape.rect, n_shape.rect)?
+                .is_none()
+            {
+                continue;
+            }
+            let (Some(anode), Some(cathode)) = (
+                exclusive_net(&pdiff_pieces[pdiff], &net_of_node),
+                exclusive_net(&ndiff_pieces[ndiff], &net_of_node),
+            ) else {
+                continue;
+            };
+            if anode == cathode {
+                continue;
+            }
+            diode_seeds.push(DiodeSeed {
+                junction,
+                pdiff,
+                ndiff,
+                anode,
+                cathode,
+            });
+        }
+    }
+    diode_seeds.sort_by_key(|seed| {
+        (
+            seed.junction.min_x,
+            seed.junction.min_y,
+            seed.pdiff,
+            seed.ndiff,
+        )
+    });
+    for (index, seed) in diode_seeds.into_iter().enumerate() {
+        devices.push(ExtractedDevice {
+            id: format!("D{index}"),
+            kind: DeviceKind::Diode,
+            terminals: vec![
+                (TerminalRole::Anode, seed.anode),
+                (TerminalRole::Cathode, seed.cathode),
+            ],
+            width_dbu: None,
+            length_dbu: None,
+            model: None,
+            value: None,
+        });
+    }
+
     Ok(Extraction {
         nets,
         devices,
@@ -2024,6 +2181,18 @@ fn axis_overlap(a_min: i64, a_max: i64, b_min: i64, b_max: i64) -> i64 {
 fn rect_area(rect: Rect) -> i128 {
     (i128::from(rect.max_x) - i128::from(rect.min_x))
         * (i128::from(rect.max_y) - i128::from(rect.min_y))
+}
+
+/// The single net of a cut shape's exclusive pieces, when they all resolve
+/// to one net. `None` when there is no exclusive piece or when the pieces
+/// sit on several distinct nets (ambiguous terminal; see diode recognition
+/// in `build`).
+fn exclusive_net(pieces: &[usize], net_of_node: &[usize]) -> Option<usize> {
+    let mut nets = BTreeSet::new();
+    for &piece in pieces {
+        nets.insert(net_of_node[piece]);
+    }
+    (nets.len() == 1).then(|| *nets.iter().next().expect("one net"))
 }
 
 fn side_net(

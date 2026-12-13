@@ -12,6 +12,8 @@
 //! label<TAB>IN<TAB>5<TAB>0
 //! resistor<TAB>RPOLY<TAB>6<TAB>0<TAB>100
 //! capacitor<TAB>CMIM<TAB>7<TAB>0<TAB>1000
+//! pdiffusion<TAB>PDIFF<TAB>8<TAB>0
+//! ndiffusion<TAB>NDIFF<TAB>9<TAB>0
 //! ```
 //!
 //! # Extraction conventions
@@ -32,6 +34,10 @@
 //! path gate falls back to bounding-rectangle cutting and overlap for
 //! device recognition (bounded case). Resistor bodies and capacitor markers
 //! are devices, not conductors: they never merge the nets they touch.
+//! P-type (`pdiffusion`) and n-type (`ndiffusion`) diode material is cut by
+//! the opposite material the same three ways, so a junction overlap belongs
+//! to neither conducting piece and each shape's exclusive remainder keeps
+//! its own net.
 //!
 //! A MOSFET is one gate overlapping one diffusion shape. For rectangles the
 //! overlap is the channel: `L = min(extent_x, extent_y)` and
@@ -63,6 +69,23 @@
 //! reported in farads. Capacitors on the same net pair under different
 //! markers are not merged.
 //!
+//! A diode is one `pdiffusion` shape overlapping one `ndiffusion` shape
+//! with positive area: the overlap is the junction. The `anode` terminal
+//! is the net of the p-type shape's exclusive region (what remains after
+//! the n-type shapes are cut out) and `cathode` likewise for n-type,
+//! provided every exclusive piece of a shape resolves to one and the same
+//! net. Polarity follows the deck material role, never coordinates, so a
+//! rotated instance keeps its assignment. A pair with no exclusive piece
+//! on a side, with exclusive pieces on several nets, or with both sides
+//! already on one net (shorted junction) is not recognised — no device is
+//! produced, exactly as for an unrecognised resistor/capacitor/MOSFET
+//! shape, and never a coordinate guess. Recognition is pair-wise: a shape
+//! overlapping several opposite shapes yields one diode per pair. A diode
+//! carries no model (no single deck binding is the SPICE model) and no
+//! W/L/value: its junction area is not compared against the netlist
+//! `area=` parameter, which is a dimensionless saturation-current scaler
+//! rather than an area in m² (see the `netlist` module).
+//!
 //! # Labels
 //!
 //! The layout model has no text geometry and GDSII text is not part of the
@@ -78,20 +101,28 @@
 //! net names, model, W/L, and R/C value parsed with the SPICE value rules).
 //! Net correspondence starts from labels/ports, refines by device signature,
 //! then backtracks over small graphs; W/L and R/C values are compared in SI
-//! units with a 5% relative tolerance. Two-terminal devices match by kind and
-//! terminal-net correspondence in either orientation, and a value outside the
+//! units with a 5% relative tolerance. Symmetric two-terminal devices
+//! (R/C) match by kind and terminal-net correspondence in either
+//! orientation, and a value outside the
 //! tolerance is reported as a `parameter_mismatch` while a contradictory
 //! terminal connection is reported as a `net_mismatch`.
 //!
-//! Diodes are part of neither graph: the netlist side drops them (see
-//! the `netlist` module) because layout extraction recognises no diode
-//! device — there is no diode deck role, no anode/cathode terminal
-//! role, and no junction recognition — to pair them with. A `matched`
-//! result therefore verifies only the MOSFET/resistor/capacitor subset
-//! of a netlist that also contains diodes, and reversing a netlist
-//! diode's terminals changes no count, correspondence, or mismatch in
-//! the report. The report carries no excluded-device count or flag;
-//! the omission is observable only through the device counts.
+//! Diodes are part of both graphs and match ordered-only: the netlist
+//! (anode, cathode) order must agree with the junction-material assignment
+//! on the layout side, the swap alignment offered for MOSFETs and R/C is
+//! never offered for a diode, and the net signatures are role-aware for
+//! diode terminals (`diode@anode` vs `diode@cathode`). Reversing a netlist
+//! diode against labelled nets therefore fails named (the crossed pairing
+//! scores below leaving both diodes unpaired, so it reports
+//! `extra_device`/`missing_device` for them), never a silent pass.
+//! A diode is scored by kind and ordered net agreement only: its model
+//! name is reported in mismatch JSON but never compared (no kind compares
+//! model names), and `area=` is not compared at all (see the `netlist`
+//! module). A `matched` result verifies the recognised
+//! MOSFET/resistor/capacitor/diode subset; shapes no recogniser claims
+//! (including a junction without an exclusive net on a side) produce no
+//! extracted device, so a netlist diode over such a junction reports
+//! `missing_device` through the ordinary device counts.
 //!
 //! No proprietary rule decks or foundry material are used; the deck and the
 //! extraction are generic geometric operations over public GDSII concepts.

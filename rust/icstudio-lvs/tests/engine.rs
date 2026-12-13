@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use icstudio_lvs::{LvsReport, MismatchKind, RuleDeck, run};
+use icstudio_lvs::{LvsReport, MismatchKind, RuleDeck, TerminalRole, extract, run};
 use icstudio_netlist::{Netlist, SpiceParser};
 use icstudio_project::{Geometry, Instance, Layout, LayoutCell, LayoutShape, Rect, Transform};
 
@@ -419,44 +419,188 @@ fn a_missing_resistor_is_diagnosed() {
     );
 }
 
+const PDIFF: u16 = 30;
+const NDIFF: u16 = 31;
+
+/// Diode deck: metal/contact plus p-type and n-type diffusion, labels a/b.
+fn diode_deck() -> RuleDeck {
+    RuleDeck::compile(&format!(
+        "ICSTUDIO_LVS\t1\n\
+         conductor\tMETAL\t{METAL}\t0\n\
+         contact\tVIA\t{VIA}\t0\n\
+         pdiffusion\tPDIFF\t{PDIFF}\t0\n\
+         ndiffusion\tNDIFF\t{NDIFF}\t0\n\
+         label\ta\t{LABEL_A}\t0\nlabel\tb\t{LABEL_B}\t0\n"
+    ))
+    .unwrap()
+}
+
+/// P-diffusion (0..2000) overlapping n-diffusion (1000..3000) over
+/// 1000..2000: the p-exclusive region 0..1000 is contacted/labelled `a`,
+/// the n-exclusive region 2000..3000 is contacted/labelled `b`.
+fn diode_shapes() -> Vec<LayoutShape> {
+    vec![
+        shape(PDIFF, 0, 0, 0, 2000, 1000),
+        shape(NDIFF, 0, 1000, 0, 3000, 1000),
+        shape(VIA, 0, 400, 400, 600, 600),
+        shape(VIA, 0, 2400, 400, 2600, 600),
+        shape(METAL, 0, 0, 0, 1000, 1000),
+        shape(METAL, 0, 2000, 0, 3000, 1000),
+        shape(LABEL_A, 0, 100, 100, 200, 200),
+        shape(LABEL_B, 0, 2800, 100, 2900, 200),
+    ]
+}
+
+fn diode_netlist(card: &str) -> Netlist {
+    SpiceParser::parse(&format!(
+        "ICStudio diode\n.subckt top a b\n{card}\n.ends top\n"
+    ))
+    .unwrap()
+}
+
+/// The single extracted diode, with anode/cathode net names.
+fn single_extracted_diode(layout: &Layout) -> (String, String) {
+    let extraction = extract(layout, &diode_deck()).unwrap();
+    assert_eq!(extraction.devices.len(), 1, "{:?}", extraction.devices);
+    let device = &extraction.devices[0];
+    assert_eq!(device.kind.canonical_name(), "diode");
+    assert_eq!(device.id, "D0");
+    let name = |role| {
+        extraction.nets[device.terminal(role).expect("diode terminal")]
+            .name
+            .clone()
+    };
+    (name(TerminalRole::Anode), name(TerminalRole::Cathode))
+}
+
 #[test]
-fn a_netlist_diode_is_excluded_from_lvs_not_matched() {
-    // Pins the documented exclusion (see the `netlist` module docs):
-    // layout extraction recognises no diode device, so a netlist diode
-    // never enters either graph. This is NOT polarity verification —
-    // the reversed diode passes too, which is exactly the gap: the
-    // diode must gain support only through junction extraction with
-    // anode/cathode roles, never through the symmetric R/C alignment.
-    // When that lands, replace this with matched / reversed-fails cases.
-    // There is no excluded-device field in the report, so the expected
-    // device count (R1 only, no D1) is the observable proof.
-    let layout = single_cell_layout("diode_excluded", resistor_shapes(LABEL_A, LABEL_B));
-    for diode_card in ["D1 a b dmod", "D1 b a dmod"] {
-        let netlist = SpiceParser::parse(&format!(
-            "ICStudio diode exclusion\n.subckt top a b\nR1 a b 1k\n{diode_card}\n.ends top\n"
-        ))
-        .unwrap();
-        let report = run(&layout, &netlist, &rc_deck()).unwrap();
-        assert!(report.matched, "{diode_card}: {report:?}");
-        assert_eq!(report.extracted_devices, 1, "{diode_card}");
-        assert_eq!(report.expected_devices, 1, "{diode_card}: {report:?}");
-        assert_eq!(report.matched_devices, 1, "{diode_card}");
-        assert_eq!(
-            report.device_correspondence.get("R0").map(String::as_str),
-            Some("R1"),
-            "{diode_card}: {:?}",
-            report.device_correspondence
-        );
-        assert!(
-            !report
-                .device_correspondence
-                .values()
-                .any(|name| name == "D1"),
-            "{diode_card}: {:?}",
-            report.device_correspondence
-        );
-        assert!(report.mismatches.is_empty(), "{:?}", report.mismatches);
-    }
+fn a_diode_layout_extracts_anode_from_p_material_and_matches() {
+    let layout = single_cell_layout("diode", diode_shapes());
+    // Anode is the p-side net `a`, cathode the n-side net `b`, by material.
+    assert_eq!(
+        single_extracted_diode(&layout),
+        ("a".to_string(), "b".to_string())
+    );
+    // `area=2` is present on purpose: it is a dimensionless scaler, not an
+    // SI area, so it is not compared (see the `netlist` module policy).
+    let report = run(&layout, &diode_netlist("D1 a b dmod area=2"), &diode_deck()).unwrap();
+    assert!(report.matched, "{report:?}");
+    assert!(report.mismatches.is_empty(), "{:?}", report.mismatches);
+    assert_eq!(report.extracted_devices, 1);
+    assert_eq!(report.expected_devices, 1);
+    assert_eq!(report.matched_devices, 1);
+    assert_eq!(
+        report.device_correspondence.get("D0").map(String::as_str),
+        Some("D1")
+    );
+}
+
+#[test]
+fn a_reversed_netlist_diode_fails_named_not_a_pass() {
+    // Key gate: the ordered-only alignment must not pass a reversed diode
+    // (the symmetric R/C alignment would). Both ends cross their anchors,
+    // so the crossed pairing scores below leaving the devices unpaired:
+    // the named diagnosis is therefore `extra_device` D0 plus
+    // `missing_device` D1 (both JSON payloads name the diode terminals),
+    // never a silent pass.
+    let layout = single_cell_layout("diode_rev", diode_shapes());
+    let report = run(&layout, &diode_netlist("D1 b a dmod"), &diode_deck()).unwrap();
+    assert!(!report.matched, "{report:?}");
+    assert_eq!(report.extracted_devices, 1, "{report:?}");
+    assert_eq!(report.expected_devices, 1, "{report:?}");
+    assert!(
+        report
+            .mismatches
+            .iter()
+            .any(|m| m.kind == MismatchKind::ExtraDevice
+                && m.detail.contains("extracted device 'D0'")),
+        "{:?}",
+        report.mismatches
+    );
+    assert!(
+        report
+            .mismatches
+            .iter()
+            .any(|m| m.kind == MismatchKind::MissingDevice
+                && m.detail.contains("netlist device 'D1'")),
+        "{:?}",
+        report.mismatches
+    );
+}
+
+#[test]
+fn a_diode_inside_a_180_rotated_instance_keeps_material_polarity() {
+    // After R180 the p-material sits on the high-coordinate side; a
+    // coordinate-based assignment would flip anode/cathode, material must not.
+    let leaf = LayoutCell {
+        name: "DIODE".to_string(),
+        shapes: diode_shapes(),
+        instances: Vec::new(),
+    };
+    let top = LayoutCell {
+        name: "TOP".to_string(),
+        shapes: Vec::new(),
+        instances: vec![Instance {
+            name: "rotated".to_string(),
+            cell: "DIODE".to_string(),
+            origin: (10000, 1000),
+            transform: Transform::R180,
+        }],
+    };
+    let mut cells = BTreeMap::new();
+    cells.insert("DIODE".to_string(), leaf);
+    cells.insert("TOP".to_string(), top);
+    let layout = Layout {
+        name: "diode_hier".to_string(),
+        dbu_in_meters: 1e-9,
+        top: "TOP".to_string(),
+        cells,
+    };
+    assert_eq!(
+        single_extracted_diode(&layout),
+        ("a".to_string(), "b".to_string())
+    );
+    let report = run(&layout, &diode_netlist("D1 a b dmod"), &diode_deck()).unwrap();
+    assert!(report.matched, "{report:?}");
+}
+
+#[test]
+fn a_junction_without_an_exclusive_net_on_a_side_is_not_recognised() {
+    // P-diffusion (0..1000) lies wholly inside n-diffusion (0..3000): the
+    // p side has no exclusive region, so no diode is extracted (never a
+    // coordinate guess), and the netlist diode reports `missing_device`.
+    let layout = single_cell_layout(
+        "diode_no_exclusive",
+        vec![
+            shape(PDIFF, 0, 0, 0, 1000, 1000),
+            shape(NDIFF, 0, 0, 0, 3000, 1000),
+            shape(VIA, 0, 400, 400, 600, 600),
+            shape(VIA, 0, 2400, 400, 2600, 600),
+            shape(METAL, 0, 0, 0, 1000, 1000),
+            shape(METAL, 0, 2000, 0, 3000, 1000),
+            shape(LABEL_A, 0, 100, 100, 200, 200),
+            shape(LABEL_B, 0, 2800, 100, 2900, 200),
+        ],
+    );
+    let extraction = extract(&layout, &diode_deck()).unwrap();
+    assert!(
+        extraction.devices.is_empty(),
+        "no diode without a p-exclusive net: {:?}",
+        extraction.devices
+    );
+    let report = run(&layout, &diode_netlist("D1 a b dmod"), &diode_deck()).unwrap();
+    assert!(!report.matched, "{report:?}");
+    assert_eq!(report.extracted_devices, 0, "{report:?}");
+    assert_eq!(report.expected_devices, 1, "{report:?}");
+    assert_eq!(
+        kinds(&report)
+            .iter()
+            .filter(|kind| **kind == MismatchKind::MissingDevice)
+            .count(),
+        1,
+        "{:?}",
+        report.mismatches
+    );
 }
 
 #[test]

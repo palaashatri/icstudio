@@ -4,37 +4,32 @@
 //!
 //! Voltage sources and subcircuit instances are not physical devices: sources
 //! are stimuli and subcircuits must already be flattened by the netlister, so
-//! both are skipped. Diodes are excluded as well, but for a stronger reason
-//! than the sources:
+//! both are skipped.
 //!
-//! * The netlist side *can* represent diode polarity: a SPICE diode's
-//!   terminals are in SPICE order, index 0 = anode and index 1 = cathode,
-//!   with the model name in `model_or_value` (not a value to parse).
-//! * The layout side cannot. The deck grammar has no diode (or p-/n-type
-//!   diffusion) role, `TerminalRole` has no anode/cathode, and extraction
-//!   recognises only MOSFETs, resistors, and capacitors, so no extracted
-//!   `DeviceKind::Diode` is ever produced for an expected diode to pair
-//!   with (the matcher only pairs equal kinds). Including diodes would
-//!   report `missing_device` for every layout, however good the diode
-//!   geometry, and routing them through the symmetric resistor/capacitor
-//!   alignment would be worse: a reversed diode would silently pass,
-//!   because anode/cathode are not interchangeable.
+//! A SPICE diode's terminals are in SPICE order, index 0 = anode and
+//! index 1 = cathode, with the model name in `model_or_value` (not a value
+//! to parse). Layout extraction recognises the matching junction from
+//! overlapping `pdiffusion`/`ndiffusion` shapes and assigns anode/cathode
+//! from which material is p-type — never from coordinate order, unlike the
+//! MOSFET drain/source assignment, which is rotation-variant and survives
+//! only because that matching accepts the swap. Diode alignment in the
+//! matcher is therefore ordered-only: a reversed diode must never pass
+//! through the symmetric resistor/capacitor alignment (against labelled
+//! nets it fails named as extra+missing device, see the `lib` module).
 //!
-//! Diode comparison is therefore deferred until layout extraction can
-//! assign anode/cathode from junction geometry: which material is p-type
-//! determines polarity, not coordinate order (the MOSFET drain/source
-//! assignment by coordinate is rotation-variant and survives only because
-//! that matching accepts the swap). That future work must also make the
-//! net signatures role-aware (they are currently kind plus other-terminal
-//! nets, blind to which end is the anode) and decide model-name
-//! comparison, which no device kind performs today: matching compares
-//! only W/L and R/C values. Until then an LVS `matched` result covers
-//! only the recognised MOSFET/resistor/capacitor subset, and neither
-//! [`ExpectedGraph`] nor the LVS report carries an excluded-device count
-//! or flag to make the omission visible there; the exclusion is
-//! observable only indirectly, through the device counts. Resistors and
-//! capacitors keep their two terminals and their value, parsed with the
-//! SPICE SI rules
+//! Model/area policy for diodes: match on kind and ordered terminal nets
+//! only. A diode's model name is carried in
+//! [`ExpectedDevice::model`] (and thus reported in mismatch JSON) but is
+//! never compared — no device kind compares model names today (a MOSFET's
+//! model is likewise ignored; only W/L and R/C numeric values are
+//! compared). The instance `area=` parameter is not carried into the
+//! expected graph at all: in the SPICE binder (`bind_diode` in
+//! `icstudio-spice`) `area` is a dimensionless, finite, positive multiplier
+//! of the model's saturation current, not a physical area in m², and no
+//! unit-area reference diode exists in the deck or engine against which a
+//! measured junction area could honestly be compared, so comparing the
+//! two numbers would be a units error. Resistors and capacitors keep
+//! their two terminals and their value, parsed with the SPICE SI rules
 //! ([`parse_si`]). MOSFET parameters are read case-insensitively as SPICE
 //! SI values.
 
@@ -50,7 +45,8 @@ pub struct ExpectedDevice {
     /// Instance name from the netlist.
     pub name: String,
     pub kind: DeviceKind,
-    /// Model name (MOSFET) or value text (R/C).
+    /// Model name (MOSFET, diode) or value text (R/C). Reported, never
+    /// compared (see the module doc).
     pub model: String,
     /// Terminal net names in SPICE order.
     pub terminals: Vec<String>,
@@ -64,7 +60,9 @@ pub struct ExpectedDevice {
     /// True when an `l` parameter is present but is not a SPICE value.
     pub length_unparseable: bool,
     /// Two-terminal value in SI units (ohms for R, farads for C), parsed from
-    /// the SPICE value text with [`parse_si`]; `None` for MOSFETs or when the
+    /// the SPICE value text with [`parse_si`]; `None` for MOSFETs, diodes
+    /// (the model text is not a value, and `area=` is a dimensionless
+    /// scaler, not a value in SI units — see the module doc), or when the
     /// text is not a SPICE value.
     pub value: Option<f64>,
 }
@@ -165,15 +163,32 @@ impl ExpectedGraph {
                         value: parse_si(&instance.model_or_value),
                     });
                 }
+                DeviceKind::Diode => {
+                    if instance.terminals.len() != 2 {
+                        return Err(LvsError(format!(
+                            "diode '{}' has {} terminals; expected anode cathode",
+                            instance.name,
+                            instance.terminals.len()
+                        )));
+                    }
+                    // Ordered (anode, cathode). Model carried for reporting
+                    // only; `area=` deliberately not carried and `value`
+                    // stays `None` (see the module doc).
+                    devices.push(ExpectedDevice {
+                        name: instance.name.clone(),
+                        kind: instance.kind,
+                        model: instance.model_or_value.clone(),
+                        terminals: instance.terminals.clone(),
+                        width: None,
+                        length: None,
+                        width_unparseable: false,
+                        length_unparseable: false,
+                        value: None,
+                    });
+                }
                 // Sources are stimuli and subcircuits must be flattened
                 // already.
                 DeviceKind::VoltageSource | DeviceKind::CurrentSource | DeviceKind::Subcircuit => {}
-                // Diodes are excluded deliberately (see the module doc):
-                // the netlist side can represent (anode, cathode) order,
-                // but layout extraction produces no diode devices to pair
-                // with them, and the symmetric R/C alignment must never
-                // be reused for a polarity-sensitive device.
-                DeviceKind::Diode => {}
             }
         }
         Ok(ExpectedGraph {
@@ -269,11 +284,12 @@ mod tests {
     }
 
     #[test]
-    fn diode_is_excluded_from_the_expected_graph() {
-        // Deferred polarity-sensitive matching (see the module doc): a
-        // diode never enters the expected graph, while a resistor on the
-        // same nets still does.
-        let text = "t\n.subckt top out 0\nD1 out 0 dmod\nR1 out 0 1k\n.ends top\n";
+    fn diode_enters_the_expected_graph_in_spice_order() {
+        // Polarity-sensitive matching (see the module doc): the diode is
+        // carried with terminals in (anode, cathode) order and its model
+        // name for reporting; `area=2` is not carried as a value (it is a
+        // dimensionless saturation-current scaler, not an SI area).
+        let text = "t\n.subckt top out 0\nD1 out 0 dmod area=2\nR1 out 0 1k\n.ends top\n";
         let netlist = icstudio_netlist::SpiceParser::parse(text).unwrap();
         let graph = ExpectedGraph::from_netlist(&netlist).unwrap();
         let names: Vec<&str> = graph
@@ -281,8 +297,15 @@ mod tests {
             .iter()
             .map(|device| device.name.as_str())
             .collect();
-        assert_eq!(names, ["R1"]);
-        assert_eq!(graph.devices[0].kind, DeviceKind::Resistor);
+        assert_eq!(names, ["D1", "R1"]);
+        let diode = &graph.devices[0];
+        assert_eq!(diode.kind, DeviceKind::Diode);
+        assert_eq!(diode.terminals, ["out", "0"]);
+        assert_eq!(diode.model, "dmod");
+        assert_eq!(diode.value, None);
+        assert_eq!(diode.width, None);
+        assert_eq!(diode.length, None);
+        assert_eq!(graph.devices[1].kind, DeviceKind::Resistor);
     }
 
     #[test]

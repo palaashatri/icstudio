@@ -7,14 +7,19 @@
 //! - `contact<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (connects shapes it overlaps)
 //! - `gate<TAB>NAME<TAB>LAYER<TAB>DATATYPE`
 //! - `diff<TAB>NAME<TAB>LAYER<TAB>DATATYPE`
+//! - `pdiffusion<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (p-type diode material)
+//! - `ndiffusion<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (n-type diode material)
 //! - `label<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (a shape on this layer names a net)
 //! - `resistor<TAB>NAME<TAB>LAYER<TAB>DATATYPE<TAB>SHEET_OHMS`
 //! - `capacitor<TAB>NAME<TAB>LAYER<TAB>DATATYPE<TAB>FF_PER_UM2`
 //!
 //! Blank lines are ignored. Names must be unique across all directives, and a
 //! layer/datatype pair may be bound to only one directive: a flattened shape is
-//! exactly one of conductor, contact, gate, diff, label, resistor, or
-//! capacitor.
+//! exactly one of conductor, contact, gate, diff, pdiffusion, ndiffusion,
+//! label, resistor, or capacitor. The two diffusion directives are optional
+//! and additive: a deck without them compiles and extracts exactly as before
+//! (no diode devices), and a layer bound to one of them is diode material
+//! only, never MOSFET `diff`.
 //!
 //! `SHEET_OHMS` is ohms per square and `FF_PER_UM2` femtofarads per square
 //! micrometre; both must be finite and non-negative.
@@ -35,6 +40,10 @@ pub enum Role {
     Contact,
     Gate,
     Diff,
+    /// P-type diffusion: anode material of a diode junction.
+    PDiffusion,
+    /// N-type diffusion: cathode material of a diode junction.
+    NDiffusion,
     Label,
     /// Resistor body: two-terminal device with sheet resistance.
     Resistor,
@@ -50,6 +59,8 @@ impl Role {
             Role::Contact => "contact",
             Role::Gate => "gate",
             Role::Diff => "diff",
+            Role::PDiffusion => "pdiffusion",
+            Role::NDiffusion => "ndiffusion",
             Role::Label => "label",
             Role::Resistor => "resistor",
             Role::Capacitor => "capacitor",
@@ -128,6 +139,8 @@ impl RuleDeck {
                 "contact" => Role::Contact,
                 "gate" => Role::Gate,
                 "diff" => Role::Diff,
+                "pdiffusion" => Role::PDiffusion,
+                "ndiffusion" => Role::NDiffusion,
                 "label" => Role::Label,
                 "resistor" => Role::Resistor,
                 "capacitor" => Role::Capacitor,
@@ -135,7 +148,7 @@ impl RuleDeck {
                     return Err(LvsError::line(
                         line_number,
                         format!(
-                            "unknown directive '{other}'; expected conductor, contact, gate, diff, label, resistor, or capacitor"
+                            "unknown directive '{other}'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label, resistor, or capacitor"
                         ),
                     ));
                 }
@@ -343,7 +356,7 @@ gate\tPOLY\t3\t0\ndiff\tNDIFF\t4\t0\nlabel\tPIN\t5\t0\n"
         let text = format!("{HEADER_LINE}\nfrobnicate\tM1\t1\t0\n");
         assert_eq!(
             RuleDeck::compile(&text).unwrap_err().0,
-            "line 2: unknown directive 'frobnicate'; expected conductor, contact, gate, diff, label, resistor, or capacitor"
+            "line 2: unknown directive 'frobnicate'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label, resistor, or capacitor"
         );
         let text = format!("{HEADER_LINE}\nconductor\tM1\tx\t0\n");
         assert_eq!(
@@ -414,6 +427,32 @@ gate\tPOLY\t3\t0\ndiff\tNDIFF\t4\t0\nlabel\tPIN\t5\t0\n"
             RuleDeck::compile(&text).unwrap_err().0,
             "line 2: capacitance must be finite, found 'inf'"
         );
+    }
+
+    #[test]
+    fn pdiffusion_and_ndiffusion_directives_compile_without_a_density() {
+        let text = format!("{HEADER_LINE}\npdiffusion\tPDIFF\t30\t0\nndiffusion\tNDIFF\t31\t0\n");
+        let deck = RuleDeck::compile(&text).unwrap();
+        assert_eq!(deck.layers().len(), 2);
+        let p = deck.spec(30, 0).unwrap();
+        assert_eq!(p.role, Role::PDiffusion);
+        assert_eq!(p.name, "PDIFF");
+        assert_eq!(p.density, None);
+        let n = deck.spec(31, 0).unwrap();
+        assert_eq!(n.role, Role::NDiffusion);
+        assert_eq!(n.name, "NDIFF");
+        assert_eq!(n.density, None);
+        assert_eq!(deck.indices(Role::PDiffusion), [0]);
+        assert_eq!(deck.indices(Role::NDiffusion), [1]);
+        // Same 4-field grammar and line-named errors as `diff`.
+        let text = format!("{HEADER_LINE}\npdiffusion\tPDIFF\t30\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 2: pdiffusion directive must have 4 fields, found 3"
+        );
+        // Backward compatible: a deck without the new directives is unchanged.
+        let text = format!("{HEADER_LINE}\ndiff\tDIFF\t4\t0\n");
+        assert_eq!(RuleDeck::compile(&text).unwrap().layers().len(), 1);
     }
 
     #[test]
