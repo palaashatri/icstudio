@@ -94,8 +94,12 @@ fn spice_scale(suffix: &str) -> Option<f64> {
 ///
 /// - `pulse:v1,v2,td,tr,tf,pw,per` -- trapezoid with independent fall time;
 /// - `pulse:v1,v2,td,tr,pw,per` -- fall time defaults to the rise time;
+///   every timing field (`td`/`tr`/`tf`/`pw`/`per`) must be finite and
+///   non-negative; a zero `per` is the single-pulse form [`Waveform::value`]
+///   defines (no repetition), while a negative timing is a named error;
 /// - `sine:offset,amplitude,frequency,delay,damping` -- missing trailing
-///   fields default to zero;
+///   fields default to zero, except that the frequency must be finite and
+///   positive and the damping finite and non-negative;
 /// - `pwl:t1,v1,t2,v2,...` -- piecewise-linear source: an even number of
 ///   time/value fields forming at least two points with strictly
 ///   increasing times (see [`Waveform::Pwl`]). The value before the first
@@ -134,6 +138,26 @@ pub fn parse_waveform(spec: &str) -> Result<Waveform, SimError> {
             } else {
                 (rise, values[4], values[5])
             };
+            // Timing fields are durations: finite and non-negative. Zero
+            // is legitimate throughout -- a zero delay/rise/fall/width
+            // collapses that edge in `Waveform::value`/`breakpoints_until`,
+            // and a zero period is the single-pulse (no-repeat) form those
+            // evaluations define. A negative duration is degenerate and
+            // would otherwise be silently evaluated as its absolute
+            // timing.
+            for (label, timing) in [
+                ("delay", delay),
+                ("rise", rise),
+                ("fall", fall),
+                ("width", width),
+                ("period", period),
+            ] {
+                if !timing.is_finite() || timing < 0.0 {
+                    return Err(SimError(format!(
+                        "pulse waveform {label} time must be finite and non-negative, got {timing}"
+                    )));
+                }
+            }
             Ok(Waveform::Pulse {
                 initial,
                 pulsed,
@@ -152,6 +176,18 @@ pub fn parse_waveform(spec: &str) -> Result<Waveform, SimError> {
                 )));
             }
             let field = |index: usize| values.get(index).copied().unwrap_or(0.0);
+            let frequency = field(2);
+            if !frequency.is_finite() || frequency <= 0.0 {
+                return Err(SimError(format!(
+                    "sine waveform frequency must be finite and positive, got {frequency}"
+                )));
+            }
+            let damping = field(4);
+            if !damping.is_finite() || damping < 0.0 {
+                return Err(SimError(format!(
+                    "sine waveform damping must be finite and non-negative, got {damping}"
+                )));
+            }
             Ok(Waveform::Sine {
                 offset: field(0),
                 amplitude: field(1),
@@ -394,6 +430,62 @@ fn build_circuit(
     Ok(circuit)
 }
 
+/// The raw value of one instance parameter, if present. The lookup is
+/// case-insensitive (SPICE parameter names are), with an exact key winning
+/// over a differently-cased duplicate -- the rule the `area`/`ac` lookups
+/// already followed, applied uniformly so `W=`/`L=`/`WAVEFORM=` bind
+/// exactly like their lowercase spellings instead of silently falling
+/// back to defaults.
+fn instance_parameter<'a>(instance: &'a Instance, name: &str) -> Option<&'a str> {
+    instance
+        .parameters
+        .get(name)
+        .map(String::as_str)
+        .or_else(|| {
+            instance
+                .parameters
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        })
+}
+
+/// Rejects instance parameters this binder does not read for `instance`'s
+/// kind, by name, listing the allowed set.
+///
+/// Binder honesty: a parameter the binder silently ignores (an `m=2`
+/// multiplicity, an `ad=` junction area, a `tc1=` temperature coefficient)
+/// would otherwise change nothing while looking applied. The allowed set
+/// per kind is exactly the parameters read today: MOSFET `w`/`l`, diode
+/// `area`, voltage/current sources `waveform`/`ac`/`acphase`, and no
+/// parameters for resistors, capacitors, or subcircuit (Verilog-A)
+/// instances, whose values ride in the model/value token. Keys are
+/// matched case-insensitively; the first offending key in the map's
+/// sorted order is named.
+fn check_instance_parameters(instance: &Instance) -> Result<(), SimError> {
+    let allowed: &[&str] = match instance.kind {
+        DeviceKind::Mosfet => &["w", "l"],
+        DeviceKind::Diode => &["area"],
+        DeviceKind::VoltageSource | DeviceKind::CurrentSource => &["waveform", "ac", "acphase"],
+        DeviceKind::Resistor | DeviceKind::Capacitor | DeviceKind::Subcircuit => &[],
+    };
+    for key in instance.parameters.keys() {
+        if !allowed.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+            let allowed_text = if allowed.is_empty() {
+                "(none)".to_string()
+            } else {
+                allowed.join(", ")
+            };
+            return Err(SimError(format!(
+                "instance '{}' ({}) has unknown parameter '{key}'; allowed parameters are: {allowed_text}",
+                instance.name,
+                instance.kind.canonical_name()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn bind_instance(
     circuit: &mut Circuit,
     instance: &Instance,
@@ -401,6 +493,7 @@ fn bind_instance(
     diode_models: &BTreeMap<String, DiodeModel>,
     verilog_a_registry: &BTreeMap<String, VerilogAModule>,
 ) -> Result<(), SimError> {
+    check_instance_parameters(instance)?;
     let mut terminal = |index: usize| -> Result<usize, SimError> {
         instance
             .terminals
@@ -417,17 +510,31 @@ fn bind_instance(
         DeviceKind::Resistor => {
             let (a, b) = (terminal(0)?, terminal(1)?);
             let value = parse_spice_value(&instance.model_or_value)?;
+            // Named here, at the binder, rather than by the builder's
+            // programmer-error assert in `Circuit::resistor` (which stays).
+            if !value.is_finite() || value <= 0.0 {
+                return Err(SimError(format!(
+                    "instance '{}' has non-positive resistance (R={value})",
+                    instance.name
+                )));
+            }
             circuit.resistor(&instance.name, a, b, value);
         }
         DeviceKind::Capacitor => {
             let (a, b) = (terminal(0)?, terminal(1)?);
             let value = parse_spice_value(&instance.model_or_value)?;
+            if !value.is_finite() || value <= 0.0 {
+                return Err(SimError(format!(
+                    "instance '{}' has non-positive capacitance (C={value})",
+                    instance.name
+                )));
+            }
             circuit.capacitor(&instance.name, a, b, value);
         }
         DeviceKind::VoltageSource => {
             let (positive, negative) = (terminal(0)?, terminal(1)?);
             let ac = source_ac_phasor(instance)?;
-            match instance.parameters.get("waveform") {
+            match instance_parameter(instance, "waveform") {
                 Some(spec) => {
                     let waveform = parse_waveform(spec)?;
                     circuit.voltage_waveform(&instance.name, positive, negative, waveform);
@@ -471,7 +578,7 @@ fn bind_instance(
             // ground gives +1 V at `out` in this engine's convention.
             let (positive, negative) = (terminal(0)?, terminal(1)?);
             let ac = source_ac_phasor(instance)?;
-            match instance.parameters.get("waveform") {
+            match instance_parameter(instance, "waveform") {
                 Some(spec) => {
                     let waveform = parse_waveform(spec)?;
                     circuit.current_waveform(&instance.name, positive, negative, waveform);
@@ -619,17 +726,7 @@ fn source_ac_phasor(instance: &Instance) -> Result<Option<Complex>, SimError> {
 /// key winning over a differently-cased duplicate -- the same rule as
 /// [`diode_area`].
 fn source_parameter<'a>(instance: &'a Instance, name: &str) -> Option<&'a str> {
-    instance
-        .parameters
-        .get(name)
-        .map(String::as_str)
-        .or_else(|| {
-            instance
-                .parameters
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.as_str())
-        })
+    instance_parameter(instance, name)
 }
 
 /// Sets the AC phasor on the source element just pushed by a `*_waveform`
@@ -668,9 +765,9 @@ fn set_bound_source_ac(
 /// so the scaled copy is what is bound. The `area` value must be a finite
 /// positive SPICE number; anything else is a named error echoing the
 /// instance, as for the BSIM4 dimension check. Parameters other than
-/// `area` are ignored, following this binder's precedent for the other
-/// kinds (only the parameters a kind consumes are read -- `waveform`
-/// for sources, `w`/`l` for MOSFETs -- and the rest pass through).
+/// `area` never reach this function: `bind_instance` rejects unknown
+/// instance parameters by name before dispatch (see
+/// `check_instance_parameters`), so nothing is silently ignored.
 fn bind_diode(
     circuit: &mut Circuit,
     instance: &Instance,
@@ -714,17 +811,7 @@ fn bind_diode(
 /// case-insensitive (SPICE parameter names are), with an exact `area` key
 /// winning over a differently-cased duplicate.
 fn diode_area(instance: &Instance) -> Option<&str> {
-    instance
-        .parameters
-        .get("area")
-        .map(String::as_str)
-        .or_else(|| {
-            instance
-                .parameters
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case("area"))
-                .map(|(_, value)| value.as_str())
-        })
+    instance_parameter(instance, "area")
 }
 
 fn diode_terminals(circuit: &mut Circuit, instance: &Instance) -> Result<(usize, usize), SimError> {
@@ -757,6 +844,7 @@ fn bind_level1_mosfet(
     })?;
     let width = parameter(instance, "w", 1.0)?;
     let length = parameter(instance, "l", 1.0)?;
+    check_mosfet_dimensions(instance, width, length)?;
     circuit.mosfet(
         &instance.name,
         drain,
@@ -786,6 +874,7 @@ fn bind_package_mosfet(
         DeviceModel::Level1(card) => {
             let width = parameter(instance, "w", 1.0)?;
             let length = parameter(instance, "l", 1.0)?;
+            check_mosfet_dimensions(instance, width, length)?;
             circuit.mosfet(
                 &instance.name,
                 drain,
@@ -805,7 +894,11 @@ fn bind_package_mosfet(
             if let Some(length) = optional_parameter(instance, "l")? {
                 card.length = length;
             }
-            if card.width <= 0.0 || card.length <= 0.0 {
+            if !card.width.is_finite()
+                || card.width <= 0.0
+                || !card.length.is_finite()
+                || card.length <= 0.0
+            {
                 return Err(SimError(format!(
                     "instance '{}' has non-positive BSIM4 dimensions (W={}, L={})",
                     instance.name, card.width, card.length
@@ -847,17 +940,41 @@ fn circuit_node(circuit: &mut Circuit, name: &str) -> usize {
 }
 
 fn parameter(instance: &Instance, name: &str, default: f64) -> Result<f64, SimError> {
-    match instance.parameters.get(name) {
-        Some(value) => parse_spice_value(value),
+    match instance_parameter(instance, name) {
+        Some(value) => parse_spice_value(value).map_err(|error| {
+            SimError(format!(
+                "instance '{}' parameter '{name}' value '{value}' is invalid: {error}",
+                instance.name
+            ))
+        }),
         None => Ok(default),
     }
 }
 
 fn optional_parameter(instance: &Instance, name: &str) -> Result<Option<f64>, SimError> {
-    match instance.parameters.get(name) {
-        Some(value) => parse_spice_value(value).map(Some),
+    match instance_parameter(instance, name) {
+        Some(value) => parse_spice_value(value).map(Some).map_err(|error| {
+            SimError(format!(
+                "instance '{}' parameter '{name}' value '{value}' is invalid: {error}",
+                instance.name
+            ))
+        }),
         None => Ok(None),
     }
+}
+
+/// Level-1 MOSFET dimension check, in the BSIM4 binder's voice: a
+/// non-positive or non-finite width/length is a named binder error here,
+/// never the `Circuit::mosfet` builder assert (which stays as a
+/// programmer-error guard for hand-built circuits).
+fn check_mosfet_dimensions(instance: &Instance, width: f64, length: f64) -> Result<(), SimError> {
+    if !width.is_finite() || width <= 0.0 || !length.is_finite() || length <= 0.0 {
+        return Err(SimError(format!(
+            "instance '{}' has non-positive MOSFET dimensions (W={}, L={})",
+            instance.name, width, length
+        )));
+    }
+    Ok(())
 }
 
 /// Splits one `.model` line into `(name, type, parameters)` with parameter
@@ -977,7 +1094,7 @@ pub fn parse_level1_model_card(line: &str) -> Result<(String, MosfetModel), SimE
     }
     if !model.is_valid() {
         return Err(SimError(format!(
-            "level-1 model '{name}' is not a valid card (check for non-finite or non-physical parameters such as KP<0 or PHI<=0)"
+            "level-1 model '{name}' is not a valid card (check for non-finite or non-physical parameters such as KP<0, LAMBDA<0, GAMMA<0 or PHI<=0)"
         )));
     }
     Ok((name, model))

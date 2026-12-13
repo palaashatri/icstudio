@@ -1091,6 +1091,13 @@ impl Circuit {
         })
     }
 
+    /// Adds a Shockley diode. This builder is infallible by design (its
+    /// signature carries no error channel), so no card validation runs
+    /// here: a hand-built card with a non-positive or non-finite
+    /// saturation current or emission coefficient is rejected by name at
+    /// solve entry instead -- the operating-point stamp validates every
+    /// diode card before it enters any evaluation (see
+    /// `validate_diode_card`), and the AC stamp does the same.
     pub fn diode(
         &mut self,
         name: &str,
@@ -1559,11 +1566,12 @@ impl Circuit {
                 }
                 Element::CurrentSource { .. } => {}
                 Element::Diode {
+                    name,
                     anode,
                     cathode,
                     model,
-                    ..
                 } => {
+                    validate_diode_card(name, model)?;
                     let v =
                         operating_point.voltage_at(*anode) - operating_point.voltage_at(*cathode);
                     let (_, g) =
@@ -2505,11 +2513,18 @@ impl Circuit {
         for (element_index, element) in self.elements.iter().enumerate() {
             match element {
                 Element::Diode {
+                    name,
                     anode,
                     cathode,
                     model,
-                    ..
                 } => {
+                    // Solve-entry card guard: a hand-built card reaches
+                    // `Circuit::diode` unchecked (the builder is
+                    // infallible), so validate here, where the card first
+                    // enters stamp computation, before the limiter or the
+                    // evaluator can turn a non-positive emission/saturation
+                    // current into a NaN critical voltage and a clamp panic.
+                    validate_diode_card(name, model)?;
                     let v_raw = node_voltage(x, nodes, *anode) - node_voltage(x, nodes, *cathode);
                     // pnjlim-style limiting against the last evaluated
                     // iterate, mirroring fetlim's state threading above:
@@ -3069,6 +3084,22 @@ fn complex_mosfet(
     }
 }
 
+/// Solve-entry diode card guard, called where a diode card first enters
+/// stamp computation (the operating-point stamp and the AC stamp), before
+/// the limiter or [`diode_current_at_temperature`] evaluates it. A
+/// hand-built card with a non-positive or non-finite saturation current,
+/// emission coefficient, or thermal voltage (or a non-finite `xti`) would
+/// otherwise produce a NaN critical voltage and panic inside the
+/// evaluator's `f64::clamp`; the card's own validation
+/// ([`DiodeModel::validate`]) names the offending field, and this wrapper
+/// names the device. `Circuit::diode` stays infallible, so this is the
+/// guard that keeps hand-built circuits honest.
+fn validate_diode_card(name: &str, model: &DiodeModel) -> Result<(), SimError> {
+    model
+        .validate()
+        .map_err(|error| invalid(format!("diode '{name}' has an invalid card: {error}")))
+}
+
 /// Diode current and conductance with a junction-voltage-limited exponential,
 /// at the nominal temperature (the historical evaluation). Retained as
 /// the nominal-temperature entry point; circuit stamps use
@@ -3110,33 +3141,13 @@ pub(crate) struct MosfetPoint {
     pub(crate) gmb: f64,
 }
 
-fn mosfet_operating_point(
-    drain: f64,
-    gate: f64,
-    source: f64,
-    bulk: f64,
-    width: f64,
-    length: f64,
-    model: &MosfetModel,
-) -> MosfetPoint {
-    mosfet_operating_point_at_temperature(
-        drain,
-        gate,
-        source,
-        bulk,
-        width,
-        length,
-        model,
-        icstudio_models::NOMINAL_TEMPERATURE_K,
-    )
-}
-
-/// [`mosfet_operating_point`] at device temperature `temperature_k` (K):
+/// Level-1 operating point at device temperature `temperature_k` (K):
 /// the conduction `kp` (hence `beta`) scales by the card's `ute` mobility
 /// factor and the primitive's threshold magnitude carries the `kt1`
 /// shift. At the nominal temperature, or with `kt1 = ute = 0.0`, this is
-/// bit-identical to [`mosfet_operating_point`]. The noise path keeps
-/// calling the nominal form (its temperature behaviour is unchanged).
+/// the nominal-temperature operating point. The OP/AC stamps and the
+/// OP-noise path both call this form with the effective temperature
+/// (the former nominal-only wrapper was removed once callerless).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mosfet_operating_point_at_temperature(
     drain: f64,

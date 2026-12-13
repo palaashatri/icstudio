@@ -503,7 +503,9 @@ impl MosfetModel {
             && self.kp.is_finite()
             && self.kp >= 0.0
             && self.lambda.is_finite()
+            && self.lambda >= 0.0
             && self.gamma.is_finite()
+            && self.gamma >= 0.0
             && self.phi.is_finite()
             && self.phi > 0.0
             && self.cox.is_finite()
