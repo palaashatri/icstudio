@@ -415,7 +415,11 @@
 //! transpose is `O(block^2)` against the `O(block^3)` LU. The
 //! trajectory and `J~`/`C~` conversion coefficients are computed
 //! once and shared by all frequencies, exactly as PAC shares
-//! them across its points.
+//! them across its points. On the PSS and autonomous-PSS
+//! trajectories the shared trajectory acquisition is additionally
+//! bounded, before any shooting, by the n-aware
+//! `(n + 2) * steps_per_period <= PAC_TRAJECTORY_MAX_WORK_UNITS`
+//! cap in [`crate::pac`] (the HB trajectory is unaffected).
 
 use crate::{
     AccuracyMode, Circuit, Complex, Element, HbOptions, NoiseParameters, PacTrajectory, SimError,

@@ -170,13 +170,45 @@
 //! a nonlinear regime is out of scope here), and close-in
 //! (`rho < 0.03`) behaviour is deferred explicitly.
 //!
-//! Cost/caps: DC-crossing and graded work caps are unchanged and count
-//! block solves only. The PSS trajectory cost is NOT in the work cap:
-//! it is one shooting run at `N` steps (period evaluations each
-//! integrating `N` steps, plus `N` device-term samples and an
-//! `O(N * (4H+1) * n^2)` DFT), bounded instead by
-//! `PAC_PSS_MAX_STEPS_PER_PERIOD` on `steps_per_period`, justified
-//! by the measured wall times in `tests/pac_pss_trajectory.rs` (S6).
+//! Cost/caps: DC-crossing and graded block-work caps are unchanged
+//! and count block solves only. PSS-trajectory acquisition has its
+//! own n-aware work cap, checked in `pac_trajectory_data` on both
+//! the driven-PSS and autonomous-PSS branches BEFORE any shooting
+//! (the Hb branch is unaffected): `work = (n + 2) *
+//! steps_per_period`, where `n` is the circuit unknown count
+//! ([`Circuit::unknowns`]), admitted iff `work <=
+//! PAC_TRAJECTORY_MAX_WORK_UNITS = 200_000`. The direct
+//! [`Circuit::periodic_steady_state`] API is NOT under this cap —
+//! its own period-evaluation budget is the guard there; this cap
+//! applies only where this module acquires a trajectory for
+//! PAC/PXF/PNoise linearization (PXF and PNoise share
+//! `pac_trajectory_data`, so they inherit the same cap).
+//!
+//! Measured cost model behind the cap (FD-cost probe, macOS M2 Pro,
+//! Moderate, 2 inner Newton/step, cold start): wall is approximately
+//! `(warmup + S*(n+2)) * steps * k * c(n)`, with `S = 1..=3`
+//! shooting iterations observed and `c(n)` the per-step Newton/LU
+//! cost; per shooting iteration at `steps = 2000`, `n = 42` costs
+//! approx. 28 s debug / 1.7 s release and `n = 100` approx.
+//! 250-300 s debug / 15 s release. Boundary points: `n = 42`,
+//! `steps = 2000` (work 88_000) is admitted (57 s debug measured
+//! cold total); `n = 100`, `steps = 2000` (work 204_000) is refused
+//! (606 s debug measured); `n = 42`, `steps = 20000` (work 880_000)
+//! is refused (54 s release measured, approx. 0.6 ks debug
+//! extrapolated — release is approx. 17x faster measured). The
+//! steps-only cap (`PAC_PSS_MAX_STEPS_PER_PERIOD = 20_000`) alone
+//! would permit approx. 10^3 s debug runs near `n = 81` at the
+//! `H = 5` PAC block cap. Warmup-converged fixtures (shooting = 0)
+//! understate the cost by the full shooting Jacobian and must not
+//! be extrapolated to cold-start circuits. The sparse solver was
+//! measured NOT to be a mitigation here (it fails its line search
+//! at `n >= 42`); do not suggest it for this path. The 200_000 cap
+//! is calibrated so the worst admitted debug run is tens of
+//! seconds to minutes (release approx. 17x faster measured).
+//! Acquisition itself is one shooting run at `N` steps (period
+//! evaluations each integrating `N` steps, plus `N` device-term
+//! samples and an `O(N * (4H+1) * n^2)` DFT), still bounded by
+//! `PAC_PSS_MAX_STEPS_PER_PERIOD` on `steps_per_period`.
 //! Accuracy asymmetry: the BE PSS trajectory has `O(h)` error
 //! invisible to its own shooting residual; run the PSS trajectory at
 //! Moderate/Conservative so the shooting tolerance does not plateau
@@ -256,8 +288,27 @@ pub(crate) const PXF_MAX_PROBES: usize = 8;
 /// measured wall times in `tests/pac_pss_trajectory.rs` (S6): the
 /// fixture runs at `N = 20_000` are printed there, and the cap is the
 /// largest step count the spike measured as affordable in a debug
-/// build on the fixture machine.
+/// build on the fixture machine. The n-aware trajectory work cap
+/// [`PAC_TRAJECTORY_MAX_WORK_UNITS`] bounds `(n + 2) *
+/// steps_per_period` further (see the module docs).
 pub(crate) const PAC_PSS_MAX_STEPS_PER_PERIOD: usize = 20_000;
+
+/// Hard cap on n-aware PSS-trajectory work units:
+/// `(n + 2) * steps_per_period`, where `n` is the circuit unknown
+/// count, must not exceed this budget. Checked in
+/// `pac_trajectory_data` before any shooting on the driven-PSS and
+/// autonomous-PSS branches (the Hb branch is unaffected; the direct
+/// [`Circuit::periodic_steady_state`] API is not capped here — its
+/// own period-evaluation budget is its guard). Calibrated by the
+/// FD-cost probe in the module docs (macOS M2 Pro, Moderate,
+/// 2 inner Newton/step, cold start): `n = 42`, `steps = 2000`
+/// (work 88_000) is admitted at 57 s debug measured cold total,
+/// while `n = 100`, `steps = 2000` (work 204_000, 606 s debug
+/// measured) and `n = 42`, `steps = 20000` (work 880_000, 54 s
+/// release measured, approx. 0.6 ks debug extrapolated) are
+/// refused, so the worst admitted debug run is tens of seconds to
+/// minutes; release measured approx. 17x faster than debug.
+pub(crate) const PAC_TRAJECTORY_MAX_WORK_UNITS: u64 = 200_000;
 
 /// Minimum permitted normalized offset `rho` from every harmonic
 /// `m*f0_solved` (`0 <= m <= 2H`) on the autonomous trajectory
@@ -341,6 +392,35 @@ impl PacTrajectory {
     pub(crate) fn is_autonomous(&self) -> bool {
         matches!(self, PacTrajectory::PssAutonomous { .. })
     }
+}
+
+/// n-aware PSS-trajectory work refusal (module docs, "Cost/caps"):
+/// `work = (n + 2) * steps_per_period` for `n` circuit unknowns.
+/// Returns `None` when `work` is admitted (`work <=`
+/// [`PAC_TRAJECTORY_MAX_WORK_UNITS`]); otherwise a named refusal
+/// under `label` (`"PAC PSS trajectory"` or
+/// `"PAC autonomous PSS trajectory"`) listing `n`, the step count,
+/// the computed work, the cap, and the measured-cost guidance.
+/// Checked in `pac_trajectory_data` before any shooting runs.
+fn trajectory_work_refusal(n: usize, steps_per_period: usize, label: &str) -> Option<SimError> {
+    let work = (n as u128 + 2) * steps_per_period as u128;
+    if work <= PAC_TRAJECTORY_MAX_WORK_UNITS as u128 {
+        return None;
+    }
+    Some(invalid(format!(
+        "{label} work estimate {work} trajectory-work units \
+         ((n + 2) * steps_per_period = ({n} + 2) * {steps_per_period}, \
+         n = {n} circuit unknowns, steps_per_period = {steps_per_period}) \
+         exceeds the cap {PAC_TRAJECTORY_MAX_WORK_UNITS}: \
+         measured cold-start PSS shooting wall (macOS M2 Pro, Moderate, \
+         2 inner Newton/step) is approx. 28s debug per shooting iteration \
+         at n=42/steps=2000 and approx. 250-300s debug at n=100/steps=2000 \
+         (n=42/2000, work 88000, admitted: 57s debug measured cold total; \
+         n=100/2000, work 204000, refused: 606s debug measured; \
+         n=42/20000, work 880000, refused: 54s release measured, \
+         approx. 0.6ks debug extrapolated; release approx. 17x faster \
+         measured); reduce steps_per_period or the circuit size"
+    )))
 }
 
 /// Relative tolerance for the DC-crossing rejection, mirroring the
@@ -1235,6 +1315,14 @@ impl Circuit {
                 })
             }
             PacTrajectory::Pss { steps_per_period } => {
+                // n-aware trajectory work cap, before any shooting
+                // (module docs, "Cost/caps"); the Hb branch above is
+                // unaffected.
+                if let Some(error) =
+                    trajectory_work_refusal(n, steps_per_period, "PAC PSS trajectory")
+                {
+                    return Err(error);
+                }
                 let pss_options = PssOptions {
                     period,
                     time_step: period / steps_per_period as f64,
@@ -1259,6 +1347,14 @@ impl Circuit {
                 })
             }
             PacTrajectory::PssAutonomous { steps_per_period } => {
+                // Same n-aware trajectory work cap as the driven
+                // branch (acquisition cost is identical), before any
+                // shooting (module docs, "Cost/caps").
+                if let Some(error) =
+                    trajectory_work_refusal(n, steps_per_period, "PAC autonomous PSS trajectory")
+                {
+                    return Err(error);
+                }
                 let autonomous_options = AutonomousPssOptions {
                     initial_period: period,
                     steps_per_period,
@@ -2224,6 +2320,63 @@ mod tests {
             "PAC PSS trajectory validate: floor={} cap={PAC_PSS_MAX_STEPS_PER_PERIOD}",
             4 * harmonics + 1
         );
+    }
+
+    /// Trajectory-work cap boundary (unit half): the shared helper
+    /// admits work exactly at [`PAC_TRAJECTORY_MAX_WORK_UNITS`] and
+    /// refuses one unit over, under both acquisition labels, and
+    /// reproduces the FD-cost probe arithmetic: `(42 + 2) * 2000 =
+    /// 88000` admitted, `(100 + 2) * 2000 = 204000` refused,
+    /// `(42 + 2) * 20000 = 880000` refused, `(3 + 2) * 20000 =
+    /// 100000` admitted. Exact-cap pair `(98 + 2) * 2000 = 200000`
+    /// and exact-over pair `(1 + 2) * 66667 = 200001` pin the
+    /// boundary itself (the helper is pure arithmetic; the
+    /// step-count cap rides on `PacTrajectory::validate`).
+    #[test]
+    fn trajectory_work_refusal_boundary_is_200000_for_both_labels() {
+        for label in ["PAC PSS trajectory", "PAC autonomous PSS trajectory"] {
+            println!(
+                "{label}: work (98+2)*2000 = {}; (1+2)*66667 = {}; \
+                 (42+2)*2000 = {}; (100+2)*2000 = {}; (42+2)*20000 = {}; \
+                 (3+2)*20000 = {}; cap = {PAC_TRAJECTORY_MAX_WORK_UNITS}",
+                100 * 2000,
+                3 * 66667,
+                44 * 2000,
+                102 * 2000,
+                44 * 20000,
+                5 * 20000
+            );
+            assert!(
+                trajectory_work_refusal(98, 2000, label).is_none(),
+                "{label}: work 200000 must be admitted"
+            );
+            assert!(
+                trajectory_work_refusal(42, 2000, label).is_none(),
+                "{label}: work 88000 must be admitted"
+            );
+            assert!(
+                trajectory_work_refusal(3, 20000, label).is_none(),
+                "{label}: work 100000 must be admitted"
+            );
+            let error =
+                trajectory_work_refusal(1, 66667, label).expect("work 200001 must be refused");
+            println!("{label} boundary refusal (200001): {}", error.0);
+            assert!(error.0.contains(label), "{}", error.0);
+            assert!(error.0.contains("work estimate 200001"), "{}", error.0);
+            assert!(error.0.contains("n = 1 circuit unknowns"), "{}", error.0);
+            assert!(error.0.contains("steps_per_period = 66667"), "{}", error.0);
+            assert!(error.0.contains("cap 200000"), "{}", error.0);
+            let error =
+                trajectory_work_refusal(100, 2000, label).expect("work 204000 must be refused");
+            assert!(error.0.contains("work estimate 204000"), "{}", error.0);
+            assert!(error.0.contains("n = 100 circuit unknowns"), "{}", error.0);
+            let error =
+                trajectory_work_refusal(42, 20000, label).expect("work 880000 must be refused");
+            println!("{label} probe refusal (880000): {}", error.0);
+            assert!(error.0.contains("work estimate 880000"), "{}", error.0);
+            assert!(error.0.contains("n = 42 circuit unknowns"), "{}", error.0);
+            assert!(error.0.contains("steps_per_period = 20000"), "{}", error.0);
+        }
     }
 
     /// PXF work-cap accounting (X3, internal half): the budget is
