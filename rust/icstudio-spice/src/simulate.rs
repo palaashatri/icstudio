@@ -4041,13 +4041,22 @@ fn bound_model_identity_text(circuit: &Circuit) -> String {
                 ));
             }
             Element::Bsim4Mosfet { name, card, .. } => {
+                // `kind=pmos` appended only for PMOS cards: NMOS lines
+                // stay byte-identical to the pre-kind fold (identities
+                // preserved), while same-numerics NMOS/PMOS no longer
+                // collide.
+                let kind_suffix = if card.kind == MosfetKind::Pmos {
+                    " kind=pmos"
+                } else {
+                    ""
+                };
                 lines.push((
                     name,
                     format!(
                         "boundModels {name}:bsim4 vth0={} k1={} eta0={} nfactor={} u0={} \
                          vsat={} lambda={} width={} length={} toxe={} phi={} \
                          temperature_k={} kt1={} ute={} ua={} rds={} cgso={} cgdo={} \
-                         cj={} pb={} junction_length={} flicker_kf={} flicker_af={}\n",
+                         cj={} pb={} junction_length={} flicker_kf={} flicker_af={}{}\n",
                         canonical_number(card.vth0),
                         canonical_number(card.k1),
                         canonical_number(card.eta0),
@@ -4071,6 +4080,7 @@ fn bound_model_identity_text(circuit: &Circuit) -> String {
                         canonical_number(card.junction_length),
                         bound_model_option(card.flicker_kf),
                         bound_model_option(card.flicker_af),
+                        kind_suffix,
                     ),
                 ));
             }
@@ -7061,6 +7071,39 @@ mod tests {
             baseline_text,
             "diode XTI must fold"
         );
+    }
+
+    #[test]
+    fn bound_model_identity_folds_bsim4_kind_only_for_pmos() {
+        // Same numerics, different kind: NMOS lines stay byte-identical
+        // to the pre-kind fold (no suffix), PMOS gains ` kind=pmos` so
+        // the two no longer collide on run identity.
+        let build = |kind: MosfetKind| {
+            let mut circuit = Circuit::new();
+            let output = circuit.node("out");
+            let input = circuit.node("in");
+            let ground = circuit.ground();
+            circuit.bsim4_mosfet(
+                "M0",
+                output,
+                input,
+                ground,
+                ground,
+                icstudio_models::Bsim4Subset {
+                    kind,
+                    ..icstudio_models::Bsim4Subset::default()
+                },
+            );
+            bound_model_identity_text(&circuit)
+        };
+        let nmos = build(MosfetKind::Nmos);
+        let pmos = build(MosfetKind::Pmos);
+        println!("bound-model kind fold:\nNMOS {nmos}PMOS {pmos}");
+        assert!(!nmos.contains("kind="), "NMOS line unchanged: {nmos:?}");
+        assert!(pmos.contains("flicker_af=- kind=pmos\n"), "{pmos:?}");
+        assert_ne!(nmos, pmos, "kind must fold");
+        // Stripping the suffix restores the NMOS bytes exactly.
+        assert_eq!(pmos.replace(" kind=pmos", ""), nmos);
     }
 
     #[test]
