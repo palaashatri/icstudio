@@ -89,7 +89,7 @@ pub use simulate::{
     UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS, ac_node_magnitude, adaptive_options_for_accuracy,
     build_run_manifest, dc_endpoint_node_voltage, device_model_package, device_package,
     hb_endpoint_node_voltage, load_circuit, load_circuit_with_device_package, mosfet_model,
-    noise_node_density, pac_k0_node_magnitude, pss_endpoint_node_voltage,
+    noise_node_density, pac_k0_node_magnitude, pnoise_node_density, pss_endpoint_node_voltage,
     pxf_first_k0_node_magnitude, results_root, run_identity, run_netlist_simulation,
     run_netlist_simulation_with_device_package, run_netlist_simulation_with_solver,
     run_netlist_simulation_with_supply, run_netlist_simulation_with_supply_and_verilog_a,

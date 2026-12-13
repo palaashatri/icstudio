@@ -2470,6 +2470,127 @@ pub fn noise_node_density(summary: &SimulationSummary, node: &str) -> Result<f64
     Ok(density)
 }
 
+/// The output-referred periodic noise density of `node`: the periodic
+/// noise density at the single requested frequency of a PNoise
+/// measure run, in V/sqrt(Hz).
+///
+/// This is the measure value under a PNoise experiment: the
+/// output-referred periodic noise density at the measure node at the
+/// single requested frequency (`pnoiseFreq` in a saved experiment
+/// spec). This definition is the documented invented-but-precise
+/// measure semantics for the PNoise mode, in the same precedent as
+/// [`ac_node_magnitude`] and [`noise_node_density`]: the density at
+/// the requested frequency, never an interpolation between swept
+/// frequencies and never a fallback to another analysis.
+///
+/// The stored quantity it derives from, read from the landed code:
+/// the core periodic-noise analysis stores the full-mode one-sided
+/// output noise power density (`PnoiseSolution::output_density` in
+/// `pnoise.rs`, documented there as V^2/Hz at the output node, all
+/// cyclostationary cross terms included), and the Pnoise arm of
+/// `run_bound` carries it in the sweep as the `outputDensity` signal
+/// with unit `V^2/Hz` (the unit the persisted result set records for
+/// the same signal). The helper therefore returns `sqrt(psd)` --
+/// the square root of that stored PSD -- in `V/sqrt(Hz)`, not the
+/// stored V^2/Hz value itself.
+///
+/// The summary shape it adapts to, read from the landed code: a
+/// PNoise summary carries a [`PnoiseSummary`] block
+/// (`summary.pnoise`, with the resolved output node among its
+/// counters -- no per-node traces, and no other node's density)
+/// together with a sweep summary holding the single `outputDensity`
+/// (V^2/Hz) signal over the output-frequency axis. The strict gate
+/// is therefore the block's presence together with a sweep
+/// (mirroring [`noise_node_density`]), and the only node with a
+/// defined density is the block's `output_node`: the core periodic
+/// noise analysis computes densities at that one output node only,
+/// so any other node -- including a circuit node the run never
+/// measured at -- is the named unknown-node refusal.
+///
+/// The single-point bound: [`Analysis::Pnoise`] is a sweep
+/// (`start_frequency`/`stop_frequency`/`points`, log-spaced through
+/// the core's `ac_frequencies`), and this helper carries no
+/// frequency argument with which to select among swept points --
+/// inventing an interpolation or a nearest-point rule would state a
+/// measure value no run defined. It therefore succeeds only when
+/// the `outputDensity` trace carries exactly one sample: the
+/// single-frequency run a measure surface builds as
+/// `start_frequency == stop_frequency == pnoiseFreq` with
+/// `points == 1` (the core's `ac_frequencies` returns the single
+/// start frequency for one point), where that one sample's PSD is
+/// the density at `pnoiseFreq`. A multi-point density trace is a
+/// named error, never a silently chosen endpoint. The helper itself
+/// is node-agnostic beyond the gate: surfaces set the run's output
+/// node to the measure node per evaluation (as the noise surfaces
+/// do), so any node can be the defined one.
+///
+/// Every failure is a named [`SimulationErrorKind::Runtime`] error,
+/// never a silent `NaN` or fallback value:
+///
+/// - the summary carries no PNoise sweep traces (a non-PNoise run:
+///   no PNoise block, or no sweep at all, as for an operating-point
+///   summary; OP, DC, tran, PSS, HB, AC, PAC, PXF, and noise
+///   summaries all land here, never falling back to operating-point
+///   voltages, a DC summary, an AC magnitude trace, or the ordinary
+///   noise `outputDensity` signal);
+/// - `node` is not the PNoise block's output node, or the sweep
+///   carries no `outputDensity` signal (only the output node's
+///   density was computed by the run);
+/// - the density trace is empty;
+/// - the density trace carries more than one point (see the
+///   single-point bound above);
+/// - the density value itself is non-finite (a non-finite stored
+///   PSD, or a negative stored PSD whose square root is not finite).
+pub fn pnoise_node_density(
+    summary: &SimulationSummary,
+    node: &str,
+) -> Result<f64, SimulationError> {
+    if summary.pnoise.is_none() || summary.sweep.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "summary has no PNoise sweep traces for analysis '{}'; \
+             pnoise node density requires a PNoise run summary",
+            summary.analysis
+        )));
+    }
+    let pnoise = summary.pnoise.as_ref().expect("checked above");
+    let sweep = summary.sweep.as_ref().expect("checked above");
+    let signal = sweep
+        .signals
+        .iter()
+        .find(|signal| signal.name == "outputDensity");
+    if node != pnoise.output_node || signal.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "unknown node '{node}' in PNoise sweep traces \
+             (expected output node '{}' with density signal 'outputDensity')",
+            pnoise.output_node
+        )));
+    }
+    let signal = signal.expect("checked above");
+    if signal.samples == 0 || signal.preview.is_empty() {
+        return Err(SimulationError::runtime(format!(
+            "PNoise density trace for node '{node}' ('outputDensity') is empty"
+        )));
+    }
+    if signal.samples != 1 {
+        return Err(SimulationError::runtime(format!(
+            "PNoise density trace for node '{node}' ('outputDensity') has {} points; \
+             pnoise node density measure supports only single-frequency summaries \
+             (exactly one point)",
+            signal.samples
+        )));
+    }
+    // The stored sample is the periodic output PSD in V^2/Hz; the
+    // measure value is its square root, the density in V/sqrt(Hz)
+    // (see above).
+    let density = signal.last.sqrt();
+    if !density.is_finite() {
+        return Err(SimulationError::runtime(format!(
+            "PNoise density for node '{node}' is a non-finite value {density}"
+        )));
+    }
+    Ok(density)
+}
+
 /// The `k = 0` PAC magnitude of `node` at the first input frequency:
 /// `|V(node)|` of the `k = 0` sideband at `start_frequency` of a PAC
 /// measure run.
@@ -6807,6 +6928,209 @@ mod tests {
             assert_eq!(
                 error.message(),
                 "noise density for node 'out' is a non-finite value NaN"
+            );
+        }
+    }
+
+    #[test]
+    fn pnoise_node_density_is_the_single_frequency_point_via_run_bound() {
+        // The LTI resistive PNoise fixture (`pnoise_resistive_circuit`):
+        // `R1 = R2 = 1 k` on a 1 kHz LO, so the analytic output PSD at
+        // `out` is `4 k T (R1||R2)` at every frequency. Through
+        // `run_bound`'s Pnoise arm as a single-frequency measure run
+        // (start == stop == 1700 Hz, one point -- clear of the
+        // DC crossings at 0/1000/2000 Hz for `f0 = 1000` Hz, `H = 2`).
+        // Band: the landed PNoise resistive derivation (the `1e-12` S
+        // gmin shunt perturbs the PSD by ~2e-9 relative) asserts the
+        // PSD against analytic within a relative 5e-9; the density is
+        // its square root, so the same 5e-9 relative band holds with
+        // margin on the root.
+        const BAND: f64 = 5.0e-9;
+        let root = package_unique_temp();
+        let (circuit, period) = pnoise_resistive_circuit();
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Pnoise {
+                period,
+                harmonics: 2,
+                output_node: "out".to_string(),
+                start_frequency: 1_700.0,
+                stop_frequency: 1_700.0,
+                points: 1,
+                trajectory_steps: 0,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("pnoise density summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "pnoise");
+        let block = summary.pnoise().expect("pnoise block");
+        assert_eq!(block.output_node, "out");
+        assert_eq!(block.points, 1, "single-frequency run");
+        let sweep = summary.sweep().expect("pnoise sweep");
+        assert_eq!(sweep.points, 1, "single-frequency run");
+        let signal = sweep
+            .signals
+            .iter()
+            .find(|signal| signal.name == "outputDensity")
+            .expect("output density signal");
+        assert_eq!(signal.unit, "V^2/Hz");
+        assert_eq!(signal.samples, 1);
+        assert_eq!(signal.preview, vec![(1_700.0, signal.last)]);
+
+        let density = pnoise_node_density(&summary, "out").unwrap();
+        assert_eq!(density, signal.last.sqrt());
+        assert_eq!(density, signal.first.sqrt());
+        let r_th = 1_000.0 * 1_000.0 / 2_000.0;
+        let expected_psd = 4.0
+            * icstudio_models::BOLTZMANN_CONSTANT
+            * icstudio_models::NOMINAL_TEMPERATURE_K
+            * r_th;
+        let expected = expected_psd.sqrt();
+        println!("pnoise density {density}, analytic expected {expected}");
+        assert!(
+            (density - expected).abs() / expected <= BAND,
+            "analytic density at pnoiseFreq {density} vs {expected}"
+        );
+        assert!(
+            (signal.last - expected_psd).abs() / expected_psd <= BAND,
+            "analytic PSD at pnoiseFreq {} vs {expected_psd}",
+            signal.last
+        );
+        // A node the PNoise run did not measure at is unknown here,
+        // even though it is a circuit node on the trajectory.
+        let error = pnoise_node_density(&summary, "lo").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "unknown node 'lo' in PNoise sweep traces \
+             (expected output node 'out' with density signal 'outputDensity')"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnoise_node_density_names_missing_sweep_missing_node_empty_multi_point_and_non_finite() {
+        const NO_PNOISE: &str = "summary has no PNoise sweep traces for analysis";
+        const REQUIRES: &str = "pnoise node density requires a PNoise run summary";
+        const UNKNOWN_NOPE: &str = "unknown node 'nope' in PNoise sweep traces \
+             (expected output node 'out' with density signal 'outputDensity')";
+        let density_sweep = |values: &[f64]| {
+            let axis: Vec<f64> = values
+                .iter()
+                .enumerate()
+                .map(|(i, _)| 100.0 * (i as f64 + 1.0))
+                .collect();
+            SweepSummary {
+                points: values.len(),
+                sampled: values.len(),
+                start: axis.first().copied().unwrap_or(0.0),
+                stop: axis.last().copied().unwrap_or(0.0),
+                truncated: false,
+                signals: vec![signal_summary("outputDensity", "V^2/Hz", &axis, values)],
+            }
+        };
+        let pnoise_summary = |sweep: Option<SweepSummary>| {
+            let mut summary = endpoint_test_summary("pnoise", None, sweep);
+            summary.pnoise = Some(endpoint_pnoise_block());
+            summary
+        };
+        // An operating-point summary: the named no-PNoise error.
+        let op = endpoint_test_summary("op", None, None);
+        let error = pnoise_node_density(&op, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), format!("{NO_PNOISE} 'op'; {REQUIRES}"));
+        // OP/noise/AC/PAC summaries are not PNoise runs however
+        // similar their traces look: the strict PNoise-block gate
+        // refuses each by name, sweeps (and an ordinary noise
+        // `outputDensity` signal, or a PAC block) included.
+        let mut noise = endpoint_test_summary("noise", None, Some(density_sweep(&[4.0])));
+        noise.noise = Some(endpoint_noise_block());
+        let error = pnoise_node_density(&noise, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PNOISE} 'noise'; {REQUIRES}"));
+        let ac_signal = signal_summary("out|mag|", "V", &[1_000.0], &[0.5]);
+        let ac_sweep = SweepSummary {
+            points: 1,
+            sampled: 1,
+            start: 1_000.0,
+            stop: 1_000.0,
+            truncated: false,
+            signals: vec![ac_signal],
+        };
+        let ac = endpoint_test_summary("ac", None, Some(ac_sweep));
+        let error = pnoise_node_density(&ac, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PNOISE} 'ac'; {REQUIRES}"));
+        let mut pac = endpoint_test_summary("pac", None, Some(density_sweep(&[4.0])));
+        pac.pac = Some(endpoint_pac_block());
+        let error = pnoise_node_density(&pac, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PNOISE} 'pac'; {REQUIRES}"));
+        // A PNoise-named summary with neither block nor sweep, one
+        // with a block but no sweep, and one with a sweep but no
+        // block are likewise refused.
+        let bare = endpoint_test_summary("pnoise", None, None);
+        let error = pnoise_node_density(&bare, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PNOISE} 'pnoise'; {REQUIRES}"));
+        let block_only = pnoise_summary(None);
+        let error = pnoise_node_density(&block_only, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PNOISE} 'pnoise'; {REQUIRES}"));
+        let sweep_only = endpoint_test_summary("pnoise", None, Some(density_sweep(&[4.0])));
+        let error = pnoise_node_density(&sweep_only, "out").unwrap_err();
+        assert_eq!(error.message(), format!("{NO_PNOISE} 'pnoise'; {REQUIRES}"));
+        // A valid single-point PNoise sweep: stored PSD 4.0
+        // V^2/Hz -> density sqrt(4.0) = 2.0 V/sqrt(Hz).
+        let valid = pnoise_summary(Some(density_sweep(&[4.0])));
+        assert_eq!(pnoise_node_density(&valid, "out").unwrap(), 2.0);
+        // Missing node: any node other than the block's output node.
+        let error = pnoise_node_density(&valid, "nope").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), UNKNOWN_NOPE);
+        // A sweep carrying no `outputDensity` signal is the same
+        // named unknown-node refusal.
+        let other_signal = signal_summary("out|mag|", "V", &[100.0], &[4.0]);
+        let other_sweep = SweepSummary {
+            points: 1,
+            sampled: 1,
+            start: 100.0,
+            stop: 100.0,
+            truncated: false,
+            signals: vec![other_signal],
+        };
+        let no_density = pnoise_summary(Some(other_sweep));
+        let error = pnoise_node_density(&no_density, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "unknown node 'out' in PNoise sweep traces \
+             (expected output node 'out' with density signal 'outputDensity')"
+        );
+        // Empty trace for the output node.
+        let empty = pnoise_summary(Some(density_sweep(&[])));
+        let error = pnoise_node_density(&empty, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "PNoise density trace for node 'out' ('outputDensity') is empty"
+        );
+        // A multi-point density trace is the named multi-point
+        // refusal mirroring the noise helper.
+        let multi = pnoise_summary(Some(density_sweep(&[9.0, 4.0, 1.0])));
+        let error = pnoise_node_density(&multi, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "PNoise density trace for node 'out' ('outputDensity') has 3 points; \
+             pnoise node density measure supports only single-frequency summaries \
+             (exactly one point)"
+        );
+        // A non-finite stored PSD (and a negative one, whose square
+        // root is not finite) is a named error, never clamped.
+        for stored in [f64::NAN, -1.0] {
+            let failed = pnoise_summary(Some(density_sweep(&[stored])));
+            let error = pnoise_node_density(&failed, "out").unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+            assert_eq!(
+                error.message(),
+                "PNoise density for node 'out' is a non-finite value NaN"
             );
         }
     }

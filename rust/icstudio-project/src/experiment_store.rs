@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -124,7 +124,7 @@
 //! optimize, sensitivity, and yield), at the same point in each
 //! branch's ordering after the supply pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then
-//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`. The store
+//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then the PNoise keys, then `persist`. The store
 //! checks only the non-empty-string shape and the pairing: whether the
 //! name is a
 //! known scaffold or a registered pack is the surfaces' business at
@@ -152,7 +152,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! device-package pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`.
+//! PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then the PNoise keys, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `pssAutoPeriod` and `pssAutoTimeStep`: an autonomous (solved-period)
@@ -179,7 +179,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! driven PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`.
+//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then the PNoise keys, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `hbPeriod` and `hbHarmonics`: a harmonic-balance (HB) stimulus
@@ -215,7 +215,7 @@
 //! autonomous PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
 //! driven PSS pair, then the autonomous PSS pair, then the HB pair,
-//! then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`.
+//! then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then the PNoise keys, then `persist`.
 //!
 //! A spec of any kind may also carry the all-or-none optional keys
 //! `dcSource`, `dcStart`, `dcStop`, and `dcStep`: a DC sweep of the
@@ -266,7 +266,7 @@
 //! in each branch's ordering after the HB pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then device-package
 //! pair, then the driven PSS pair, then the autonomous PSS pair, then
-//! the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`. Precedence pinned
+//! the HB pair, then the DC quad, then the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then the PNoise keys, then `persist`. Precedence pinned
 //! by the ordering: the driven/autonomous mutual exclusion wins over
 //! the PSS/HB mutual exclusion, which wins over the DC mutual
 //! exclusion, which wins over the DC pairing, which wins over the DC
@@ -276,8 +276,9 @@
 //! wins over the noise mutual exclusion, which wins over the
 //! `noiseFreq` value, which wins over the PAC mutual exclusion, the
 //! PAC grouping, the PAC values, wins over the PXF mutual
-//! exclusion, the PXF grouping, and the PXF values, and wins over
-//! `persist`.
+//! exclusion, the PXF grouping, the PXF values, the PNoise mutual
+//! exclusion, the PNoise grouping, and the PNoise values, and wins
+//! over `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `tranStop` and `tranStep`: a fixed-step transient stop time and
@@ -325,7 +326,7 @@
 //! quad and before `persist`: temperature, then `modelPackage`, then
 //! supply, then device-package pair, then the driven PSS pair, then
 //! the autonomous PSS pair, then the HB pair, then the DC quad, then
-//! the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then `persist`.
+//! the tran pair, then the AC frequency, then the noise frequency, then the PAC keys, then the PXF keys, then the PNoise keys, then `persist`.
 //!
 //! A spec of any kind may also carry the single optional numeric key
 //! `acFreq`: a small-signal AC frequency in hertz, threaded into every
@@ -371,13 +372,14 @@
 //! then `modelPackage`, then supply, then device-package pair, then
 //! the driven PSS pair, then the autonomous PSS pair, then the HB
 //! pair, then the DC quad, then the tran pair, then the AC frequency,
-//! then the noise frequency, then the PAC keys, then the PXF keys, then `persist`. Precedence pinned by
+//! then the noise frequency, then the PAC keys, then the PXF keys, then the PNoise keys, then `persist`. Precedence pinned by
 //! the ordering: every earlier check (including all tran errors)
 //! wins over the AC mutual exclusion, which wins over the `acFreq`
 //! value, which wins over the noise mutual exclusion, the
 //! `noiseFreq` value, the PAC mutual exclusion, the PAC grouping,
 //! the PAC values, the PXF mutual exclusion, the PXF grouping, the
-//! PXF values, and `persist`.
+//! PXF values, the PNoise mutual exclusion, the PNoise grouping,
+//! the PNoise values, and `persist`.
 //!
 //! A spec of any kind may also carry the single optional numeric key
 //! `noiseFreq`: a small-signal noise frequency in hertz, threaded
@@ -435,12 +437,13 @@
 //! then device-package pair, then the driven PSS pair, then the
 //! autonomous PSS pair, then the HB pair, then the DC quad, then the
 //! tran pair, then the AC frequency, then the noise frequency, then
-//! the PAC keys, then the PXF keys, then `persist`. Precedence pinned by the ordering:
+//! the PAC keys, then the PXF keys, then the PNoise keys, then `persist`. Precedence pinned by the ordering:
 //! every earlier check (including all tran and AC errors) wins over
 //! the noise mutual exclusion, which wins over the `noiseFreq`
 //! value, which wins over the PAC mutual exclusion, the PAC grouping,
 //! the PAC values, wins over the PXF mutual exclusion, the PXF
-//! grouping, and the PXF values, and wins over `persist`.
+//! grouping, the PXF values, the PNoise mutual exclusion, the
+//! PNoise grouping, and the PNoise values, and wins over `persist`.
 //!
 //! A spec of any kind may also carry the required-together keys
 //! `pacPeriod`, `pacHarmonics`, `pacStartFrequency`,
@@ -529,13 +532,15 @@
 //! `modelPackage`, then supply, then device-package pair, then the
 //! driven PSS pair, then the autonomous PSS pair, then the HB pair,
 //! then the DC quad, then the tran pair, then the AC frequency, then
-//! the noise frequency, then the PAC keys, then the PXF keys, then `persist`.
+//! the noise frequency, then the PAC keys, then the PXF keys, then the PNoise keys, then `persist`.
 //! Precedence pinned by the ordering: every earlier check (including
 //! all tran, AC, and noise errors -- a `noiseFreq` error wins over a
 //! PAC/noise mutual-exclusion refusal) wins over the PAC mutual
 //! exclusion, which wins over the PAC grouping, which wins over the
 //! PAC values, which win over the PXF mutual exclusion, the PXF
-//! grouping, and the PXF values, which win over `persist`.
+//! grouping, the PXF values, the PNoise mutual exclusion, the
+//! PNoise grouping, and the PNoise values, which win over
+//! `persist`.
 //!
 //! A spec of any kind may also carry the required-together keys
 //! `pxfPeriod`, `pxfHarmonics`, `pxfInputSources`,
@@ -649,11 +654,101 @@
 //! then the autonomous PSS pair, then the HB pair, then the DC
 //! quad, then the tran pair, then the AC frequency, then the
 //! noise frequency, then the PAC keys, then the PXF keys, then
-//! `persist`. Precedence pinned by the ordering: every earlier
+//! the PNoise keys, then `persist`. Precedence pinned by the
+//! ordering: every earlier
 //! check (including all tran, AC, noise, and PAC errors -- a PAC
 //! error wins over a PXF/PAC mutual-exclusion refusal) wins over
 //! the PXF mutual exclusion, which wins over the PXF grouping,
-//! which wins over the PXF values, which win over `persist`.
+//! which wins over the PXF values, which win over the PNoise
+//! mutual exclusion, the PNoise grouping, and the PNoise values,
+//! and win over `persist`.
+//!
+//! A spec of any kind may also carry the required-together keys
+//! `pnoisePeriod`, `pnoiseHarmonics`, and `pnoiseFreq`: a
+//! periodic-noise (PNoise) stimulus -- LO period in seconds,
+//! retained sideband count, and a single output frequency in
+//! hertz -- threaded into every measure evaluation by the
+//! surfaces as a PNoise run about the HB trajectory (experiments
+//! are HB-trajectory only; PSS-trajectory PNoise experiments are
+//! deferred and no trajectory selection is stored here) whose
+//! measure value is the documented invented-but-precise PNoise
+//! definition: the output-referred periodic noise density
+//! `sqrt(PSD)` in V/sqrt(Hz) at the measure node at `pnoiseFreq`,
+//! read from the PNoise run summary's single `outputDensity`
+//! signal (V^2/Hz, full mode) -- the surface builds the
+//! single-frequency run `start == stop == pnoiseFreq` with one
+//! point and sets the run's output node to the measure node per
+//! evaluation, exactly as the noise surfaces do (the core helper
+//! itself is node-agnostic beyond its gate;
+//! `icstudio_spice::pnoise_node_density`). A multi-point density
+//! trace carries no defined measure value and is refused by name
+//! there. The PNoise keys are mutually exclusive with every prior
+//! measure selection: after the PXF keys above have been
+//! validated, a spec carrying any PNoise key together with any of
+//! `pssPeriod`/`pssTimeStep` (driven wording first), then any of
+//! `pssAutoPeriod`/`pssAutoTimeStep`, then any of
+//! `hbPeriod`/`hbHarmonics`, then any of `dcSource`/`dcStart`/
+//! `dcStop`/`dcStep`, then any of `tranStop`/`tranStep`, then
+//! `acFreq`, then `noiseFreq`, then any PAC key, then any PXF
+//! key, is refused at save (and at read) with
+//! `'pssPeriod'/'pnoisePeriod' are mutually exclusive;
+//! pssPeriod/pssTimeStep and
+//! pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given
+//! together` (or the autonomous / HB / DC / tran / AC / noise /
+//! PAC / PXF analog naming the prior selection against the full
+//! PNoise key list), before the PNoise grouping or any PNoise
+//! value is examined and before `persist`. The three keys must
+//! be given together: any one present without all three is
+//! refused before any PNoise value is examined, naming the first
+//! present key and the first missing key in `pnoisePeriod`,
+//! `pnoiseHarmonics`, `pnoiseFreq` order (a present `null` counts
+//! as present for the mutual exclusion and the grouping and is
+//! then wrong-typed): `'<present>' requires '<missing>';
+//! pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given
+//! together`, mirroring the PAC/PXF grouping voice. When all
+//! three keys are present, `pnoisePeriod` must be a finite number
+//! (otherwise `'pnoisePeriod' must be a finite number`, the
+//! wording of [`experiment_number_value`]) and positive
+//! (otherwise `'pnoisePeriod' must be positive, found '<text>'`);
+//! `pnoiseHarmonics` must be an integer in `1..=10` through
+//! [`experiment_integer_value`] (otherwise `'pnoiseHarmonics'
+//! must be an unsigned 64-bit integer`, with an integral
+//! out-of-range value refused as `'pnoiseHarmonics' must be
+//! between 1 and 10, found '<text>'`, the `pacHarmonics`
+//! wording); and `pnoiseFreq` must be finite and positive
+//! (`'pnoiseFreq' must be a finite number` / `'pnoiseFreq' must
+//! be positive, found '<text>'`). The DC-crossing rejection IS
+//! mirrored here as a pure function of the stored values, as for
+//! PXF: the single output frequency is refused when it lands on
+//! `f + k*f0 = 0` for some `|k| <= pnoiseHarmonics` within the
+//! core's relative tolerance `1e-9` (`f0 = 1/pnoisePeriod`),
+//! after the values above, with `'pnoiseFreq' must not cross DC
+//! at a sideband, found pnoisePeriod '<text>' and pnoiseFreq
+//! '<text>': output frequency <freq:e> Hz crosses DC at sideband
+//! k = <k> (f_in + k*f0 = 0 within relative tolerance 1e-9,
+//! f0 = <f0:e> Hz, harmonics = <H>)`; there is no progression
+//! bound to mirror for a single frequency. The remaining PNoise
+//! bounds are NOT mirrored here (runtime-only in the core): the
+//! graded work cap (`points * ((2H + 1) * n)^3 <= 2e9`, needing
+//! the circuit unknown count `n`, as does the shared HB block
+//! cap `(2H + 1) * n <= 900`) is enforced at run time by the
+//! core's `PnoiseOptions::validate`, named through the simulate
+//! arm channels. All three PNoise keys absent stays valid
+//! everywhere (byte-identical legacy specs). The check applies
+//! on every kind (corners, montecarlo, optimize, sensitivity,
+//! and yield), at the same point in each branch's ordering after
+//! the PXF keys and before `persist`: temperature, then
+//! `modelPackage`, then supply, then device-package pair, then
+//! the driven PSS pair, then the autonomous PSS pair, then the
+//! HB pair, then the DC quad, then the tran pair, then the AC
+//! frequency, then the noise frequency, then the PAC keys, then
+//! the PXF keys, then the PNoise keys, then `persist`.
+//! Precedence pinned by the ordering: every earlier check
+//! (including all tran, AC, noise, PAC, and PXF errors -- a PXF
+//! error wins over a PNoise/PXF mutual-exclusion refusal) wins
+//! over the PNoise mutual exclusion, which wins over the PNoise
+//! grouping, which wins over the PNoise values, which win over
+//! `persist`.
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -716,7 +811,16 @@
 //! kind, mutually exclusive with every prior measure selection
 //! including PAC -- the PXF graded total-work cap, block cap, and
 //! probe-existence bounds stay runtime-only, in the core's
-//! `PxfOptions::validate` and bound-circuit resolution). Full
+//! `PxfOptions::validate` and bound-circuit resolution -- and a
+//! required-together `pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq`
+//! set (finite positive period and frequency, integer harmonics
+//! in `1..=10`, and no DC-crossing output frequency -- the
+//! DC-crossing rule is mirrored here as a pure function of the
+//! stored values, at the core's `1e-9` relative tolerance) on
+//! every kind, mutually exclusive with every prior measure
+//! selection including PXF -- the PNoise graded work cap and
+//! block cap stay runtime-only, in the core's
+//! `PnoiseOptions::validate`). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -758,7 +862,10 @@
 //! `pxfPeriod`/`pxfHarmonics`/`pxfInputSources`/`pxfStartFrequency`/
 //! `pxfStopFrequency`/`pxfPoints` handling (also on every kind,
 //! mutually exclusive with every prior measure selection including
-//! PAC).
+//! PAC), and the validated required-together
+//! `pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq` handling (also on
+//! every kind, mutually exclusive with every prior measure
+//! selection including PXF).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -2493,8 +2600,9 @@ fn experiment_validate_optional_noise_freq(spec: &JsonValue) -> Result<(), Strin
 /// every earlier check (including all tran, AC, and noise errors)
 /// wins over the PAC mutual exclusion -- in particular a `noiseFreq`
 /// error wins over a PAC/noise mutual-exclusion refusal -- the PAC
-/// mutual exclusion wins over the PAC grouping, the PAC values, and
-/// `persist`, and the PAC values win over `persist`. The five keys
+/// mutual exclusion wins over the PAC grouping, the PAC values, the
+/// PXF and PNoise checks, and `persist`, and the PAC values win
+/// over `persist`. The five keys
 /// `pacPeriod`, `pacHarmonics`, `pacStartFrequency`,
 /// `pacStopFrequency`, and `pacPoints` must be given together: any
 /// of them present without all five -- and `pacInputSource` alone,
@@ -2724,8 +2832,8 @@ const PXF_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// check (including all tran, AC, noise, and PAC errors -- a PAC
 /// error wins over a PXF/PAC mutual-exclusion refusal) wins over
 /// the PXF mutual exclusion, the PXF mutual exclusion wins over the
-/// PXF grouping, the PXF values, and `persist`, and the PXF values
-/// win over `persist`. The six keys `pxfPeriod`, `pxfHarmonics`,
+/// PXF grouping, the PXF values, the PNoise checks, and `persist`,
+/// and the PXF values win over `persist`. The six keys `pxfPeriod`, `pxfHarmonics`,
 /// `pxfInputSources`, `pxfStartFrequency`, `pxfStopFrequency`, and
 /// `pxfPoints` must be given together: any of them present without
 /// all six is refused by name before any PXF value is examined,
@@ -3042,6 +3150,243 @@ fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String>
     Ok(())
 }
 
+/// Relative tolerance of the mirrored PNoise DC-crossing rejection:
+/// the core's `PAC_DC_CROSSING_REL_TOL` in `icstudio-spice`'s `pac`
+/// module, copied exactly (the validator cannot depend on spice,
+/// which already depends on this crate; the PXF precedent).
+const PNOISE_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
+
+/// Required-together PNoise keys on every kind, mutually exclusive
+/// with every prior measure selection: all three absent is valid
+/// (the legacy non-PNoise measure, byte-identical specs when every
+/// prior selection is also absent); any PNoise key present
+/// alongside any driven key, then any autonomous key, then any HB
+/// key, then any DC key, then any tran key, then `acFreq`, then
+/// `noiseFreq`, then any PAC key, then any PXF key is refused by
+/// name before the PNoise grouping or any PNoise value is examined
+/// (`'pssPeriod'/'pnoisePeriod' are mutually exclusive;
+/// pssPeriod/pssTimeStep and
+/// pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given
+/// together`, driven wording first, or the autonomous / HB / DC /
+/// tran / AC / noise / PAC / PXF analog, the last naming
+/// `pxfPeriod` against the full PNoise key list). Every kind
+/// branch calls this immediately after
+/// [`experiment_validate_optional_pxf_keys`], so every earlier
+/// check (including all tran, AC, noise, PAC, and PXF errors -- a
+/// PXF error wins over a PNoise/PXF mutual-exclusion refusal) wins
+/// over the PNoise mutual exclusion, the PNoise mutual exclusion
+/// wins over the PNoise grouping, the PNoise values, and
+/// `persist`, and the PNoise values win over `persist`. The three
+/// keys `pnoisePeriod`, `pnoiseHarmonics`, and `pnoiseFreq` must
+/// be given together: any of them present without all three is
+/// refused by name before any PNoise value is examined, naming
+/// the first present key and the first missing key in that order
+/// (a present `null` counts as present for the mutual exclusion
+/// and the grouping and is then wrong-typed) --
+/// `'<present>' requires '<missing>'; pnoisePeriod,
+/// pnoiseHarmonics and pnoiseFreq must be given together`,
+/// mirroring [`experiment_validate_optional_pxf_keys`]'s voice.
+/// When all three keys are present, `pnoisePeriod` must be a
+/// finite number ([`experiment_number_value`]'s `'pnoisePeriod'
+/// must be a finite number`) and positive (`'pnoisePeriod' must
+/// be positive, found '<text>'`, naming the stored number text);
+/// `pnoiseHarmonics` must be an integer in `1..=10` through
+/// [`experiment_integer_value`] (`'pnoiseHarmonics' must be an
+/// unsigned 64-bit integer` for a present string, `null`, boolean,
+/// non-finite number text such as `1e999`, or non-integer number),
+/// with an integral out-of-range value refused as
+/// `'pnoiseHarmonics' must be between 1 and 10, found '<text>'`
+/// (the `pacHarmonics` range wording); and `pnoiseFreq` must be
+/// finite (`'pnoiseFreq' must be a finite number`) and positive
+/// (`'pnoiseFreq' must be positive, found '<text>'`). The
+/// DC-crossing rejection IS mirrored here, because it is a pure
+/// function of the stored values: the single output frequency is
+/// refused when it lands on a DC crossing `f + k*f0 = 0` for some
+/// `|k| <= pnoiseHarmonics` within the core's relative tolerance
+/// [`PNOISE_DC_CROSSING_REL_TOL`] (`1e-9` of the larger of the two
+/// compared frequencies, `f0 = 1/pnoisePeriod`), with the core's
+/// formula (`crossing = -k*f0`, `tolerance = 1e-9 * max(|f|,
+/// |crossing|)`, refuse when `|f - crossing| <= tolerance`) --
+/// refused with `'pnoiseFreq' must not cross DC at a sideband,
+/// found pnoisePeriod '<text>' and pnoiseFreq '<text>': output
+/// frequency <freq:e> Hz crosses DC at sideband k = <k> (f_in +
+/// k*f0 = 0 within relative tolerance 1e-9, f0 = <f0:e> Hz,
+/// harmonics = <H>)`, after the values above; there is no
+/// progression bound for a single frequency. NOT mirrored
+/// (runtime-only in the core, needing the circuit): the graded
+/// work cap (`points * ((2H + 1) * n)^3 <= 2e9`, here a single
+/// point, needing the circuit unknown count `n`, as does the
+/// shared HB block cap `(2H + 1) * n <= 900`);
+/// `PnoiseOptions::validate` in `icstudio-spice` enforces those
+/// at run time, named through the simulate arm channels. The
+/// measure value is the documented invented-but-precise PNoise
+/// definition: the output-referred periodic noise density
+/// `sqrt(PSD)` in V/sqrt(Hz) at the measure node at `pnoiseFreq`,
+/// from a single-frequency PNoise run (`start == stop ==
+/// pnoiseFreq`, one point, output node set to the measure node
+/// per evaluation by the surfaces; the helper itself is
+/// node-agnostic beyond its gate) about the HB trajectory --
+/// experiments are HB-trajectory only (PSS-trajectory PNoise
+/// experiments deferred) -- read via
+/// `icstudio_spice::pnoise_node_density`; a multi-point density
+/// trace is refused by name there.
+fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), String> {
+    /// Stored-spec spelling of the PNoise key group as it appears
+    /// in the mutual-exclusion refusals.
+    const PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
+    let keys = [
+        ("pnoisePeriod", spec.get("pnoisePeriod")),
+        ("pnoiseHarmonics", spec.get("pnoiseHarmonics")),
+        ("pnoiseFreq", spec.get("pnoiseFreq")),
+    ];
+    if keys.iter().all(|(_, value)| value.is_none()) {
+        return Ok(());
+    }
+    if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+        return Err(format!(
+            "'pssPeriod'/'pnoisePeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and {PNOISE_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+        return Err(format!(
+            "'pssAutoPeriod'/'pnoisePeriod' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and {PNOISE_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
+        return Err(format!(
+            "'hbPeriod'/'pnoisePeriod' are mutually exclusive; \
+             hbPeriod/hbHarmonics and {PNOISE_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("dcSource").is_some()
+        || spec.get("dcStart").is_some()
+        || spec.get("dcStop").is_some()
+        || spec.get("dcStep").is_some()
+    {
+        return Err(format!(
+            "'dcSource'/'pnoisePeriod' are mutually exclusive; \
+             dcSource/dcStart/dcStop/dcStep and {PNOISE_KEYS} must not be \
+             given together"
+        ));
+    }
+    if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
+        return Err(format!(
+            "'tranStop'/'pnoisePeriod' are mutually exclusive; \
+             tranStop/tranStep and {PNOISE_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("acFreq").is_some() {
+        return Err(format!(
+            "'acFreq'/'pnoisePeriod' are mutually exclusive; \
+             acFreq and {PNOISE_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("noiseFreq").is_some() {
+        return Err(format!(
+            "'noiseFreq'/'pnoisePeriod' are mutually exclusive; \
+             noiseFreq and {PNOISE_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("pacPeriod").is_some()
+        || spec.get("pacHarmonics").is_some()
+        || spec.get("pacStartFrequency").is_some()
+        || spec.get("pacStopFrequency").is_some()
+        || spec.get("pacPoints").is_some()
+        || spec.get("pacInputSource").is_some()
+    {
+        return Err(format!(
+            "'pacPeriod'/'pnoisePeriod' are mutually exclusive; \
+             pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/\
+             pacInputSource and {PNOISE_KEYS} must not be given together"
+        ));
+    }
+    if spec.get("pxfPeriod").is_some()
+        || spec.get("pxfHarmonics").is_some()
+        || spec.get("pxfInputSources").is_some()
+        || spec.get("pxfStartFrequency").is_some()
+        || spec.get("pxfStopFrequency").is_some()
+        || spec.get("pxfPoints").is_some()
+    {
+        return Err(format!(
+            "'pxfPeriod'/'pnoisePeriod' are mutually exclusive; \
+             pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+             pxfStopFrequency/pxfPoints and {PNOISE_KEYS} must not be \
+             given together"
+        ));
+    }
+    // The three keys are required-together (all-or-none).
+    if keys.iter().any(|(_, value)| value.is_none()) {
+        let present = keys
+            .iter()
+            .find(|(_, value)| value.is_some())
+            .map(|(name, _)| *name)
+            .expect("a PNoise key is present");
+        let missing = keys
+            .iter()
+            .find(|(_, value)| value.is_none())
+            .map(|(name, _)| *name)
+            .expect("a PNoise key is missing");
+        return Err(format!(
+            "'{present}' requires '{missing}'; pnoisePeriod, pnoiseHarmonics \
+             and pnoiseFreq must be given together"
+        ));
+    }
+    let period = keys[0].1.expect("all PNoise keys present");
+    let harmonics = keys[1].1.expect("all PNoise keys present");
+    let freq = keys[2].1.expect("all PNoise keys present");
+    let period_text = experiment_number_value(period, "pnoisePeriod")?;
+    // `experiment_number_value` already proved the text is a finite
+    // number; the positivity bound is the core PNoise period bound.
+    let period_value = period_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !period_value.is_finite() || period_value <= 0.0 {
+        return Err(format!(
+            "'pnoisePeriod' must be positive, found '{period_text}'"
+        ));
+    }
+    let harmonics_value = experiment_integer_value(harmonics, "pnoiseHarmonics")?;
+    if !(1..=10).contains(&harmonics_value) {
+        // `experiment_integer_value` already proved the value is a
+        // JSON number, so its stored text is available for the named
+        // range refusal (the `pacHarmonics` precedent).
+        let found = match harmonics {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => return Err("'pnoiseHarmonics' must be an unsigned 64-bit integer".to_string()),
+        };
+        return Err(format!(
+            "'pnoiseHarmonics' must be between 1 and 10, found '{found}'"
+        ));
+    }
+    let freq_text = experiment_number_value(freq, "pnoiseFreq")?;
+    let freq_value = freq_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !freq_value.is_finite() || freq_value <= 0.0 {
+        return Err(format!(
+            "'pnoiseFreq' must be positive, found '{freq_text}'"
+        ));
+    }
+    // The DC-crossing rejection for the single output frequency,
+    // mirrored exactly (see the doc comment): refuse when the
+    // frequency lands on `f + k*f0 = 0` for some `|k| <= H` within
+    // the core's relative tolerance, using the core's formula.
+    let f0 = 1.0 / period_value;
+    for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+        let crossing = -(k as f64) * f0;
+        let tolerance = PNOISE_DC_CROSSING_REL_TOL * freq_value.abs().max(crossing.abs());
+        if (freq_value - crossing).abs() <= tolerance {
+            return Err(format!(
+                "'pnoiseFreq' must not cross DC at a sideband, found \
+                 pnoisePeriod '{period_text}' and pnoiseFreq '{freq_text}': \
+                 output frequency {freq_value:e} Hz crosses DC at sideband \
+                 k = {k} (f_in + k*f0 = 0 within relative tolerance \
+                 {PNOISE_DC_CROSSING_REL_TOL:e}, f0 = {f0:e} Hz, harmonics = \
+                 {harmonics_value})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -3189,6 +3534,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_noise_freq(spec)?;
             experiment_validate_optional_pac_keys(spec)?;
             experiment_validate_optional_pxf_keys(spec)?;
+            experiment_validate_optional_pnoise_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -3211,6 +3557,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_noise_freq(spec)?;
             experiment_validate_optional_pac_keys(spec)?;
             experiment_validate_optional_pxf_keys(spec)?;
+            experiment_validate_optional_pnoise_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -3274,6 +3621,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_noise_freq(spec)?;
             experiment_validate_optional_pac_keys(spec)?;
             experiment_validate_optional_pxf_keys(spec)?;
+            experiment_validate_optional_pnoise_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -3300,6 +3648,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_noise_freq(spec)?;
             experiment_validate_optional_pac_keys(spec)?;
             experiment_validate_optional_pxf_keys(spec)?;
+            experiment_validate_optional_pnoise_keys(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -9015,6 +9364,527 @@ mod tests {
                 ),
             ] {
                 let name = format!("{case}-pxf-{kind}");
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pnoise_keys_are_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        // A full PNoise extra (the three required keys), built from
+        // raw JSON value texts so wrong-type cases stay exact.
+        let pnoise = |period: &str, harmonics: &str, freq: &str| {
+            format!(
+                r##","pnoisePeriod":{period},"pnoiseHarmonics":{harmonics},"pnoiseFreq":{freq}"##
+            )
+        };
+        let valid_pnoise = pnoise("1e-3", "1", "300");
+        let valid_pac = r##","pacPeriod":1e-3,"pacHarmonics":1,"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2"##;
+        let valid_pxf = r##","pxfPeriod":1e-3,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":300,"pxfStopFrequency":1700,"pxfPoints":2"##;
+        // A valid PNoise extra with one required key omitted.
+        let pnoise_missing = |missing: &str| {
+            let entries = [
+                ("pnoisePeriod", "1e-3"),
+                ("pnoiseHarmonics", "1"),
+                ("pnoiseFreq", "300"),
+            ];
+            let mut extra = String::new();
+            for (key, value) in entries {
+                if key != missing {
+                    extra.push_str(&format!(r##","{key}":{value}"##));
+                }
+            }
+            extra
+        };
+        const GROUP_SUFFIX: &str =
+            "pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given together";
+        const MUTUAL_DRIVEN_PNOISE: &str = "'pssPeriod'/'pnoisePeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be \
+             given together";
+        const MUTUAL_AUTO_PNOISE: &str = "'pssAutoPeriod'/'pnoisePeriod' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and pnoisePeriod/pnoiseHarmonics/pnoiseFreq must \
+             not be given together";
+        const MUTUAL_HB_PNOISE: &str = "'hbPeriod'/'pnoisePeriod' are mutually exclusive; \
+             hbPeriod/hbHarmonics and pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be \
+             given together";
+        const MUTUAL_DC_PNOISE: &str = "'dcSource'/'pnoisePeriod' are mutually exclusive; \
+             dcSource/dcStart/dcStop/dcStep and pnoisePeriod/pnoiseHarmonics/pnoiseFreq must \
+             not be given together";
+        const MUTUAL_TRAN_PNOISE: &str = "'tranStop'/'pnoisePeriod' are mutually exclusive; \
+             tranStop/tranStep and pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given \
+             together";
+        const MUTUAL_AC_PNOISE: &str = "'acFreq'/'pnoisePeriod' are mutually exclusive; \
+             acFreq and pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+        const MUTUAL_NOISE_PNOISE: &str = "'noiseFreq'/'pnoisePeriod' are mutually exclusive; \
+             noiseFreq and pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+        const MUTUAL_PAC_PNOISE: &str = "'pacPeriod'/'pnoisePeriod' are mutually exclusive; \
+             pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/\
+             pacInputSource and pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given \
+             together";
+        const MUTUAL_PXF_PNOISE: &str = "'pxfPeriod'/'pnoisePeriod' are mutually exclusive; \
+             pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/\
+             pxfPoints and pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+        // The DC-crossing refusal for f0 = 1000 Hz at period 1e-3,
+        // sideband k = -1, stated with the stored texts and the
+        // core's 1e-9 tolerance.
+        const DC_CROSSING: &str = "'pnoiseFreq' must not cross DC at a sideband, found \
+             pnoisePeriod '1e-3' and pnoiseFreq '1000': output frequency 1e3 Hz \
+             crosses DC at sideband k = -1 (f_in + k*f0 = 0 within relative \
+             tolerance 1e-9, f0 = 1e3 Hz, harmonics = 1)";
+        // Absent and valid PNoise sets (including a frequency just
+        // outside the DC-crossing tolerance and a higher harmonic
+        // count clear of every crossing) round-trip save/open on
+        // every kind with their exact stored texts preserved; the
+        // absent specs store no PNoise key at all (byte-identical
+        // legacy).
+        let root = temporary("pnoise-keys-ok");
+        for (kind, template) in templates {
+            for (suffix, extra, needle) in [
+                ("absent", "".to_string(), None),
+                ("trio", valid_pnoise.clone(), Some(r#""pnoiseFreq":300"#)),
+                (
+                    "near-crossing",
+                    pnoise("1e-3", "1", "1000.000002"),
+                    Some(r#""pnoiseFreq":1000.000002"#),
+                ),
+                (
+                    "harmonics10",
+                    pnoise("1e-3", "10", "2500"),
+                    Some(r#""pnoiseHarmonics":10"#),
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}: {}",
+                    experiment_validate_spec(kind, &spec).unwrap_err()
+                );
+                let name = format!("{kind}-pnoise-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                match needle {
+                    Some(needle) => {
+                        assert!(text.contains(needle), "{kind} {suffix}: {text}");
+                        assert!(
+                            text.contains(r#""pnoisePeriod":1e-3"#),
+                            "{kind} {suffix}: {text}"
+                        );
+                    }
+                    None => {
+                        assert!(!text.contains("pnoisePeriod"), "{kind}: {text}");
+                        assert!(!text.contains("pnoiseFreq"), "{kind}: {text}");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Each missing required key (and a present null / a lone
+        // freq) is the named pairing refusal -- first present key
+        // and first missing key in key order -- at validate, at
+        // save (storing nothing), and at open, on every kind.
+        let missing_cases: Vec<(String, String)> = vec![
+            (
+                pnoise_missing("pnoisePeriod"),
+                format!("'pnoiseHarmonics' requires 'pnoisePeriod'; {GROUP_SUFFIX}"),
+            ),
+            (
+                pnoise_missing("pnoiseHarmonics"),
+                format!("'pnoisePeriod' requires 'pnoiseHarmonics'; {GROUP_SUFFIX}"),
+            ),
+            (
+                pnoise_missing("pnoiseFreq"),
+                format!("'pnoisePeriod' requires 'pnoiseFreq'; {GROUP_SUFFIX}"),
+            ),
+            (
+                r##","pnoiseFreq":300"##.to_string(),
+                format!("'pnoiseFreq' requires 'pnoisePeriod'; {GROUP_SUFFIX}"),
+            ),
+            (
+                r##","pnoisePeriod":null"##.to_string(),
+                format!("'pnoisePeriod' requires 'pnoiseHarmonics'; {GROUP_SUFFIX}"),
+            ),
+        ];
+        for (kind, template) in templates {
+            for (extra, needle) in &missing_cases {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    *needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pnoise-keys-missing");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), *needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+        let root = temporary("pnoise-keys-missing-open");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (index, (extra, needle)) in missing_cases.iter().enumerate() {
+                let name = format!("missing{index}-pnoise-{kind}");
+                let spec_text = template.replace("__EXTRA__", extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+
+        // Wrong-typed (string/null/bool), non-finite (`1e999`),
+        // non-positive, and out-of-range values in key order are
+        // the named refusals on every kind, storing nothing.
+        let value_cases: Vec<(String, String)> = vec![
+            (
+                pnoise(r#""1e-3""#, "1", "300"),
+                "'pnoisePeriod' must be a finite number".to_string(),
+            ),
+            (
+                pnoise("null", "1", "300"),
+                "'pnoisePeriod' must be a finite number".to_string(),
+            ),
+            (
+                pnoise("true", "1", "300"),
+                "'pnoisePeriod' must be a finite number".to_string(),
+            ),
+            (
+                pnoise("1e999", "1", "300"),
+                "'pnoisePeriod' must be a finite number".to_string(),
+            ),
+            (
+                pnoise("0", "1", "300"),
+                "'pnoisePeriod' must be positive, found '0'".to_string(),
+            ),
+            (
+                pnoise("-1e-3", "1", "300"),
+                "'pnoisePeriod' must be positive, found '-1e-3'".to_string(),
+            ),
+            (
+                pnoise("1e-3", "1.5", "300"),
+                "'pnoiseHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pnoise("1e-3", r#""1""#, "300"),
+                "'pnoiseHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pnoise("1e-3", "null", "300"),
+                "'pnoiseHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pnoise("1e-3", "true", "300"),
+                "'pnoiseHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pnoise("1e-3", "1e999", "300"),
+                "'pnoiseHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                pnoise("1e-3", "0", "300"),
+                "'pnoiseHarmonics' must be between 1 and 10, found '0'".to_string(),
+            ),
+            (
+                pnoise("1e-3", "11", "300"),
+                "'pnoiseHarmonics' must be between 1 and 10, found '11'".to_string(),
+            ),
+            (
+                pnoise("1e-3", "1", r#""300""#),
+                "'pnoiseFreq' must be a finite number".to_string(),
+            ),
+            (
+                pnoise("1e-3", "1", "null"),
+                "'pnoiseFreq' must be a finite number".to_string(),
+            ),
+            (
+                pnoise("1e-3", "1", "true"),
+                "'pnoiseFreq' must be a finite number".to_string(),
+            ),
+            (
+                pnoise("1e-3", "1", "1e999"),
+                "'pnoiseFreq' must be a finite number".to_string(),
+            ),
+            (
+                pnoise("1e-3", "1", "0"),
+                "'pnoiseFreq' must be positive, found '0'".to_string(),
+            ),
+            (
+                pnoise("1e-3", "1", "-300"),
+                "'pnoiseFreq' must be positive, found '-300'".to_string(),
+            ),
+            // DC-crossing mirrored: the single frequency is
+            // exactly k = -1 (f0 = 1000 Hz at period 1e-3).
+            (pnoise("1e-3", "1", "1000"), DC_CROSSING.to_string()),
+        ];
+        for (kind, template) in templates {
+            for (extra, needle) in &value_cases {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    *needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pnoise-keys-bad-value");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), *needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Any PNoise key together with either PSS pair, the HB
+        // pair, the DC quad, the tran pair, `acFreq`, `noiseFreq`,
+        // any PAC key, or any PXF key is the named PNoise
+        // mutual-exclusion refusal on every kind, driven wording
+        // first and PXF wording last. Mutual wins over grouping
+        // and over values.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    format!(r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6{valid_pnoise}"##),
+                    MUTUAL_DRIVEN_PNOISE,
+                ),
+                (
+                    format!(r##","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11{valid_pnoise}"##),
+                    MUTUAL_AUTO_PNOISE,
+                ),
+                (
+                    format!(r##","hbPeriod":1.25e-3,"hbHarmonics":5{valid_pnoise}"##),
+                    MUTUAL_HB_PNOISE,
+                ),
+                (
+                    format!(
+                        r##","dcSource":"V_V1","dcStart":0,"dcStop":1.8,"dcStep":0.3{valid_pnoise}"##
+                    ),
+                    MUTUAL_DC_PNOISE,
+                ),
+                (
+                    format!(r##","tranStop":0.0011,"tranStep":0.00001{valid_pnoise}"##),
+                    MUTUAL_TRAN_PNOISE,
+                ),
+                (
+                    format!(r##","acFreq":1000{valid_pnoise}"##),
+                    MUTUAL_AC_PNOISE,
+                ),
+                (
+                    format!(r##","noiseFreq":1000{valid_pnoise}"##),
+                    MUTUAL_NOISE_PNOISE,
+                ),
+                (format!(r##"{valid_pac}{valid_pnoise}"##), MUTUAL_PAC_PNOISE),
+                (format!(r##"{valid_pxf}{valid_pnoise}"##), MUTUAL_PXF_PNOISE),
+                (
+                    r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pnoisePeriod":1e-3"##
+                        .to_string(),
+                    MUTUAL_DRIVEN_PNOISE,
+                ),
+                (
+                    format!(
+                        r##","tranStop":0.0011,"tranStep":0.00001{}"##,
+                        pnoise(r#""bad""#, "1", "300")
+                    ),
+                    MUTUAL_TRAN_PNOISE,
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("pnoise-keys-mutual");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Ordering (corners exemplars): PXF errors win over the
+        // PNoise mutual exclusion; the PNoise mutual exclusion
+        // wins over the PNoise grouping, the PNoise values, and
+        // `persist`; the PNoise grouping wins over the values and
+        // `persist`; the PNoise values (including the mirrored
+        // DC-crossing bound) win over `persist`; a valid PNoise
+        // set with a bad `persist` reaches `persist`.
+        let ordering: Vec<(String, String)> = vec![
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":1e-3{valid_pnoise}}}"#
+                ),
+                "'pxfPeriod' requires 'pxfHarmonics'; pxfPeriod, pxfHarmonics, \
+                 pxfInputSources, pxfStartFrequency, pxfStopFrequency and pxfPoints \
+                 must be given together"
+                    .to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":"bad","pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":300,"pxfStopFrequency":1700,"pxfPoints":2{valid_pnoise}}}"##
+                ),
+                "'pxfPeriod' must be a finite number".to_string(),
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":1000,"pnoisePeriod":1e-3,"persist":"yes"}"#.to_string(),
+                MUTUAL_AC_PNOISE.to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6{},"persist":"yes"}}"##,
+                    pnoise(r#""bad""#, "1", "300")
+                ),
+                MUTUAL_DRIVEN_PNOISE.to_string(),
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoiseFreq":300,"persist":"yes"}"#.to_string(),
+                format!("'pnoiseFreq' requires 'pnoisePeriod'; {GROUP_SUFFIX}"),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"##,
+                    pnoise(r#""bad""#, "1", "300")
+                ),
+                "'pnoisePeriod' must be a finite number".to_string(),
+            ),
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"#,
+                    pnoise("1e-3", "1", "1000")
+                ),
+                DC_CROSSING.to_string(),
+            ),
+            (
+                format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{valid_pnoise},"persist":"yes"}}"#
+                ),
+                "'persist' must be a boolean".to_string(),
+            ),
+        ];
+        for (text, needle) in &ordering {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                *needle,
+                "{text}"
+            );
+        }
+
+        // The same refusals fire at open of a hand-written stored
+        // file on every kind; absent and valid PNoise specs open.
+        let root = temporary("pnoise-keys-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (name, extra) in [
+                (format!("good-absent-pnoise-{kind}"), "".to_string()),
+                (format!("good-pnoise-{kind}"), valid_pnoise.clone()),
+            ] {
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{name}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&parse(&spec_text).unwrap()),
+                    "{name}"
+                );
+            }
+            for (case, extra, needle) in [
+                (
+                    "harmonics-range",
+                    pnoise("1e-3", "11", "300"),
+                    "'pnoiseHarmonics' must be between 1 and 10, found '11'".to_string(),
+                ),
+                (
+                    "missing-freq",
+                    pnoise_missing("pnoiseFreq"),
+                    format!("'pnoisePeriod' requires 'pnoiseFreq'; {GROUP_SUFFIX}"),
+                ),
+                (
+                    "freq-not-positive",
+                    pnoise("1e-3", "1", "0"),
+                    "'pnoiseFreq' must be positive, found '0'".to_string(),
+                ),
+                (
+                    "dc-crossing",
+                    pnoise("1e-3", "1", "1000"),
+                    DC_CROSSING.to_string(),
+                ),
+                (
+                    "driven-and-pnoise",
+                    format!(r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6{valid_pnoise}"##),
+                    MUTUAL_DRIVEN_PNOISE.to_string(),
+                ),
+                (
+                    "pxf-and-pnoise",
+                    format!(r##"{valid_pxf}{valid_pnoise}"##),
+                    MUTUAL_PXF_PNOISE.to_string(),
+                ),
+            ] {
+                let name = format!("{case}-pnoise-{kind}");
                 let spec_text = template.replace("__EXTRA__", &extra);
                 std::fs::write(
                     ExperimentStore::root(&root).join(format!("{name}.json")),
