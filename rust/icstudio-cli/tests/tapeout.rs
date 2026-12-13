@@ -353,5 +353,17 @@ fn the_cli_exposes_tapeout_package_and_verify() {
     let (status, out, err) = run(&["tapeout.verify", "--path", &path, "--design", "demo"]);
     assert_eq!(status, 0, "{err}");
     assert!(out.contains("\"ready\":true"), "{out}");
+
+    // A not-ready package follows the `experiment check` shape: the
+    // summary JSON on stdout carries the outcome and the status is
+    // a silent 1 -- no stderr failure line (F9).
+    let report = package_path(&root).join("reports/pex.json");
+    let mut bytes = std::fs::read(&report).unwrap();
+    bytes.push(b' ');
+    std::fs::write(&report, bytes).unwrap();
+    let (status, out, err) = run(&["tapeout.verify", "--path", &path, "--design", "demo"]);
+    assert_eq!(status, 1);
+    assert!(err.is_empty(), "{err}");
+    assert!(out.contains("\"ready\":false"), "{out}");
     let _ = std::fs::remove_dir_all(root);
 }

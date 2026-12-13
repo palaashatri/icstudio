@@ -61,6 +61,7 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
+\x20   --param NAME=VALUE: schematic only; cannot be used with --netlist\n\
 \x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]\n\
 \x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]\n\
 \x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]\n\
@@ -75,7 +76,10 @@ Commands:\n\
 \x20 experiment check --path PATH [--schematic NAME] [--kind KIND] [--min-yield F64] [--mean-range LOW:HIGH] [--max-objective F64]\n\
 \x20 tapeout package --path PATH --design NAME\n\
 \x20 tapeout verify --path PATH --design NAME\n\
+\x20 tapeout.package --path PATH --design NAME\n\
+\x20 tapeout.verify --path PATH --design NAME\n\
 \x20 help\n\
+\x20 --help|-h\n\
 \x20 schematic list --path PATH\n\
 \x20 schematic show --path PATH --name NAME\n\
 \x20 schematic create --path PATH --name NAME [--port P ...]\n\
@@ -105,6 +109,7 @@ Commands:\n\
 \x20 technology update --path PATH --name NAME --input FILE --expected-revision N\n\
 \x20 technology attached --path PATH\n\
 \x20 technology attach --path PATH --name NAME\n\
+\x20 technology attach --path PATH NAME\n\
 \x20 technology detach --path PATH\n\
 \x20 technology canonicalize --path PATH --name NAME [--force]\n\
 \x20 pdk symbols --path PATH [--pdk-registry DIR --pack NAME]\n\
@@ -354,6 +359,7 @@ fn execute(arguments: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Re
             tapeout_command(&root, &mut args, out)
         }
         "help" | "--help" | "-h" => {
+            require_empty(&args)?;
             writeln!(out, "{USAGE}")?;
             Ok(())
         }
@@ -1705,7 +1711,9 @@ fn simulate_command(
     // the `pdk symbols` both-or-neither usage error (decided here,
     // before anything is read beyond the options above); resolving the
     // name itself happens at `selected_structural_device_package`
-    // below, before any analysis construction or simulation.
+    // below -- after the analysis arm's flag shapes, the adaptive
+    // guard, and `require_empty` (F1: usage-shape errors win over
+    // loads and source resolution).
     let device_package_arg = take_option(args, "--device-package")?;
     let pdk_registry_arg = take_option(args, "--pdk-registry")?;
     if pdk_registry_arg.is_some() && device_package_arg.is_none() {
@@ -1744,28 +1752,27 @@ fn simulate_command(
              use --netlist (or --schematic with --param)",
         ));
     }
-    // Loaded (and duplicate-checked) before any analysis construction or
-    // simulation, so a bad companion file never starts a run. Empty when
-    // the flag is absent: every path below then keeps its legacy behaviour.
-    let verilog_a_modules = load_verilog_a_registry(root, &path, &verilog_a_specs)?;
-    // The structural package for validation, resolved once here (see
-    // the command docs): the shared default scaffold when neither flag
-    // is given, the named scaffold for `--device-package` alone, or the
-    // registry pack for the pair. `device_package_binding` is the
-    // built-in scaffold name the spice schematic entries bind through
-    // (the selected scaffold, or the default for a pack). Threaded into
-    // every simulate branch below (source-circuit loads, the `--param`
-    // flattening and its netlist run, the stored-schematic request run,
-    // and the `--netlist` execution entry); the experiment arms resolve
-    // the same helper with their own command name.
-    let (devices, device_package_binding) = selected_structural_device_package(
-        "simulate",
-        root,
-        device_package_arg.as_deref(),
-        pdk_registry_arg.as_deref(),
-    )?;
+    // F1 ordering: no companion-file load, structural-package
+    // resolution, or source-circuit load/resolution happens inside
+    // the analysis arms below. Each arm parses its flag shapes and
+    // records the source names it must resolve (`*_pending`); only
+    // after the adaptive guard and `require_empty` -- the usage-shape
+    // errors, which win over any load failure -- are the Verilog-A
+    // registry loaded (and duplicate-checked), the structural
+    // package resolved once (the shared default scaffold when
+    // neither flag is given, the named scaffold for
+    // `--device-package` alone, or the registry pack for the pair;
+    // `device_package_binding` is the built-in scaffold name the
+    // spice schematic entries bind through), and the recorded source
+    // names resolved against the loaded source circuit. The
+    // resolution result is unchanged -- only error precedence moves.
     let mut dc_context: Option<DcContext> = None;
-    let analysis = match analysis_name.as_str() {
+    let mut dc_pending: Option<(String, Option<String>, f64, f64, f64)> = None;
+    let mut pac_pending: Option<String> = None;
+    let mut pxf_pending: Option<Vec<String>> = None;
+    let mut pnoise_pending: Option<String> = None;
+    let mut noise_pending: Option<String> = None;
+    let mut analysis = match analysis_name.as_str() {
         "op" => icstudio_spice::Analysis::Op,
         "dc" => {
             let requested = take_option(args, "--source")?
@@ -1774,30 +1781,12 @@ fn simulate_command(
             let start = required_number(args, "--start")?;
             let stop = required_number(args, "--stop")?;
             let step = required_number(args, "--step")?;
-            let mut circuit = source_circuit(
-                &path,
-                schematic.as_deref(),
-                netlist_path.as_deref(),
-                netlist_arg.as_deref(),
-                &package,
-                &device_package_binding,
-                &devices,
-                &param_overrides,
-                &verilog_a_modules,
-            )?;
-            circuit.set_solver(solver);
-            let (source, swept_node) = resolve_independent_source(&circuit, &requested)?;
-            dc_context = Some(DcContext {
-                circuit,
-                source: source.clone(),
-                swept_node,
-                output_node,
-                start,
-                stop,
-                step,
-            });
+            // Deferred (F1): the requested source resolves only
+            // after the adaptive guard and `require_empty`; the
+            // placeholder below is patched with the bound name then.
+            dc_pending = Some((requested.clone(), output_node, start, stop, step));
             icstudio_spice::Analysis::Dc {
-                source,
+                source: requested,
                 start,
                 stop,
                 step,
@@ -1808,19 +1797,19 @@ fn simulate_command(
             time_step: required_number(args, "--time-step")?,
         },
         "pss" => icstudio_spice::Analysis::Pss {
-            period: required_positive_number(args, "--period")?,
-            time_step: required_positive_number(args, "--time-step")?,
+            period: required_positive_number(args, "--period", "seconds")?,
+            time_step: required_positive_number(args, "--time-step", "seconds")?,
         },
         "pss-auto" => {
-            let period = required_positive_number(args, "--period")?;
-            let time_step = required_positive_number(args, "--time-step")?;
+            let period = required_positive_number(args, "--period", "seconds")?;
+            let time_step = required_positive_number(args, "--time-step", "seconds")?;
             icstudio_spice::Analysis::PssAutonomous {
                 initial_period: period,
                 steps_per_period: pss_autonomous_steps_per_period(period, time_step)?,
             }
         }
         "hb" => icstudio_spice::Analysis::Hb {
-            period: required_positive_number(args, "--period")?,
+            period: required_positive_number(args, "--period", "seconds")?,
             harmonics: required_harmonics(args, "--harmonics")?,
         },
         "pac" => {
@@ -1833,32 +1822,21 @@ fn simulate_command(
             // resolves it to the first independent source (see the
             // command docs). Ordering, points/work caps, and
             // DC-crossing checks stay in core validation.
-            let period = required_positive_number(args, "--period")?;
+            let period = required_positive_number(args, "--period", "seconds")?;
             let harmonics = required_harmonics(args, "--harmonics")?;
-            let start_frequency = required_positive_number(args, "--start-frequency")?;
-            let stop_frequency = required_positive_number(args, "--stop-frequency")?;
+            let start_frequency = required_positive_number(args, "--start-frequency", "hertz")?;
+            let stop_frequency = required_positive_number(args, "--stop-frequency", "hertz")?;
             let points = required_usize(args, "--points")?;
             // Trajectory selection: shape only here (absent/0 = HB,
             // byte-identical legacy); the `[4*H+1, 20000]` range is
             // the core trajectory validation at run time.
             let trajectory_steps = optional_usize(args, "--pac-steps")?;
-            let input_source = match take_option(args, "--input-source")? {
-                Some(requested) => {
-                    let circuit = source_circuit(
-                        &path,
-                        schematic.as_deref(),
-                        netlist_path.as_deref(),
-                        netlist_arg.as_deref(),
-                        &package,
-                        &device_package_binding,
-                        &devices,
-                        &param_overrides,
-                        &verilog_a_modules,
-                    )?;
-                    resolve_independent_source(&circuit, &requested)?.0
-                }
-                None => String::new(),
-            };
+            // Deferred (F1): a provided `--input-source` is recorded
+            // and resolved after the adaptive guard and
+            // `require_empty`; the placeholder is patched then.
+            let input_source = take_option(args, "--input-source")?;
+            pac_pending = input_source.clone();
+            let input_source = input_source.unwrap_or_default();
             icstudio_spice::Analysis::Pac {
                 period,
                 harmonics,
@@ -1889,10 +1867,10 @@ fn simulate_command(
             // validation refuses by name at run time (see the
             // command docs). Ordering, the probe/points/work caps,
             // and DC-crossing checks stay in core validation.
-            let period = required_positive_number(args, "--period")?;
+            let period = required_positive_number(args, "--period", "seconds")?;
             let harmonics = required_harmonics(args, "--harmonics")?;
-            let start_frequency = required_positive_number(args, "--start-frequency")?;
-            let stop_frequency = required_positive_number(args, "--stop-frequency")?;
+            let start_frequency = required_positive_number(args, "--start-frequency", "hertz")?;
+            let stop_frequency = required_positive_number(args, "--stop-frequency", "hertz")?;
             let points = required_usize(args, "--points")?;
             // Trajectory selection: shape only here (absent/0 = HB,
             // byte-identical legacy); the `[4*H+1, 20000]` range is
@@ -1905,21 +1883,11 @@ fn simulate_command(
                     "simulate --analysis pxf requires at least one --input-source NAME",
                 ));
             }
-            let circuit = source_circuit(
-                &path,
-                schematic.as_deref(),
-                netlist_path.as_deref(),
-                netlist_arg.as_deref(),
-                &package,
-                &device_package_binding,
-                &devices,
-                &param_overrides,
-                &verilog_a_modules,
-            )?;
-            let mut input_sources = Vec::with_capacity(requested_sources.len());
-            for requested in &requested_sources {
-                input_sources.push(resolve_independent_source(&circuit, requested)?.0);
-            }
+            // Deferred (F1): each typed name resolves after the
+            // adaptive guard and `require_empty`; the placeholders
+            // are patched with the bound names then.
+            pxf_pending = Some(requested_sources.clone());
+            let input_sources = requested_sources;
             icstudio_spice::Analysis::Pxf {
                 period,
                 harmonics,
@@ -1971,10 +1939,10 @@ fn simulate_command(
             // `|κ| <= harmonics` bound, derived-`f_in` positivity
             // and DC-crossing, and zero-gain refusals stay core
             // validation at run time.
-            let period = required_positive_number(args, "--period")?;
+            let period = required_positive_number(args, "--period", "seconds")?;
             let harmonics = required_harmonics(args, "--harmonics")?;
-            let start_frequency = required_positive_number(args, "--start-frequency")?;
-            let stop_frequency = required_positive_number(args, "--stop-frequency")?;
+            let start_frequency = required_positive_number(args, "--start-frequency", "hertz")?;
+            let stop_frequency = required_positive_number(args, "--stop-frequency", "hertz")?;
             let points = required_usize(args, "--points")?;
             let trajectory_steps = optional_usize(args, "--pnoise-steps")?;
             let output_node = take_option(args, "--output-node")?.unwrap_or_default();
@@ -1986,24 +1954,12 @@ fn simulate_command(
                      --input-source NAME",
                 ));
             }
+            // Deferred (F1): a present probe is recorded and
+            // resolved after the adaptive guard and `require_empty`;
+            // the placeholder is patched then.
+            pnoise_pending = requested_input_source.clone();
             let (input_source, conversion_sideband) = match requested_input_source {
-                Some(requested) => {
-                    let circuit = source_circuit(
-                        &path,
-                        schematic.as_deref(),
-                        netlist_path.as_deref(),
-                        netlist_arg.as_deref(),
-                        &package,
-                        &device_package_binding,
-                        &devices,
-                        &param_overrides,
-                        &verilog_a_modules,
-                    )?;
-                    (
-                        Some(resolve_independent_source(&circuit, &requested)?.0),
-                        conversion_sideband.unwrap_or(0),
-                    )
-                }
+                Some(requested) => (Some(requested), conversion_sideband.unwrap_or(0)),
                 None => (None, 0),
             };
             icstudio_spice::Analysis::Pnoise {
@@ -2024,30 +1980,20 @@ fn simulate_command(
             points: required_usize(args, "--points")?,
         },
         "noise" => {
+            // Sibling order (F1): every flag shape parses first --
+            // output node, requested input source, then the
+            // frequency/points shapes -- and the requested source
+            // resolves only after the adaptive guard and
+            // `require_empty`; the placeholder is patched then.
             let output_node = take_option(args, "--output-node")?;
-            let input_source = match take_option(args, "--input-source")? {
-                Some(requested) => {
-                    let circuit = source_circuit(
-                        &path,
-                        schematic.as_deref(),
-                        netlist_path.as_deref(),
-                        netlist_arg.as_deref(),
-                        &package,
-                        &device_package_binding,
-                        &devices,
-                        &param_overrides,
-                        &verilog_a_modules,
-                    )?;
-                    Some(resolve_independent_source(&circuit, &requested)?.0)
-                }
-                None => None,
-            };
+            let requested_input_source = take_option(args, "--input-source")?;
+            noise_pending = requested_input_source.clone();
             icstudio_spice::Analysis::Noise {
                 start_frequency: required_number(args, "--start-frequency")?,
                 stop_frequency: required_number(args, "--stop-frequency")?,
                 points: required_usize(args, "--points")?,
                 output_node,
-                input_source,
+                input_source: requested_input_source,
             }
         }
         other => {
@@ -2060,6 +2006,103 @@ fn simulate_command(
         return Err(usage("adaptive is only supported for tran analysis"));
     }
     require_empty(args)?;
+    // F1 load/resolution phase: only now -- every flag shape parsed,
+    // the adaptive guard and `require_empty` passed -- are the
+    // Verilog-A companion files loaded, the structural package
+    // resolved, and the recorded source names resolved against the
+    // loaded source circuit (the dc arm's circuit also carrying its
+    // solver, exactly as its inline resolution did). The bound
+    // names patched into `analysis` are the ones the inline
+    // resolution produced, so success-path runs and run ids are
+    // byte-identical; only error precedence changed.
+    let verilog_a_modules = load_verilog_a_registry(root, &path, &verilog_a_specs)?;
+    let (devices, device_package_binding) = selected_structural_device_package(
+        "simulate",
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
+    if dc_pending.is_some()
+        || pac_pending.is_some()
+        || pxf_pending.is_some()
+        || pnoise_pending.is_some()
+        || noise_pending.is_some()
+    {
+        let mut circuit = source_circuit(
+            &path,
+            schematic.as_deref(),
+            netlist_path.as_deref(),
+            netlist_arg.as_deref(),
+            &package,
+            &device_package_binding,
+            &devices,
+            &param_overrides,
+            &verilog_a_modules,
+        )?;
+        let mut dc_sweep_context: Option<(String, String, Option<String>, f64, f64, f64)> = None;
+        if let Some((requested, output_node, start, stop, step)) = dc_pending.take() {
+            circuit.set_solver(solver);
+            let (source, swept_node) = resolve_independent_source(&circuit, &requested)?;
+            dc_sweep_context = Some((source.clone(), swept_node, output_node, start, stop, step));
+            if let icstudio_spice::Analysis::Dc { source: bound, .. } = &mut analysis {
+                *bound = source;
+            }
+        }
+        if let Some(requested) = pac_pending.take() {
+            let resolved = resolve_independent_source(&circuit, &requested)?.0;
+            if let icstudio_spice::Analysis::Pac {
+                input_source: bound,
+                ..
+            } = &mut analysis
+            {
+                *bound = resolved;
+            }
+        }
+        if let Some(requested_sources) = pxf_pending.take() {
+            let mut resolved_sources = Vec::with_capacity(requested_sources.len());
+            for requested in &requested_sources {
+                resolved_sources.push(resolve_independent_source(&circuit, requested)?.0);
+            }
+            if let icstudio_spice::Analysis::Pxf {
+                input_sources: bound,
+                ..
+            } = &mut analysis
+            {
+                *bound = resolved_sources;
+            }
+        }
+        if let Some(requested) = pnoise_pending.take() {
+            let resolved = resolve_independent_source(&circuit, &requested)?.0;
+            if let icstudio_spice::Analysis::Pnoise {
+                input_source: bound,
+                ..
+            } = &mut analysis
+            {
+                *bound = Some(resolved);
+            }
+        }
+        if let Some(requested) = noise_pending.take() {
+            let resolved = resolve_independent_source(&circuit, &requested)?.0;
+            if let icstudio_spice::Analysis::Noise {
+                input_source: bound,
+                ..
+            } = &mut analysis
+            {
+                *bound = Some(resolved);
+            }
+        }
+        if let Some((source, swept_node, output_node, start, stop, step)) = dc_sweep_context {
+            dc_context = Some(DcContext {
+                circuit,
+                source,
+                swept_node,
+                output_node,
+                start,
+                stop,
+                step,
+            });
+        }
+    }
     let summary = match (&schematic, &netlist_path, &netlist_arg) {
         (Some(name), None, None) if !param_overrides.is_empty() => {
             // Stored schematic with `--param` overrides: flatten the
@@ -2904,6 +2947,9 @@ fn experiment_corners_command(
         .ok_or_else(|| usage("experiment corners requires --values"))?;
     let measure = take_option(args, "--measure")?
         .ok_or_else(|| usage("experiment corners requires --measure"))?;
+    // F4: kind-scalar validation first (before temperature, package,
+    // supply, device-package, and the pss group), matching MCP/GUI.
+    let values = parse_experiment_corner_values(&values_text)?;
     // Parsed (and validated) here, before any schematic load or
     // simulation, so an invalid temperature is a named usage error that
     // never starts a run. Absent keeps the historical defaults exactly:
@@ -2913,7 +2959,7 @@ fn experiment_corners_command(
     let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
     let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
     // Parsed (and validated) here, before any schematic load or
-    // simulation, so an unknown package is a named usage error that
+    // simulation, so an unknown package is the one-line failure that
     // never starts a run. Absent keeps the historical default package
     // (`open_demo_level1`); the selected models are resolved once
     // below and threaded through every measure and persisted re-run.
@@ -2960,7 +3006,19 @@ fn experiment_corners_command(
             "experiment corners requires a non-empty --measure value",
         ));
     }
-    let values = parse_experiment_corner_values(&values_text)?;
+    // F5: the structural package resolves here -- after every flag
+    // shape (kind scalars, temperature, package, supply,
+    // device-package pair, pss group) and `require_empty`, before
+    // the schematic is opened -- the same relative point as
+    // `simulate`. Resolution is registry/scaffold-only (it never
+    // needs the loaded circuit), so a bad pack now wins over a
+    // missing schematic or an undeclared parameter.
+    let (devices, _device_package_binding) = selected_structural_device_package(
+        "experiment corners",
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
     // The existing named error for a missing schematic, before the
     // declared-parameter check and any simulation.
     let stored = open_stored_schematic(&path, &schematic_name)?;
@@ -2997,12 +3055,6 @@ fn experiment_corners_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let (devices, _device_package_binding) = selected_structural_device_package(
-        "experiment corners",
-        root,
-        device_package_arg.as_deref(),
-        pdk_registry_arg.as_deref(),
-    )?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Persisted run id per corner, in corner order (`None` for a failed
     // corner), collected beside the checked results `run_corners_checked`
@@ -3283,7 +3335,9 @@ fn append_temperature_celsius_to_history_descriptor(
 /// `--package requires a value` usage error) and validates the name
 /// through [`icstudio_spice::device_model_package`] -- the same
 /// authority `simulate` resolves through -- before any simulation, so
-/// an unknown name (including the empty string) is a named usage error
+/// an unknown name (including the empty string) is the one-line
+/// failure `simulate` reports for `--package` (F9: package-resolution
+/// errors are `Failure`, not usage errors, on both surfaces)
 /// echoing the spice wording
 /// `unknown model package '<name>'; expected 'open_demo_level1' or
 /// 'open_demo_bsim4'`. Absent and an explicit default name return the
@@ -3294,7 +3348,7 @@ fn optional_model_package(args: &mut Vec<String>) -> Result<String, CliError> {
     let package = take_option(args, "--package")?
         .unwrap_or_else(|| icstudio_spice::DEFAULT_MODEL_PACKAGE.to_string());
     if icstudio_spice::device_model_package(&package).is_none() {
-        return Err(usage(format!(
+        return Err(CliError::Failure(format!(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         )));
     }
@@ -4187,26 +4241,27 @@ enum ExperimentPssMeasure {
 /// load or simulation.
 ///
 /// Parsing order on every arm (documented here because it decides which
-/// usage error wins when several flags are wrong at once): the pairs
+/// usage error wins when several flags are wrong at once): the arm's
+/// kind scalars validate first (F4, matching MCP/GUI: seed/samples/
+/// variations, values, target/params, step-scale), then the pairs
 /// are parsed after the temperature, model-package, supply, and
 /// device-package options -- i.e. after `optional_supply` and after the
 /// `--pdk-registry requires --device-package` check -- and before
 /// `--persist` is taken and `require_empty` runs. Absent is exactly the
 /// legacy behaviour byte-for-byte (see [`experiment_measure_analysis`]).
 ///
-/// One remaining deviation (recorded #32): structural pack
-/// *resolution* (`selected_structural_device_package`) still
-/// happens after schematic open on the direct arms, after this
-/// parse, so a bad pack name still loses to a bad PSS pair here --
-/// the GUI/MCP surfaces and the canonical saved-spec/store order
-/// (temperature, model package, supply, device-package pair, driven
-/// PSS pair, autonomous PSS pair, HB pair, DC quad, Tran pair, AC
-/// flag, Noise flag, PAC quintet plus optional input source, PXF
-/// sextet, PNoise trio, then `persist`) differ.
+/// Structural pack *resolution* (`selected_structural_device_package`,
+/// formerly the recorded #32 deviation) now happens on every direct
+/// experiment arm after this parse and `require_empty`, before the
+/// schematic is opened -- the same relative point as `simulate`:
+/// resolution is registry/scaffold-only (its inputs are the command
+/// name, the project root, and the two device-package flag values)
+/// and never needs the loaded circuit, so no dependency blocks the
+/// unification. A bad pack name therefore still loses to a bad PSS
+/// pair here (flag shapes parse first, exactly as on `simulate`)
+/// but wins over a missing schematic or an undeclared parameter.
 /// This parse now matches the canonical PSS/HB/DC/Tran/AC/Noise/PAC/PXF/PNoise internal
-/// order;
-/// moving pack resolution is deliberately not attempted here, and
-/// measure parsing stays where it is in every arm.
+/// order, and measure parsing stays where it is in every arm.
 fn optional_pss(
     args: &mut Vec<String>,
     command: &str,
@@ -4346,7 +4401,7 @@ fn optional_pss(
             )));
         }
         (true, true) => {
-            let period = required_positive_number(args, "--hb-period")?;
+            let period = required_positive_number(args, "--hb-period", "seconds")?;
             let harmonics = required_harmonics(args, "--hb-harmonics")?;
             Some(ExperimentPssMeasure::Hb { period, harmonics })
         }
@@ -4411,7 +4466,7 @@ fn optional_pss(
         }
         let start = required_number(args, "--dc-start")?;
         let stop = required_number(args, "--dc-stop")?;
-        let step = required_positive_number(args, "--dc-step")?;
+        let step = required_positive_number(args, "--dc-step", "volts")?;
         if stop < start {
             return Err(usage(format!(
                 "{command} --dc-stop must be greater than or equal to --dc-start \
@@ -4510,8 +4565,8 @@ fn optional_pss(
             )));
         }
         (true, true) => {
-            let stop_time = required_positive_number(args, "--tran-stop")?;
-            let time_step = required_positive_number(args, "--tran-step")?;
+            let stop_time = required_positive_number(args, "--tran-stop", "seconds")?;
+            let time_step = required_positive_number(args, "--tran-step", "seconds")?;
             // The core transient's step-count bound, mirrored
             // exactly: no separate `time_step <= stop_time` rule (a
             // step larger than the stop stays valid whenever the
@@ -4583,7 +4638,7 @@ fn optional_pss(
     // no frequency cap in the core, so none is imposed here). A
     // missing value is reported by `take_option` here.
     let ac = if ac_present {
-        let freq = required_positive_number(args, "--ac-freq")?;
+        let freq = required_positive_number(args, "--ac-freq", "hertz")?;
         Some(ExperimentPssMeasure::Ac { freq })
     } else {
         None
@@ -4649,7 +4704,7 @@ fn optional_pss(
     // there is no frequency cap in the core, so none is imposed
     // here). A missing value is reported by `take_option` here.
     let noise = if noise_present {
-        let freq = required_positive_number(args, "--noise-freq")?;
+        let freq = required_positive_number(args, "--noise-freq", "hertz")?;
         Some(ExperimentPssMeasure::Noise { freq })
     } else {
         None
@@ -4769,10 +4824,10 @@ fn optional_pss(
         // trajectory-steps sub-stage LAST (see below). The
         // core-only work-cap and DC-crossing constraints are not
         // pre-checked here (see the fn docs).
-        let period = required_positive_number(args, "--pac-period")?;
+        let period = required_positive_number(args, "--pac-period", "seconds")?;
         let harmonics = required_harmonics(args, "--pac-harmonics")?;
-        let start = required_positive_number(args, "--pac-start-frequency")?;
-        let stop = required_positive_number(args, "--pac-stop-frequency")?;
+        let start = required_positive_number(args, "--pac-start-frequency", "hertz")?;
+        let stop = required_positive_number(args, "--pac-stop-frequency", "hertz")?;
         let points = required_pac_points(args, "--pac-points")?;
         let input_source = take_option(args, "--pac-input-source")?.unwrap_or_default();
         if stop < start {
@@ -4946,7 +5001,7 @@ fn optional_pss(
         // rejection, each echoing the parsed inputs. The
         // circuit-dependent work cap and post-resolution probe
         // checks are not pre-checked here (see the fn docs).
-        let period = required_positive_number(args, "--pxf-period")?;
+        let period = required_positive_number(args, "--pxf-period", "seconds")?;
         let harmonics = required_harmonics(args, "--pxf-harmonics")?;
         let input_sources = take_all_options(args, "--pxf-input-source")?;
         for source in &input_sources {
@@ -4974,8 +5029,8 @@ fn optional_pss(
                 }
             }
         }
-        let start = required_positive_number(args, "--pxf-start-frequency")?;
-        let stop = required_positive_number(args, "--pxf-stop-frequency")?;
+        let start = required_positive_number(args, "--pxf-start-frequency", "hertz")?;
+        let stop = required_positive_number(args, "--pxf-stop-frequency", "hertz")?;
         let points = required_pac_points(args, "--pxf-points")?;
         if stop < start {
             return Err(usage(format!(
@@ -5178,9 +5233,9 @@ fn optional_pss(
         // mirrored DC-crossing rejection, each echoing the parsed
         // inputs. The circuit-dependent work cap is not
         // pre-checked here (see the fn docs).
-        let period = required_positive_number(args, "--pnoise-period")?;
+        let period = required_positive_number(args, "--pnoise-period", "seconds")?;
         let harmonics = required_harmonics(args, "--pnoise-harmonics")?;
-        let freq = required_positive_number(args, "--pnoise-freq")?;
+        let freq = required_positive_number(args, "--pnoise-freq", "hertz")?;
         if let Some((k, f0)) = pnoise_dc_crossing(period, harmonics, freq) {
             return Err(usage(format!(
                 "{command} --pnoise-freq must not cross DC at a sideband, \
@@ -6833,6 +6888,32 @@ fn experiment_montecarlo_command(
     let samples_text = take_option(args, "--samples")?
         .ok_or_else(|| usage("experiment montecarlo requires --samples"))?;
     let variation_specs = take_all_options(args, "--variation")?;
+    // F4: kind-scalar validation first (before temperature, package,
+    // supply, device-package, and the pss group), matching MCP/GUI.
+    let seed: u64 = seed_text.parse().map_err(|_| {
+        usage(format!(
+            "experiment montecarlo --seed requires an unsigned 64-bit integer, found '{seed_text}'"
+        ))
+    })?;
+    let samples_count: usize = samples_text.parse().map_err(|_| {
+        usage(format!(
+            "experiment montecarlo --samples requires an integer between 1 and \
+             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
+        ))
+    })?;
+    if !(1..=MAX_EXPERIMENT_MONTECARLO_SAMPLES).contains(&samples_count) {
+        return Err(usage(format!(
+            "experiment montecarlo --samples must be between 1 and \
+             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
+        )));
+    }
+    if variation_specs.is_empty() {
+        return Err(usage(
+            "experiment montecarlo requires at least one --variation \
+             PARAM=normal(MU,SIGMA)|PARAM=uniform(LO,HI)",
+        ));
+    }
+    let variations = parse_experiment_montecarlo_variations(&variation_specs)?;
     // Parsed (and validated) here, before any schematic load or
     // simulation, so an invalid temperature is a named usage error that
     // never starts a run. Absent keeps `temperature_k: None` in the
@@ -6841,7 +6922,7 @@ fn experiment_montecarlo_command(
     let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
     let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
     // Parsed (and validated) here, before any schematic load or
-    // simulation, so an unknown package is a named usage error that
+    // simulation, so an unknown package is the one-line failure that
     // never starts a run. Absent keeps the historical default package
     // (`open_demo_level1`); the selected models are resolved once
     // below and threaded through every measure and persisted re-run.
@@ -6883,30 +6964,16 @@ fn experiment_montecarlo_command(
             "experiment montecarlo requires a non-empty --measure value",
         ));
     }
-    let seed: u64 = seed_text.parse().map_err(|_| {
-        usage(format!(
-            "experiment montecarlo --seed requires an unsigned 64-bit integer, found '{seed_text}'"
-        ))
-    })?;
-    let samples_count: usize = samples_text.parse().map_err(|_| {
-        usage(format!(
-            "experiment montecarlo --samples requires an integer between 1 and \
-             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
-        ))
-    })?;
-    if !(1..=MAX_EXPERIMENT_MONTECARLO_SAMPLES).contains(&samples_count) {
-        return Err(usage(format!(
-            "experiment montecarlo --samples must be between 1 and \
-             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
-        )));
-    }
-    if variation_specs.is_empty() {
-        return Err(usage(
-            "experiment montecarlo requires at least one --variation \
-             PARAM=normal(MU,SIGMA)|PARAM=uniform(LO,HI)",
-        ));
-    }
-    let variations = parse_experiment_montecarlo_variations(&variation_specs)?;
+    // F5: structural package resolution here -- after every flag
+    // shape and `require_empty`, before the schematic is opened --
+    // the same relative point as `simulate` (resolution is
+    // registry/scaffold-only and never needs the loaded circuit).
+    let (devices, _device_package_binding) = selected_structural_device_package(
+        "experiment montecarlo",
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
     // The existing named error for a missing schematic, before the
     // declared-parameter check and any simulation.
     let stored = open_stored_schematic(&path, &schematic_name)?;
@@ -6951,12 +7018,6 @@ fn experiment_montecarlo_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let (devices, _device_package_binding) = selected_structural_device_package(
-        "experiment montecarlo",
-        root,
-        device_package_arg.as_deref(),
-        pdk_registry_arg.as_deref(),
-    )?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Measure one sample, mirroring the per-corner closure of
     // `experiment_corners_command`: the overridden copy, flattened over the
@@ -7873,6 +7934,33 @@ fn experiment_yield_command(
     let spec_text =
         take_option(args, "--spec")?.ok_or_else(|| usage("experiment yield requires --spec"))?;
     let variation_specs = take_all_options(args, "--variation")?;
+    // F4: kind-scalar validation first (before temperature, package,
+    // supply, device-package, and the pss group), matching MCP/GUI.
+    let seed: u64 = seed_text.parse().map_err(|_| {
+        usage(format!(
+            "experiment yield --seed requires an unsigned 64-bit integer, found '{seed_text}'"
+        ))
+    })?;
+    let samples_count: usize = samples_text.parse().map_err(|_| {
+        usage(format!(
+            "experiment yield --samples requires an integer between 1 and \
+             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
+        ))
+    })?;
+    if !(1..=MAX_EXPERIMENT_MONTECARLO_SAMPLES).contains(&samples_count) {
+        return Err(usage(format!(
+            "experiment yield --samples must be between 1 and \
+             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
+        )));
+    }
+    if variation_specs.is_empty() {
+        return Err(usage(
+            "experiment yield requires at least one --variation \
+             PARAM=normal(MU,SIGMA)|PARAM=uniform(LO,HI)",
+        ));
+    }
+    let variations = parse_experiment_montecarlo_variations(&variation_specs)?;
+    let (spec_low, spec_high) = parse_experiment_yield_spec(&spec_text)?;
     // Parsed (and validated) here, before any schematic load or
     // simulation, so an invalid temperature is a named usage error that
     // never starts a run. Absent keeps `temperature_k: None` in the
@@ -7881,7 +7969,7 @@ fn experiment_yield_command(
     let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
     let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
     // Parsed (and validated) here, before any schematic load or
-    // simulation, so an unknown package is a named usage error that
+    // simulation, so an unknown package is the one-line failure that
     // never starts a run. Absent keeps the historical default package
     // (`open_demo_level1`); the selected models are resolved once
     // below and threaded through every measure and persisted re-run.
@@ -7923,31 +8011,16 @@ fn experiment_yield_command(
             "experiment yield requires a non-empty --measure value",
         ));
     }
-    let seed: u64 = seed_text.parse().map_err(|_| {
-        usage(format!(
-            "experiment yield --seed requires an unsigned 64-bit integer, found '{seed_text}'"
-        ))
-    })?;
-    let samples_count: usize = samples_text.parse().map_err(|_| {
-        usage(format!(
-            "experiment yield --samples requires an integer between 1 and \
-             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
-        ))
-    })?;
-    if !(1..=MAX_EXPERIMENT_MONTECARLO_SAMPLES).contains(&samples_count) {
-        return Err(usage(format!(
-            "experiment yield --samples must be between 1 and \
-             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
-        )));
-    }
-    if variation_specs.is_empty() {
-        return Err(usage(
-            "experiment yield requires at least one --variation \
-             PARAM=normal(MU,SIGMA)|PARAM=uniform(LO,HI)",
-        ));
-    }
-    let variations = parse_experiment_montecarlo_variations(&variation_specs)?;
-    let (spec_low, spec_high) = parse_experiment_yield_spec(&spec_text)?;
+    // F5: structural package resolution here -- after every flag
+    // shape and `require_empty`, before the schematic is opened --
+    // the same relative point as `simulate` (resolution is
+    // registry/scaffold-only and never needs the loaded circuit).
+    let (devices, _device_package_binding) = selected_structural_device_package(
+        "experiment yield",
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
     // The existing named error for a missing schematic, before the
     // declared-parameter check and any simulation.
     let stored = open_stored_schematic(&path, &schematic_name)?;
@@ -7994,12 +8067,6 @@ fn experiment_yield_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let (devices, _device_package_binding) = selected_structural_device_package(
-        "experiment yield",
-        root,
-        device_package_arg.as_deref(),
-        pdk_registry_arg.as_deref(),
-    )?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Measure one sample, mirroring the per-sample closure of
     // `experiment_montecarlo_command`: the overridden copy, flattened over
@@ -8930,57 +8997,8 @@ fn experiment_optimize_command(
     let max_iterations_text = take_option(args, "--max-iterations")?;
     let tolerance_text = take_option(args, "--tolerance")?;
     let param_specs = take_all_options(args, "--param")?;
-    // Parsed (and validated) here, before any schematic load or
-    // simulation, so an invalid temperature is a named usage error that
-    // never starts a run. Absent keeps `temperature_k: None` in the
-    // measure runs below, exactly as before.
-    let temperature = optional_temperature(args)?;
-    let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
-    let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
-    // Parsed (and validated) here, before any schematic load or
-    // simulation, so an unknown package is a named usage error that
-    // never starts a run. Absent keeps the historical default package
-    // (`open_demo_level1`); the selected models are resolved once
-    // below and threaded through every objective evaluation and the
-    // persisted re-run.
-    let package = optional_model_package(args)?;
-    // Parsed (and validated) here, before any schematic load or
-    // simulation, so an unpaired, empty-source, or non-finite-volts
-    // supply override is a named usage error that never starts a run.
-    // Absent keeps the absent pair (`None`, carried volts 0.0) in every
-    // objective evaluation below, exactly as before.
-    let supply = optional_supply(args, "experiment optimize")?;
-    // Parsed here, before any schematic load or simulation, so a
-    // registry without a device package is the named usage error
-    // mirroring `simulate`; the selection itself is resolved once
-    // below through `selected_structural_device_package`. Absent
-    // keeps the shared default scaffold byte-identically.
-    let device_package_arg = take_option(args, "--device-package")?;
-    let pdk_registry_arg = take_option(args, "--pdk-registry")?;
-    if pdk_registry_arg.is_some() && device_package_arg.is_none() {
-        return Err(usage(
-            "experiment optimize --pdk-registry requires --device-package",
-        ));
-    }
-    // Parsed (and validated) here -- after the supply and device-package
-    // options above, before `--persist` -- so an unpaired, unparseable,
-    // non-finite, or non-positive PSS pair is a named usage error that
-    // never starts a run. Absent keeps the legacy operating-point measure
-    // exactly (`Analysis::Op` in every run below).
-    let pss = optional_pss(args, "experiment optimize")?;
-    let analysis = experiment_measure_analysis(pss.clone(), &measure);
-    let persist = take_flag(args, "--persist");
-    require_empty(args)?;
-    if schematic_name.is_empty() {
-        return Err(usage(
-            "experiment optimize requires a non-empty --schematic value",
-        ));
-    }
-    if measure.is_empty() {
-        return Err(usage(
-            "experiment optimize requires a non-empty --measure value",
-        ));
-    }
+    // F4: kind-scalar validation first (before temperature, package,
+    // supply, device-package, and the pss group), matching MCP/GUI.
     let target: f64 = target_text.parse().map_err(|_| {
         usage(format!(
             "experiment optimize --target requires a finite number, found '{target_text}'"
@@ -9038,6 +9056,67 @@ fn experiment_optimize_command(
         normalized: initial,
         actual_bounds,
     } = parse_experiment_optimize_parameters(&param_specs)?;
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an invalid temperature is a named usage error that
+    // never starts a run. Absent keeps `temperature_k: None` in the
+    // measure runs below, exactly as before.
+    let temperature = optional_temperature(args)?;
+    let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
+    let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an unknown package is the one-line failure that
+    // never starts a run. Absent keeps the historical default package
+    // (`open_demo_level1`); the selected models are resolved once
+    // below and threaded through every objective evaluation and the
+    // persisted re-run.
+    let package = optional_model_package(args)?;
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an unpaired, empty-source, or non-finite-volts
+    // supply override is a named usage error that never starts a run.
+    // Absent keeps the absent pair (`None`, carried volts 0.0) in every
+    // objective evaluation below, exactly as before.
+    let supply = optional_supply(args, "experiment optimize")?;
+    // Parsed here, before any schematic load or simulation, so a
+    // registry without a device package is the named usage error
+    // mirroring `simulate`; the selection itself is resolved once
+    // below through `selected_structural_device_package`. Absent
+    // keeps the shared default scaffold byte-identically.
+    let device_package_arg = take_option(args, "--device-package")?;
+    let pdk_registry_arg = take_option(args, "--pdk-registry")?;
+    if pdk_registry_arg.is_some() && device_package_arg.is_none() {
+        return Err(usage(
+            "experiment optimize --pdk-registry requires --device-package",
+        ));
+    }
+    // Parsed (and validated) here -- after the supply and device-package
+    // options above, before `--persist` -- so an unpaired, unparseable,
+    // non-finite, or non-positive PSS pair is a named usage error that
+    // never starts a run. Absent keeps the legacy operating-point measure
+    // exactly (`Analysis::Op` in every run below).
+    let pss = optional_pss(args, "experiment optimize")?;
+    let analysis = experiment_measure_analysis(pss.clone(), &measure);
+    let persist = take_flag(args, "--persist");
+    require_empty(args)?;
+    if schematic_name.is_empty() {
+        return Err(usage(
+            "experiment optimize requires a non-empty --schematic value",
+        ));
+    }
+    if measure.is_empty() {
+        return Err(usage(
+            "experiment optimize requires a non-empty --measure value",
+        ));
+    }
+    // F5: structural package resolution here -- after every flag
+    // shape and `require_empty`, before the schematic is opened --
+    // the same relative point as `simulate` (resolution is
+    // registry/scaffold-only and never needs the loaded circuit).
+    let (devices, _device_package_binding) = selected_structural_device_package(
+        "experiment optimize",
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
     // The existing named error for a missing schematic, before the
     // declared-parameter check and any simulation.
     let stored = open_stored_schematic(&path, &schematic_name)?;
@@ -9079,12 +9158,6 @@ fn experiment_optimize_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let (devices, _device_package_binding) = selected_structural_device_package(
-        "experiment optimize",
-        root,
-        device_package_arg.as_deref(),
-        pdk_registry_arg.as_deref(),
-    )?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // The measure: override every optimized parameter on an in-memory
     // copy, flatten over the project library with the named schematic
@@ -10039,6 +10112,46 @@ fn experiment_sensitivity_command(
         .ok_or_else(|| usage("experiment sensitivity requires --measure"))?;
     let step_scale_text = take_option(args, "--step-scale")?;
     let param_names = take_all_options(args, "--param")?;
+    // F4: kind-scalar validation first (before temperature, package,
+    // supply, device-package, and the pss group), matching MCP/GUI.
+    let step_scale = match &step_scale_text {
+        Some(text) => {
+            let value: f64 = text.parse().map_err(|_| {
+                usage(format!(
+                    "experiment sensitivity --step-scale requires a positive finite number, \
+                     found '{text}'"
+                ))
+            })?;
+            if !value.is_finite() || value <= 0.0 {
+                return Err(usage(format!(
+                    "experiment sensitivity --step-scale requires a positive finite number, \
+                     found '{text}'"
+                )));
+            }
+            value
+        }
+        None => 1.0,
+    };
+    if param_names.is_empty() {
+        return Err(usage(
+            "experiment sensitivity requires at least one --param PARAM",
+        ));
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(param_names.len());
+    for parameter in &param_names {
+        if parameter.is_empty() {
+            return Err(usage(
+                "experiment sensitivity requires a non-empty --param value",
+            ));
+        }
+        if seen.contains(&parameter.as_str()) {
+            return Err(usage(format!(
+                "duplicate --param '{parameter}'; \
+                 each parameter may be measured only once"
+            )));
+        }
+        seen.push(parameter.as_str());
+    }
     // Parsed (and validated) here, before any schematic load or
     // simulation, so an invalid temperature is a named usage error that
     // never starts a run. Absent keeps `temperature_k: None` in the
@@ -10047,7 +10160,7 @@ fn experiment_sensitivity_command(
     let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
     let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
     // Parsed (and validated) here, before any schematic load or
-    // simulation, so an unknown package is a named usage error that
+    // simulation, so an unknown package is the one-line failure that
     // never starts a run. Absent keeps the historical default package
     // (`open_demo_level1`); the selected models are resolved once
     // below and threaded through every evaluation and the persisted
@@ -10090,44 +10203,16 @@ fn experiment_sensitivity_command(
             "experiment sensitivity requires a non-empty --measure value",
         ));
     }
-    let step_scale = match &step_scale_text {
-        Some(text) => {
-            let value: f64 = text.parse().map_err(|_| {
-                usage(format!(
-                    "experiment sensitivity --step-scale requires a positive finite number, \
-                     found '{text}'"
-                ))
-            })?;
-            if !value.is_finite() || value <= 0.0 {
-                return Err(usage(format!(
-                    "experiment sensitivity --step-scale requires a positive finite number, \
-                     found '{text}'"
-                )));
-            }
-            value
-        }
-        None => 1.0,
-    };
-    if param_names.is_empty() {
-        return Err(usage(
-            "experiment sensitivity requires at least one --param PARAM",
-        ));
-    }
-    let mut seen: Vec<&str> = Vec::with_capacity(param_names.len());
-    for parameter in &param_names {
-        if parameter.is_empty() {
-            return Err(usage(
-                "experiment sensitivity requires a non-empty --param value",
-            ));
-        }
-        if seen.contains(&parameter.as_str()) {
-            return Err(usage(format!(
-                "duplicate --param '{parameter}'; \
-                 each parameter may be measured only once"
-            )));
-        }
-        seen.push(parameter.as_str());
-    }
+    // F5: structural package resolution here -- after every flag
+    // shape and `require_empty`, before the schematic is opened --
+    // the same relative point as `simulate` (resolution is
+    // registry/scaffold-only and never needs the loaded circuit).
+    let (devices, _device_package_binding) = selected_structural_device_package(
+        "experiment sensitivity",
+        root,
+        device_package_arg.as_deref(),
+        pdk_registry_arg.as_deref(),
+    )?;
     // The existing named error for a missing schematic, before the
     // declared-parameter check and any simulation.
     let stored = open_stored_schematic(&path, &schematic_name)?;
@@ -10183,12 +10268,6 @@ fn experiment_sensitivity_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let (devices, _device_package_binding) = selected_structural_device_package(
-        "experiment sensitivity",
-        root,
-        device_package_arg.as_deref(),
-        pdk_registry_arg.as_deref(),
-    )?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Measure one evaluation, mirroring the per-corner closure of
     // `experiment_corners_command`: the overridden copy, flattened over
@@ -10630,6 +10709,37 @@ fn experiment_delete_command(
 fn experiment_push_arg(argv: &mut Vec<String>, flag: &str, value: String) {
     argv.push(flag.to_string());
     argv.push(value);
+}
+
+/// F7: validates one synthesized argv before it re-enters a direct
+/// arm: every emitted pair's value must be consumable by
+/// `take_option`, which refuses a value beginning with `--`. A
+/// stored value or name beginning with `--` (a corner value, a
+/// schematic/measure/param/source/device name, ...) therefore
+/// cannot round-trip, and synthesis refuses it by name -- the flag
+/// and the offending value -- instead of letting the direct arm
+/// report the confusing "`--values` requires a value". Emitted
+/// argv is flag/value pairs plus the valueless `--persist`.
+fn validate_synthesis_argv(argv: &[String]) -> Result<(), String> {
+    let mut index = 0;
+    while index < argv.len() {
+        let flag = &argv[index];
+        if flag == "--persist" {
+            index += 1;
+            continue;
+        }
+        let Some(value) = argv.get(index + 1) else {
+            return Err(format!("synthesized flag '{flag}' has no value"));
+        };
+        if value.starts_with("--") {
+            return Err(format!(
+                "stored value '{value}' for '{flag}' cannot round-trip: \
+                 values beginning with '--' cannot be given as the value of '{flag}'"
+            ));
+        }
+        index += 2;
+    }
+    Ok(())
 }
 
 /// One montecarlo/yield variation entry as a `--variation` argv value:
@@ -12725,6 +12835,12 @@ fn experiment_setup_argv(
                         "'values[{index}]' must not contain ','; corner values are joined with ',' for --values"
                     )));
                 }
+                if text.starts_with("--") {
+                    return Err(invalid(format!(
+                        "stored value '{text}' for '--values' cannot round-trip: \
+                         values beginning with '--' cannot be given as the value of '--values'"
+                    )));
+                }
                 texts.push(text.to_string());
             }
             experiment_push_arg(&mut argv, "--schematic", schematic()?);
@@ -13434,6 +13550,7 @@ fn experiment_setup_argv(
             )));
         }
     }
+    validate_synthesis_argv(&argv).map_err(invalid)?;
     Ok(argv)
 }
 
@@ -14809,6 +14926,14 @@ fn overridden_flattened(
 
 /// Resolves an independent source by netlisted or schematic instance name and
 /// returns `(netlisted name, positive-node name)`.
+/// Matching, in one pool: the exact bound name, the schematic instance
+/// path (the bound name minus its designator prefix), and -- mirroring
+/// the MCP `bound_source_match` suffix rule -- a unique
+/// `_<requested>`/`/<requested>` suffix (equivalently the suffix after
+/// the last `_` or `/` equals the requested leaf name, so a nested
+/// `V1` resolves to `V_X1/V1`). Several matches stay the named
+/// ambiguous error below (stricter than the MCP experiment helper's
+/// verbatim pass-through, kept deliberately here).
 fn resolve_independent_source(
     circuit: &icstudio_spice::Circuit,
     requested: &str,
@@ -14825,7 +14950,10 @@ fn resolve_independent_source(
         };
         available.push(name.clone());
         let instance = name.split_once('_').map_or(name.as_str(), |(_, rest)| rest);
-        if name == requested || instance == requested {
+        let suffix_match = name == &format!("V_{requested}")
+            || name.ends_with(&format!("_{requested}"))
+            || name.ends_with(&format!("/{requested}"));
+        if name == requested || instance == requested || suffix_match {
             matches.push((name.clone(), positive));
         }
     }
@@ -14854,7 +14982,9 @@ fn resolve_independent_source(
 ///
 /// Mirrors [`resolve_independent_source`]'s acceptance for
 /// `simulate --source`: an exact flattened (netlisted) name wins, else
-/// the schematic instance path -- the flattened
+/// a unique instance-path or MCP-rule leaf-suffix match (the suffix
+/// after the last `_` or `/`, so leaf `V1` resolves to `V_X1/V1`),
+/// else the schematic instance path -- the flattened
 /// `{designator}_{path}` name minus its designator prefix, so `VDD`
 /// resolves to `V_VDD` and a hierarchical `X1/VDD` to `V_X1/VDD` --
 /// resolves when it matches exactly one flattened instance. An
@@ -14870,10 +15000,18 @@ fn resolve_supply_source(
     if top_circuit.instances().contains_key(requested) {
         return Ok(requested.to_string());
     }
+    let prefixed = format!("V_{requested}");
+    let suffix_underscore = format!("_{requested}");
+    let suffix_slash = format!("/{requested}");
     let matches: Vec<String> = top_circuit
         .instances()
         .keys()
-        .filter(|name| name.split_once('_').map_or(name.as_str(), |(_, rest)| rest) == requested)
+        .filter(|name| {
+            *name == &prefixed
+                || name.ends_with(&suffix_underscore)
+                || name.ends_with(&suffix_slash)
+                || name.split_once('_').map_or(name.as_str(), |(_, rest)| rest) == requested
+        })
         .cloned()
         .collect();
     match matches.as_slice() {
@@ -15140,13 +15278,14 @@ fn tapeout_command(
         "verify" => {
             let summary = tapeout::verify_design(&path, &design).map_err(CliError::Failure)?;
             writeln!(out, "{}", summary.to_json())?;
+            // F9: the summary JSON on stdout carries the outcome
+            // (ready flag + reasons), exactly like `experiment
+            // check`: a not-ready package is a silent `Status(1)`
+            // with no stderr failure line.
             if summary.ready {
                 Ok(())
             } else {
-                Err(CliError::Failure(format!(
-                    "tapeout package '{design}' is not ready: {}",
-                    summary.reasons.join("; ")
-                )))
+                Err(CliError::Status(1))
             }
         }
         other => Err(usage(format!("unknown tapeout command '{other}'"))),
@@ -22146,12 +22285,18 @@ fn required_number(args: &mut Vec<String>, name: &str) -> Result<f64, CliError> 
     Ok(value)
 }
 
-/// A finite, strictly positive numeric option value (PSS/PSS-AUTO
-/// `--period` / `--time-step`): the `required_number` wording for a
-/// missing, unparseable, or non-finite value, plus a named usage error
-/// echoing the input for a zero or negative one -- all before any
-/// schematic is loaded or run starts.
-fn required_positive_number(args: &mut Vec<String>, name: &str) -> Result<f64, CliError> {
+/// A finite, strictly positive numeric option value: the
+/// `required_number` wording for a missing, unparseable, or
+/// non-finite value, plus a named usage error echoing the input for
+/// a zero or negative one -- all before any schematic is loaded or
+/// run starts. `unit` (`seconds`, `hertz`, or `volts`) names the
+/// value's unit in that error, so a frequency or voltage flag never
+/// reports "(seconds)".
+fn required_positive_number(
+    args: &mut Vec<String>,
+    name: &str,
+    unit: &str,
+) -> Result<f64, CliError> {
     let text =
         take_option(args, name)?.ok_or_else(|| usage(format!("simulate requires {name}")))?;
     let value = text
@@ -22164,7 +22309,7 @@ fn required_positive_number(args: &mut Vec<String>, name: &str) -> Result<f64, C
     }
     if value <= 0.0 {
         return Err(usage(format!(
-            "{name} must be finite and positive (seconds), found '{text}'"
+            "{name} must be finite and positive ({unit}), found '{text}'"
         )));
     }
     Ok(value)
@@ -22501,12 +22646,59 @@ fn random_object_id() -> ObjectId {
     ObjectId::new(high.finish(), low.finish())
 }
 
+/// Converts raw OS arguments (program name already skipped) to the
+/// `String` argv [`run`] consumes. A non-UTF8 argument is a named
+/// usage error naming its 1-based position among the user arguments
+/// with a lossy preview of the bytes -- never the `std::env::args`
+/// panic (exit 101) it used to trigger. Limitation (documented):
+/// threading `OsString` paths through the whole command surface is
+/// out of scope, so a non-UTF8 path argument is refused here rather
+/// than carried as a `PathBuf`.
+fn arguments_from_os(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Vec<String>, CliError> {
+    args.into_iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            arg.into_string().map_err(|os| {
+                usage(format!(
+                    "argument {} is not valid UTF-8: '{}'",
+                    index + 1,
+                    os.to_string_lossy()
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Runs one command from raw OS arguments: converts via
+/// [`arguments_from_os`] (a non-UTF8 argument is the usage error
+/// above, rendered exactly as [`run`] renders usage errors and
+/// exiting 1), then delegates to [`run`].
+fn run_os(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    match arguments_from_os(args) {
+        Ok(arguments) => run(&arguments, out, err),
+        Err(CliError::Usage(message)) => {
+            let _ = write!(err, "icstudio: {message}\n\n{USAGE}\n");
+            1
+        }
+        Err(CliError::Failure(message)) => {
+            let _ = writeln!(err, "icstudio: {message}");
+            1
+        }
+        Err(CliError::Status(code)) => code,
+    }
+}
+
 /// Convenience entry point mirroring `IcStudioCli.main`.
 pub fn main_entry() -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
-    let status = run(&args, &mut out, &mut err);
+    let status = run_os(std::env::args_os().skip(1), &mut out, &mut err);
     std::process::ExitCode::from(status as u8)
 }
 
@@ -22534,6 +22726,636 @@ mod tests {
         assert_eq!(status, 0);
         assert_eq!(out, format!("{USAGE}\n"));
         assert!(err.is_empty());
+    }
+
+    #[test]
+    fn help_aliases_print_usage_and_extra_args_are_a_usage_error() {
+        for alias in ["--help", "-h"] {
+            let (status, out, err) = run_capture(&[alias]);
+            assert_eq!(status, 0, "{alias}");
+            assert_eq!(out, format!("{USAGE}\n"), "{alias}");
+            assert!(err.is_empty(), "{alias}");
+        }
+        let (status, out, err) = run_capture(&["help", "garbage"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: unexpected arguments: garbage\n\n"),
+            "{err}"
+        );
+        assert!(err.contains("Usage: icstudio"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_argument_is_a_named_usage_error_not_a_panic() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let error =
+            arguments_from_os([OsString::from("help"), OsString::from_vec(vec![0x66, 0xFF])])
+                .unwrap_err();
+        match error {
+            CliError::Usage(message) => {
+                assert!(message.contains("argument 2"), "{message}");
+                assert!(message.contains("is not valid UTF-8"), "{message}");
+                assert!(message.contains('f'), "{message}");
+            }
+            other => panic!("expected a usage error, got {other:?}"),
+        }
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let status = run_os([OsString::from_vec(vec![0xFF])], &mut out, &mut err);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(
+            err_text.starts_with("icstudio: argument 1 is not valid UTF-8:"),
+            "{err_text}"
+        );
+        assert!(err_text.contains("Usage: icstudio"), "{err_text}");
+    }
+
+    #[test]
+    fn simulate_usage_shapes_win_over_source_resolution() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // pac + bogus source + --adaptive: the adaptive guard wins
+        // over the source load/resolution failure (F1).
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "divider",
+            "--analysis",
+            "pac",
+            "--period",
+            "0.001",
+            "--harmonics",
+            "2",
+            "--start-frequency",
+            "100",
+            "--stop-frequency",
+            "200",
+            "--points",
+            "2",
+            "--input-source",
+            "BOGUS",
+            "--adaptive",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("adaptive is only supported for tran analysis"),
+            "{err}"
+        );
+        assert!(!err.contains("unknown independent source"), "{err}");
+
+        // noise + bogus source + no frequencies: the missing
+        // frequency shape wins (F1, the noise-arm reorder).
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "divider",
+            "--analysis",
+            "noise",
+            "--input-source",
+            "BOGUS",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("simulate requires --start-frequency"), "{err}");
+        assert!(!err.contains("unknown independent source"), "{err}");
+
+        // dc + bogus source + an unexpected argument: require_empty
+        // wins over source resolution (F1).
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "divider",
+            "--analysis",
+            "dc",
+            "--source",
+            "BOGUS",
+            "--start",
+            "0",
+            "--stop",
+            "1",
+            "--step",
+            "1",
+            "--bogus-extra",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unexpected arguments: --bogus-extra"), "{err}");
+        assert!(!err.contains("unknown independent source"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn required_positive_number_names_hertz_and_volts() {
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            "missing-project",
+            "--schematic",
+            "divider",
+            "--analysis",
+            "pac",
+            "--period",
+            "0.001",
+            "--harmonics",
+            "2",
+            "--start-frequency",
+            "0",
+            "--stop-frequency",
+            "100",
+            "--points",
+            "2",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("--start-frequency must be finite and positive (hertz), found '0'"),
+            "{err}"
+        );
+
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "corners",
+            "--path",
+            "missing-project",
+            "--schematic",
+            "divider",
+            "--param",
+            "rval",
+            "--values",
+            "1k",
+            "--measure",
+            "out",
+            "--dc-source",
+            "V1",
+            "--dc-start",
+            "0",
+            "--dc-stop",
+            "1",
+            "--dc-step",
+            "0",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("--dc-step must be finite and positive (volts), found '0'"),
+            "{err}"
+        );
+    }
+
+    /// A project whose `nesttop` schematic instantiates `subsrc` once
+    /// (`X1`, holding the leaf source `V1`) and whose `nesttop2`
+    /// instantiates it twice (`X1`/`X2`). Flattened, the leaf source
+    /// binds as `V_X1/V1` (resp. plus `V_X2/V1`).
+    fn nested_source_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-nested-source-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "nested-source-demo",
+            icstudio_project::ObjectId::new(0x4444_5555_6666_7777, 0x8888_9999_aaaa_bbbb),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let sub = Schematic::new("subsrc")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &sub).expect("save sub schematic");
+        let top = Schematic::new("nesttop")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(Instance::subcircuit("X1", "subsrc", nets(&["in", "out"])).unwrap())
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "1k").unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &top).expect("save top schematic");
+        let top2 = Schematic::new("nesttop2")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(Instance::subcircuit("X1", "subsrc", nets(&["in", "out"])).unwrap())
+            .unwrap()
+            .with_instance(Instance::subcircuit("X2", "subsrc", nets(&["in", "out"])).unwrap())
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "1k").unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &top2).expect("save second top schematic");
+        directory
+    }
+
+    #[test]
+    fn nested_leaf_source_resolves_by_unique_suffix_like_the_flattened_name() {
+        let root = nested_source_project();
+        let path = root.to_string_lossy().to_string();
+        let run_id = |schematic: &str, source: &str| {
+            let (status, out, err) = run_capture(&[
+                "simulate",
+                "--path",
+                &path,
+                "--schematic",
+                schematic,
+                "--analysis",
+                "dc",
+                "--source",
+                source,
+                "--start",
+                "0",
+                "--stop",
+                "2",
+                "--step",
+                "1",
+            ]);
+            assert_eq!(status, 0, "{source}: {err}");
+            summary(&out)
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .expect("run id")
+                .to_string()
+        };
+        let flattened = run_id("nesttop", "V_X1/V1");
+        assert_eq!(run_id("nesttop", "V1"), flattened);
+        assert_eq!(run_id("nesttop", "X1/V1"), flattened);
+
+        // Two leaf candidates: the typed leaf is the named
+        // ambiguous error with the matches list (F2).
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "nesttop2",
+            "--analysis",
+            "dc",
+            "--source",
+            "V1",
+            "--start",
+            "0",
+            "--stop",
+            "2",
+            "--step",
+            "1",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("ambiguous independent source 'V1'"), "{err}");
+        assert!(err.contains("X1/V1"), "{err}");
+        assert!(err.contains("X2/V1"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn supply_source_resolution_matches_the_unique_leaf_suffix() {
+        let netlist = parse_netlist_text(
+            "title\n.subckt top in out 0\nV_X1/V1 in 0 1\nR1 in out 1k\n.ends\n",
+        )
+        .unwrap();
+        let top = netlist.circuits().get(netlist.top()).unwrap();
+        let bound = top
+            .instances()
+            .keys()
+            .find(|name| name.to_ascii_lowercase().starts_with('v'))
+            .expect("bound source key")
+            .clone();
+        let leaf = bound
+            .rsplit(['_', '/'])
+            .next()
+            .expect("leaf suffix")
+            .to_string();
+        assert_eq!(resolve_supply_source(top, &leaf).unwrap(), bound);
+        assert_eq!(
+            resolve_supply_source(top, &bound).unwrap(),
+            bound,
+            "exact bound name wins verbatim"
+        );
+        assert_eq!(
+            resolve_supply_source(top, "NOPE_LEAF_XYZ").unwrap(),
+            "NOPE_LEAF_XYZ",
+            "unmatched names pass through verbatim"
+        );
+
+        let netlist = parse_netlist_text(
+            "title\n.subckt top in out 0\nV_X1/V1 in 0 1\nV_X2/V1 in 0 1\nR1 in out 1k\n.ends\n",
+        )
+        .unwrap();
+        let top2 = netlist.circuits().get(netlist.top()).unwrap();
+        let error = resolve_supply_source(top2, &leaf).unwrap_err();
+        assert!(
+            error.contains(&format!("ambiguous supply source '{leaf}'")),
+            "{error}"
+        );
+        assert!(
+            top2.instances()
+                .keys()
+                .filter(|key| key.to_ascii_lowercase().starts_with('v'))
+                .all(|key| error.contains(key.as_str())),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn experiment_kind_scalars_validate_before_temperature() {
+        let cases: Vec<(Vec<&str>, &str)> = vec![
+            (
+                vec![
+                    "experiment",
+                    "montecarlo",
+                    "--path",
+                    "missing-project",
+                    "--schematic",
+                    "s",
+                    "--measure",
+                    "out",
+                    "--seed",
+                    "abc",
+                    "--samples",
+                    "2",
+                    "--variation",
+                    "rval=uniform(1,2)",
+                    "--temperature-celsius",
+                    "abc",
+                ],
+                "--seed requires",
+            ),
+            (
+                vec![
+                    "experiment",
+                    "yield",
+                    "--path",
+                    "missing-project",
+                    "--schematic",
+                    "s",
+                    "--measure",
+                    "out",
+                    "--seed",
+                    "abc",
+                    "--samples",
+                    "2",
+                    "--variation",
+                    "rval=uniform(1,2)",
+                    "--spec",
+                    "0:1",
+                    "--temperature-celsius",
+                    "abc",
+                ],
+                "--seed requires",
+            ),
+            (
+                vec![
+                    "experiment",
+                    "optimize",
+                    "--path",
+                    "missing-project",
+                    "--schematic",
+                    "s",
+                    "--measure",
+                    "out",
+                    "--target",
+                    "abc",
+                    "--param",
+                    "rval=1:2",
+                    "--temperature-celsius",
+                    "abc",
+                ],
+                "--target requires",
+            ),
+            (
+                vec![
+                    "experiment",
+                    "sensitivity",
+                    "--path",
+                    "missing-project",
+                    "--schematic",
+                    "s",
+                    "--measure",
+                    "out",
+                    "--param",
+                    "rval",
+                    "--step-scale",
+                    "abc",
+                    "--temperature-celsius",
+                    "abc",
+                ],
+                "--step-scale requires",
+            ),
+            (
+                vec![
+                    "experiment",
+                    "corners",
+                    "--path",
+                    "missing-project",
+                    "--schematic",
+                    "s",
+                    "--param",
+                    "rval",
+                    "--values",
+                    "1k,,2k",
+                    "--measure",
+                    "out",
+                    "--temperature-celsius",
+                    "abc",
+                ],
+                "invalid --values",
+            ),
+        ];
+        for (arguments, needle) in cases {
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{arguments:?}");
+            assert!(out.is_empty(), "{arguments:?}");
+            assert!(err.contains(needle), "{arguments:?}: {err}");
+            assert!(
+                !err.contains("--temperature-celsius requires"),
+                "{arguments:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn experiment_unknown_model_package_is_a_one_line_failure() {
+        for arguments in [
+            vec![
+                "experiment",
+                "corners",
+                "--path",
+                "missing-project",
+                "--schematic",
+                "s",
+                "--param",
+                "rval",
+                "--values",
+                "1k",
+                "--measure",
+                "out",
+                "--package",
+                "bogus",
+            ],
+            vec![
+                "experiment",
+                "montecarlo",
+                "--path",
+                "missing-project",
+                "--schematic",
+                "s",
+                "--measure",
+                "out",
+                "--seed",
+                "42",
+                "--samples",
+                "2",
+                "--variation",
+                "rval=uniform(1,2)",
+                "--package",
+                "bogus",
+            ],
+        ] {
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{arguments:?}");
+            assert!(out.is_empty(), "{arguments:?}");
+            assert_eq!(
+                err,
+                "icstudio: unknown model package 'bogus'; \
+                 expected 'open_demo_level1' or 'open_demo_bsim4'\n",
+                "{arguments:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn experiment_structural_pack_resolves_before_schematic_open() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        // An undeclared parameter and a bogus device package: the
+        // pack resolution (F5, as on `simulate`) wins over the
+        // declared-parameter check that needs the opened schematic.
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "corners",
+            "--path",
+            &path,
+            "--schematic",
+            "divider",
+            "--param",
+            "NOPE",
+            "--values",
+            "1k",
+            "--measure",
+            "out",
+            "--device-package",
+            "boguspack",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            "icstudio: unknown device package 'boguspack'; \
+             expected 'sky130_style' or 'gf180_style'\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn synthesis_refuses_dashdash_values_by_flag_and_value() {
+        let root = simulate_param_project();
+        let spec = |kind: &str, text: &str| StoredExperiment {
+            name: "dash-setup".to_string(),
+            kind: kind.to_string(),
+            spec: icstudio_platform::json::parse(text).expect("spec JSON"),
+            document: icstudio_platform::json::parse(text).expect("spec JSON"),
+        };
+        let failure = |error: CliError| match error {
+            CliError::Failure(message) => message,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        for (kind, text, flag, value) in [
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["--bogus"],"measure":"out"}"#,
+                "--values",
+                "--bogus",
+            ),
+            (
+                "corners",
+                r#"{"schematic":"--bogus","param":"rval","values":["1k"],"measure":"out"}"#,
+                "--schematic",
+                "--bogus",
+            ),
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"--bogus"}"#,
+                "--measure",
+                "--bogus",
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["--bogus"]}"#,
+                "--param",
+                "--bogus",
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"--bogus","uniform":{"low":1,"high":2}}]}"#,
+                "--variation",
+                "--bogus=uniform(1,2)",
+            ),
+        ] {
+            let message =
+                failure(experiment_setup_argv(&root, "dash-setup", &spec(kind, text)).unwrap_err());
+            assert!(
+                message.contains("cannot round-trip"),
+                "{kind} {text}: {message}"
+            );
+            assert!(message.contains(flag), "{kind} {text}: {message}");
+            assert!(message.contains(value), "{kind} {text}: {message}");
+            assert!(
+                !message.contains("requires a value';"),
+                "{kind} {text}: {message}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -22586,6 +23408,10 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
+            "--param NAME=VALUE: schematic only; cannot be used with --netlist",
+            "tapeout.package --path PATH --design NAME",
+            "tapeout.verify --path PATH --design NAME",
+            "--help|-h",
             "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]] [--persist]",
             "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]]",
             "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-steps N] [--pnoise-input-source NAME] [--pnoise-conversion-sideband K]]",
@@ -22652,6 +23478,7 @@ mod tests {
             "technology update --path PATH --name NAME --input FILE --expected-revision N",
             "technology attached --path PATH",
             "technology attach --path PATH --name NAME",
+            "technology attach --path PATH NAME",
             "technology detach --path PATH",
             "technology canonicalize --path PATH --name NAME [--force]",
             "pdk symbols --path PATH [--pdk-registry DIR --pack NAME]",
@@ -31524,9 +32351,10 @@ mod tests {
     }
 
     /// Runs `base` with each invalid `--package` value and with the flag
-    /// missing its value, asserting the named usage errors echo the spice
-    /// wording and that nothing was measured, persisted, or recorded in
-    /// `root` (whose only runs are these invalid ones).
+    /// missing its value, asserting an unknown package is the one-line
+    /// failure `simulate` reports (F9), a valueless `--package` stays
+    /// the usage error, and that nothing was measured, persisted, or
+    /// recorded in `root` (whose only runs are these invalid ones).
     fn assert_invalid_package_is_usage_error(root: &Path, base: &[&str]) {
         for value in ["open_demo_bsim5", ""] {
             let mut arguments: Vec<&str> = base.to_vec();
@@ -31534,13 +32362,14 @@ mod tests {
             let (status, out, err) = run_capture(&arguments);
             assert_eq!(status, 1, "{value}");
             assert!(out.is_empty(), "{value}");
-            assert!(
-                err.contains(&format!(
-                    "unknown model package '{value}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
-                )),
-                "{value}: {err}"
+            assert_eq!(
+                err,
+                format!(
+                    "icstudio: unknown model package '{value}'; expected 'open_demo_level1' \
+                     or 'open_demo_bsim4'\n"
+                ),
+                "{value}"
             );
-            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
         }
 
         let mut arguments: Vec<&str> = base.to_vec();
@@ -39487,12 +40316,15 @@ mod tests {
             assert!(error.contains("HB"), "{error}");
         }
 
-        // The sine-only scope rejection (an HB period that is not the
-        // source period) surfaces per-corner the same way: the core
-        // names the offending source and the 1/period mismatch.
+        // The sine-only scope rejection (an HB period incommensurate
+        // with the source: f*T = 1.5 here) surfaces per-corner the
+        // same way: the core names the offending source and the
+        // commensurate requirement. (An integer multiple such as
+        // T = 2e-3 is commensurate block k_s=2 since the bounded
+        // multi-tone HB slice and is accepted by design.)
         let mut wrong_period_args =
             experiment_corners_args(&path, "rcsine", "rval", "1k,2k", "out");
-        wrong_period_args.extend(["--hb-period", "2e-3", "--hb-harmonics", "5"]);
+        wrong_period_args.extend(["--hb-period", "1.5e-3", "--hb-harmonics", "5"]);
         let (status, wrong_out, err) = run_capture(&wrong_period_args);
         assert_eq!(status, 0, "{err}");
         let wrong_parsed = summary(&wrong_out);
@@ -39511,7 +40343,7 @@ mod tests {
                 .and_then(|value| value.as_str())
                 .expect("corner error");
             assert!(
-                error.contains("HB sine source") && error.contains("does not match 1/period"),
+                error.contains("HB sine source") && error.contains("not commensurate"),
                 "{error}"
             );
         }
@@ -39541,7 +40373,7 @@ mod tests {
         let values_2k = vec!["1k".to_string(), "2k".to_string()];
         let wrong_legacy =
             experiment_history_corners_descriptor("rcsine", "rval", &values_2k, "out");
-        let wrong_hb_desc = extended_hb_descriptor(&wrong_legacy, &json_number(2e-3), "5");
+        let wrong_hb_desc = extended_hb_descriptor(&wrong_legacy, &json_number(1.5e-3), "5");
         assert_history_hashes(
             &root,
             &[
@@ -42078,7 +42910,7 @@ mod tests {
                     "--dc-step",
                     "0",
                 ],
-                "--dc-step must be finite and positive (seconds), found '0'",
+                "--dc-step must be finite and positive (volts), found '0'",
                 "mutually exclusive",
             ),
             (
@@ -42093,7 +42925,7 @@ mod tests {
                     "--dc-step",
                     "-1",
                 ],
-                "--dc-step must be finite and positive (seconds), found '-1'",
+                "--dc-step must be finite and positive (volts), found '-1'",
                 "mutually exclusive",
             ),
             (
@@ -42326,7 +43158,7 @@ mod tests {
                     "--tran-step",
                     "0.000005",
                 ],
-                "--dc-step must be finite and positive (seconds), found '0'",
+                "--dc-step must be finite and positive (volts), found '0'",
                 "mutually exclusive",
             ),
             (
@@ -42591,7 +43423,7 @@ mod tests {
                     "--ac-freq",
                     freq_text.as_str(),
                 ],
-                "--dc-step must be finite and positive (seconds), found '0'",
+                "--dc-step must be finite and positive (volts), found '0'",
                 "mutually exclusive",
             ),
             (
@@ -42610,13 +43442,13 @@ mod tests {
             (
                 "(g) ac freq zero: value error",
                 vec!["--ac-freq", "0"],
-                "--ac-freq must be finite and positive (seconds), found '0'",
+                "--ac-freq must be finite and positive (hertz), found '0'",
                 "mutually exclusive",
             ),
             (
                 "(g) ac freq negative: value error",
                 vec!["--ac-freq", "-1"],
-                "--ac-freq must be finite and positive (seconds), found '-1'",
+                "--ac-freq must be finite and positive (hertz), found '-1'",
                 "mutually exclusive",
             ),
             (
@@ -44104,19 +44936,19 @@ mod tests {
             (
                 "(f) ac-invalid beats the noise mutual exclusion",
                 vec!["--ac-freq", "0", "--noise-freq", "1000"],
-                "--ac-freq must be finite and positive (seconds), found '0'",
+                "--ac-freq must be finite and positive (hertz), found '0'",
                 "mutually exclusive",
             ),
             (
                 "(g) noise freq zero: value error",
                 vec!["--noise-freq", "0"],
-                "--noise-freq must be finite and positive (seconds), found '0'",
+                "--noise-freq must be finite and positive (hertz), found '0'",
                 "mutually exclusive",
             ),
             (
                 "(g) noise freq negative: value error",
                 vec!["--noise-freq", "-1"],
-                "--noise-freq must be finite and positive (seconds), found '-1'",
+                "--noise-freq must be finite and positive (hertz), found '-1'",
                 "mutually exclusive",
             ),
             (
@@ -45722,7 +46554,7 @@ mod tests {
             (
                 "(f) noise-invalid beats the pac mutual exclusion".into(),
                 vec!["--noise-freq", "0"],
-                "--noise-freq must be finite and positive (seconds), found '0'",
+                "--noise-freq must be finite and positive (hertz), found '0'",
                 "mutually exclusive",
             ),
             (
@@ -45926,7 +46758,7 @@ mod tests {
                     "--pac-points",
                     "2",
                 ],
-                "--pac-start-frequency must be finite and positive (seconds), found '0'",
+                "--pac-start-frequency must be finite and positive (hertz), found '0'",
             ),
             (
                 vec![
@@ -47263,7 +48095,7 @@ mod tests {
             (
                 "(f) noise-invalid beats the pxf mutual exclusion".into(),
                 vec!["--noise-freq", "0"],
-                "--noise-freq must be finite and positive (seconds), found '0'",
+                "--noise-freq must be finite and positive (hertz), found '0'",
                 "mutually exclusive",
             ),
             (
@@ -47594,7 +48426,7 @@ mod tests {
                     "--pxf-points",
                     "2",
                 ],
-                "--pxf-start-frequency must be finite and positive (seconds), found '0'",
+                "--pxf-start-frequency must be finite and positive (hertz), found '0'",
             ),
             (
                 vec![
@@ -49011,7 +49843,7 @@ mod tests {
                     "--pnoise-freq",
                     "0",
                 ],
-                "--pnoise-freq must be finite and positive (seconds), found '0'",
+                "--pnoise-freq must be finite and positive (hertz), found '0'",
             ),
             (
                 vec![
@@ -50590,6 +51422,306 @@ mod tests {
             "4",
             &["rval=uniform(1000,3000)"],
         ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_sensitivity_setup_with_pnoise_referral_runs_like_direct() {
+        let root = pnoise_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "sensitivity-pnoise-referral-spec.json",
+            r#"{"schematic":"rpnoise","measure":"out","parameters":["rval"],"stepScale":1000,"pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":1200,"pnoiseInputSource":"V1"}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "sensitivity-pnoise-referral-setup",
+            "sensitivity",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "sensitivity-pnoise-referral-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let direct_args = experiment_sensitivity_args(
+            &path,
+            "rpnoise",
+            "out",
+            &["rval"],
+            &[
+                "--step-scale",
+                "1000",
+                "--pnoise-period",
+                "0.001",
+                "--pnoise-harmonics",
+                "2",
+                "--pnoise-freq",
+                "1200",
+                "--pnoise-input-source",
+                "V1",
+            ],
+        );
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_montecarlo_setup_with_pac_steps_runs_like_direct() {
+        let root = pac_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "montecarlo-pac-steps-spec.json",
+            r#"{"schematic":"rpac","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2,"pacSteps":100}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "montecarlo-pac-steps-setup",
+            "montecarlo",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "montecarlo-pac-steps-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_montecarlo_args(
+            &path,
+            "rpac",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+        );
+        direct_args.extend([
+            "--pac-period",
+            "0.001",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+            "--pac-steps",
+            "100",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_yield_setup_with_tran_runs_like_direct() {
+        let root = tran_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "yield-tran-spec.json",
+            r#"{"schematic":"rctran","measure":"out","seed":42,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.45,"high":0.9},"tranStop":0.003,"tranStep":0.000005}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "yield-tran-setup",
+            "yield",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "yield-tran-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_yield_args(
+            &path,
+            "rctran",
+            "out",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+            "0.45:0.9",
+        );
+        direct_args.extend(["--tran-stop", "0.003", "--tran-step", "0.000005"]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_optimize_setup_with_dc_runs_like_direct() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let target_text = format!("{}", dc_divider_endpoint_analytic(2000.0, 2.0));
+        let spec_text = format!(
+            r#"{{"schematic":"divider","measure":"out","target":{target_text},"parameters":[{{"name":"rval","low":500,"high":3000,"start":1000}}],"maxIterations":25,"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":1}}"#
+        );
+        let spec = experiment_setup_spec_file(&root, "optimize-dc-spec.json", &spec_text);
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "optimize-dc-setup",
+            "optimize",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "optimize-dc-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let direct_args = experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            &target_text,
+            &["rval=500:3000:1000"],
+            &[
+                "--max-iterations",
+                "25",
+                "--dc-source",
+                "V1",
+                "--dc-start",
+                "0",
+                "--dc-stop",
+                "2",
+                "--dc-step",
+                "1",
+            ],
+        );
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_pac_steps_temperature_and_supply_runs_like_direct() {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "icstudio-cli-pac-supply-experiment-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        icstudio_project::ProjectStore::create(
+            &root,
+            "pac-supply-experiment-demo",
+            icstudio_project::ObjectId::new(0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rc = Schematic::new("rpacsup")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_port("sup")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["sup", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("RSUP", DeviceKind::Resistor, nets(&["sup", "out"]), "10k")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &rc).expect("save schematic");
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-pac-steps-temp-supply-spec.json",
+            r#"{"schematic":"rpacsup","param":"rval","values":["1k","2k"],"measure":"out","temperatureCelsius":40,"supplySource":"VDD","supplyVolts":0.9,"pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2,"pacSteps":100,"pacInputSource":"V1"}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-pac-steps-temp-supply-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-pac-steps-temp-supply-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "rpacsup", "rval", "1k,2k", "out");
+        direct_args.extend([
+            "--temperature-celsius",
+            "40",
+            "--supply-source",
+            "VDD",
+            "--supply-volts",
+            "0.9",
+            "--pac-period",
+            "0.001",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+            "--pac-steps",
+            "100",
+            "--pac-input-source",
+            "V1",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
         assert_eq!(status, 0, "{err}");
         assert_eq!(saved_out, direct_out);
         let _ = std::fs::remove_dir_all(root);
