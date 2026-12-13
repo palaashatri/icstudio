@@ -512,16 +512,24 @@ impl Journal {
     /// still succeeds. The next recovery attempt — on open, or the
     /// recovery gate at the start of
     /// [`TransactionalProjectService::commit_manager_operation`] —
-    /// retries it; manager commits refuse to proceed while an
-    /// intent is deferred, and direct registry saves
+    /// retries it; both commit paths ([`TransactionalProjectService::commit`]
+    /// and [`TransactionalProjectService::commit_manager_operation`])
+    /// refuse named while an intent is deferred, and direct registry saves
     /// ([`ViewLinks::save`] / [`LibraryTechnologies::save`] in
     /// `icstudio-project`) likewise refuse named (citing the
     /// pending revision, destination untouched) while any intent
     /// is pending, so a direct write can never be overwritten by
-    /// the deferred intent's later roll-forward. An undecodable intent file (impossible
+    /// the deferred intent's later roll-forward. An undecodable or
+    /// unreadable journal record (`.ready` or `.mgrready`, impossible
     /// from a synced atomic publish; only external corruption) is
-    /// removed without applying it, mirroring the existing handling
-    /// of undecodable `.ready` records.
+    /// likewise *deferred*, never silently deleted: it stays in
+    /// place, `recover` still succeeds with the snapshot
+    /// authoritative, and the step-0 gate of both commit paths
+    /// refuses named (citing the corrupt record) until an operator
+    /// repairs or removes it. Deleting it would forget a possibly
+    /// committed snapshot/registry roll-forward with no pending
+    /// signal. Incomplete `.tmp` files remain safe to remove: they
+    /// were never renamed into place.
     pub fn recover(root: &Path) -> io::Result<()> {
         let normalized = normalize_abs(root);
         let directory = journal_path(&normalized);
@@ -530,7 +538,10 @@ impl Journal {
             CommandError::Io(io_error) => io_error,
             other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
         })?;
-        recover_locked(&normalized)?;
+        // Deferred records (save failure or corruption) do not fail
+        // recovery/open: the snapshot stays authoritative and the
+        // step-0 commit gates refuse named while they are pending.
+        let _ = recover_locked(&normalized)?;
         Ok(())
     }
 
@@ -687,12 +698,21 @@ impl ManagerIntent {
 }
 
 /// Journal recovery with the commit lock already held (by
-/// [`Journal::recover`] or a commit path). Returns `true` when at
-/// least one manager intent could not be applied and was deferred
-/// (left on disk for a later attempt); see [`Journal::recover`] for
-/// the full semantics.
-fn recover_locked(root: &Path) -> io::Result<bool> {
+/// [`Journal::recover`] or a commit path). Returns `Some(reason)`
+/// when at least one journal record could not be applied and was
+/// deferred (left on disk for a later attempt, or for manual repair
+/// of a corrupt record); `reason` names the first deferred
+/// record/failure for the step-0 commit gate to cite. Returns
+/// `None` when recovery fully converged. See [`Journal::recover`]
+/// for the full semantics.
+fn recover_locked(root: &Path) -> io::Result<Option<String>> {
     let directory = journal_path(root);
+    let mut deferred: Option<String> = None;
+    let mut note_deferred = |reason: String| {
+        if deferred.is_none() {
+            deferred = Some(reason);
+        }
+    };
 
     // delete incomplete temporaries
     for entry in list_dir(&directory)? {
@@ -701,56 +721,98 @@ fn recover_locked(root: &Path) -> io::Result<bool> {
         }
     }
 
-    // collect .ready, sort by revision (unsigned)
-    let mut ready: Vec<Project> = Vec::new();
+    // collect .ready, sort by revision (unsigned). Undecodable or
+    // unreadable records are deferred in place, never deleted: a
+    // `.ready` may carry a committed snapshot, and forgetting it
+    // silently would strand the snapshot (and any intent keyed to
+    // its revision) with no pending signal.
+    let mut ready: Vec<(PathBuf, Project)> = Vec::new();
+    let mut ready_corrupt = false;
     for entry in list_dir(&directory)? {
         if entry.extension().is_some_and(|e| e == "ready") {
-            let text = std::fs::read_to_string(&entry)?;
-            if let Ok(project) = icstudio_project::ProjectCodec::decode(&text) {
-                ready.push(project);
+            match std::fs::read_to_string(&entry) {
+                Ok(text) => match icstudio_project::ProjectCodec::decode(&text) {
+                    Ok(project) => ready.push((entry, project)),
+                    Err(error) => {
+                        ready_corrupt = true;
+                        note_deferred(format!(
+                            "undecodable snapshot journal record {} ({error}); \
+                             repair or remove the corrupt record and retry",
+                            entry.display()
+                        ));
+                    }
+                },
+                Err(error) => {
+                    ready_corrupt = true;
+                    note_deferred(format!(
+                        "unreadable snapshot journal record {} ({error}); \
+                         repair or remove the corrupt record and retry",
+                        entry.display()
+                    ));
+                }
             }
         }
     }
-    ready.sort_by_key(|p| p.revision);
+    ready.sort_by_key(|(_, p)| p.revision);
 
     if !ready.is_empty() {
         let mut store = ProjectStore::open(root).map_err(project_store_io)?;
-        for candidate in ready {
+        for (_, candidate) in &ready {
             if candidate.revision > store.project().revision {
-                store.save(candidate).map_err(project_store_io)?;
+                store.save(candidate.clone()).map_err(project_store_io)?;
             }
         }
     }
 
-    for entry in list_dir(&directory)? {
-        if entry.extension().is_some_and(|e| e == "ready") {
-            let _ = std::fs::remove_file(entry);
-        }
+    // Retire only the `.ready` records that decoded (and replayed
+    // above); undecodable records stay in place as deferred.
+    for (path, _) in &ready {
+        let _ = std::fs::remove_file(path);
     }
 
-    // Manager intents, in revision order.
+    if ready_corrupt {
+        // The snapshot may be stale because a committed `.ready`
+        // could not be replayed, so manager-intent
+        // revision-vs-snapshot abort/roll-forward decisions are
+        // unsafe. Leave every intent untouched and defer to the
+        // step-0 gate.
+        return Ok(deferred);
+    }
+
+    // Manager intents, in revision order. Undecodable or unreadable
+    // intents are deferred in place (see the `.ready` note above),
+    // never silently deleted.
     let mut intents: Vec<(Revision, PathBuf, ManagerIntent)> = Vec::new();
     for entry in list_dir(&directory)? {
         if entry.extension().is_some_and(|e| e == "mgrready") {
-            let text = std::fs::read_to_string(&entry)?;
-            match ManagerIntent::decode(&text) {
-                Ok(intent) => intents.push((intent.revision, entry, intent)),
-                // Undecodable intent: remove without applying,
-                // mirroring undecodable `.ready` handling above.
-                Err(_) => {
-                    let _ = std::fs::remove_file(entry);
+            match std::fs::read_to_string(&entry) {
+                Ok(text) => match ManagerIntent::decode(&text) {
+                    Ok(intent) => intents.push((intent.revision, entry, intent)),
+                    Err(error) => {
+                        note_deferred(format!(
+                            "undecodable manager journal record {} ({error}); \
+                             repair or remove the corrupt record and retry",
+                            entry.display()
+                        ));
+                    }
+                },
+                Err(error) => {
+                    note_deferred(format!(
+                        "unreadable manager journal record {} ({error}); \
+                         repair or remove the corrupt record and retry",
+                        entry.display()
+                    ));
                 }
             }
         }
     }
     if intents.is_empty() {
-        return Ok(false);
+        return Ok(deferred);
     }
     intents.sort_by_key(|(revision, _, _)| *revision);
 
     let store = ProjectStore::open(root).map_err(project_store_io)?;
     let snapshot_revision = store.project().revision;
-    let mut deferred = false;
     for (revision, path, intent) in intents {
         if revision > snapshot_revision {
             // The snapshot journal never published (or never
@@ -778,7 +840,15 @@ fn recover_locked(root: &Path) -> io::Result<bool> {
         let corrupt = (intent.view_links.is_some() && view_links.is_none())
             || (intent.library_technologies.is_some() && library_technologies.is_none());
         if corrupt {
-            let _ = std::fs::remove_file(path);
+            // The snapshot committed this revision, so its registry
+            // after-images must not be forgotten: defer in place
+            // (like the undecodable-record cases above) instead of
+            // deleting the only copy of the committed fix-ups.
+            note_deferred(format!(
+                "manager journal intent revision {} registry after-images are \
+                 undecodable; repair or remove the corrupt record and retry",
+                revision.to_unsigned_string()
+            ));
             continue;
         }
         // Roll-forward is the journal-owned save: this intent is
@@ -799,12 +869,35 @@ fn recover_locked(root: &Path) -> io::Result<bool> {
         }
         if apply_failed {
             // Defer: keep the intent for the next recovery attempt.
-            deferred = true;
+            note_deferred(
+                "a previous manager operation's registry fix-ups could not be \
+                 applied; fix the registry write failure and retry"
+                    .to_string(),
+            );
             continue;
         }
         let _ = std::fs::remove_file(path);
     }
     Ok(deferred)
+}
+
+/// Step-0 recovery gate shared by both commit paths: run journal
+/// recovery under the commit lock (already held by the caller) and
+/// refuse named while any record is deferred. This is what makes
+/// the revision-only intent comparison in [`recover_locked`] sound
+/// for the plain path too: every revision-allocating entry point in
+/// this crate runs this gate before allocating its revision, so an
+/// aborted intent (`intent_rev > snapshot_rev`) is aborted here
+/// and its revision is never consumed by an unrelated snapshot
+/// that later recovery could mistake for the intent's own.
+fn recovery_gate(root: &Path) -> Result<(), CommandError> {
+    if let Some(reason) = recover_locked(root).map_err(CommandError::Io)? {
+        return Err(CommandError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manager journal recovery pending: {reason}"),
+        )));
+    }
+    Ok(())
 }
 
 /// `TransactionalProjectService`. Revision-safe transactional façade shared by UI/CLI/MCP.
@@ -864,6 +957,17 @@ impl TransactionalProjectService {
     /// second one observes the first one's revision and fails with a
     /// [`CommandError::RevisionConflict`] carrying the semantic
     /// [`ProjectDiff`] between its expected base and the current state.
+    ///
+    /// Step 0 (recovery gate, mirroring
+    /// [`TransactionalProjectService::commit_manager_operation`]):
+    /// immediately after acquiring the lock and *before* the revision
+    /// check and any revision allocation, pending journal state is
+    /// recovered. An aborted manager intent (published, but its
+    /// snapshot never committed) is aborted here, so this commit can
+    /// never consume the intent's revision for its own snapshot and
+    /// leave recovery to roll the aborted operation's registry
+    /// after-images forward over it. A deferred or corrupt record
+    /// refuses the commit named before any write.
     pub fn commit(
         &mut self,
         expected_revision: Revision,
@@ -879,6 +983,16 @@ impl TransactionalProjectService {
         // there is no project at all.
         ProjectStore::open(&self.root).map_err(CommandError::Store)?;
         let _lock = project_commit_lock(&self.root)?;
+
+        // Step 0 (recovery gate): complete/abort any journaled state
+        // a crashed or failed earlier commit left behind BEFORE the
+        // revision check and BEFORE `CommandBus::apply` allocates
+        // the next revision. Mirrors `commit_manager_operation`
+        // exactly: an aborted intent (`intent_rev > snapshot_rev`)
+        // is aborted here so its revision is never consumed by this
+        // snapshot, and a deferred/corrupt record refuses named
+        // before any write.
+        recovery_gate(&self.root)?;
 
         // Re-read under the lock: another writer may have advanced the
         // authoritative snapshot since this service was opened.
@@ -990,12 +1104,15 @@ impl TransactionalProjectService {
     ///
     /// Recovery gate: immediately after acquiring the lock and
     /// before step 1, any pending journal state is recovered
-    /// ([`Journal::recover`] semantics, lock already held). If a
-    /// manager intent still cannot be applied (its registry save
-    /// keeps failing), the commit is refused with a
-    /// [`CommandError::Io`] error before any write, rather than
-    /// computing new after-images on top of registries an earlier
-    /// committed operation has not finished updating.
+    /// ([`Journal::recover`] semantics, lock already held; the same
+    /// `recovery_gate` the plain [`TransactionalProjectService::commit`]
+    /// path runs before allocating its revision). If a manager
+    /// intent still cannot be applied (its registry save keeps
+    /// failing) or a journal record is corrupt, the commit is
+    /// refused with a named [`CommandError::Io`] error before any
+    /// write, rather than computing new after-images on top of
+    /// registries an earlier committed operation has not finished
+    /// updating.
     ///
     /// Crash window (cross-file journalling): the durable files
     /// are `project.icst`, `view-links.json`,
@@ -1020,11 +1137,11 @@ impl TransactionalProjectService {
     /// A step-4 save failure (non-crash) takes the third path on
     /// the next recovery: the error names the committed revision,
     /// the snapshot is authoritative, and the intent rolls the
-    /// registries forward at the next open / manager commit. If
-    /// the registry save keeps failing, recovery *defers* the
-    /// intent (open still succeeds; see [`Journal::recover`]) and
-    /// manager commits and direct registry saves refuse until it
-    /// clears; the snapshot stays
+    /// registries forward at the next open / next commit on either
+    /// path. If the registry save keeps failing (or the record is
+    /// corrupt), recovery *defers* the intent (open still succeeds;
+    /// see [`Journal::recover`]) and both commit paths and direct
+    /// registry saves refuse named until it clears; the snapshot stays
     /// authoritative throughout, with stale registry entries
     /// ignored at resolve time. As a backstop the fix-up verbs
     /// remain idempotent (a copy onto an identical destination is
@@ -1049,9 +1166,18 @@ impl TransactionalProjectService {
     /// saves and recovery's roll-forward use the journal-owned
     /// `save_journaled_to` bypass. The plain snapshot-only
     /// [`TransactionalProjectService::commit`] path likewise
-    /// publishes no intent (it writes no registries); a pending
-    /// intent from an earlier manager operation still applies at
-    /// the next recovery, comparing revisions only.
+    /// publishes no intent (it writes no registries), but it runs
+    /// the same step-0 recovery gate before its revision check and
+    /// before allocating a revision: an aborted intent
+    /// (`intent_rev > snapshot_rev`) is aborted there, so a plain
+    /// commit can never consume the aborted intent's revision and
+    /// strand it for revision-only roll-forward over the new
+    /// snapshot; a committed intent rolls forward at that gate
+    /// (revision compared against the post-replay snapshot, which
+    /// the gate has just converged). Revision-only comparison is
+    /// sound only because every revision-allocating entry point in
+    /// this crate gates first — no snapshot-content binding on the
+    /// intent is needed for that guarantee.
     pub fn commit_manager_operation(
         &mut self,
         expected_revision: Revision,
@@ -1094,17 +1220,11 @@ impl TransactionalProjectService {
         // crashed or failed earlier commit left behind BEFORE
         // loading the registries, so this operation's after-images
         // are computed on converged registries. A deferred intent
-        // (registry save still failing) refuses the commit before
-        // any write; the snapshot/registries on disk are unchanged
-        // by this attempt beyond what recovery itself applied.
-        if recover_locked(&self.root).map_err(CommandError::Io)? {
-            return Err(CommandError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "manager journal recovery pending: a previous manager \
-                 operation's registry fix-ups could not be applied; \
-                 fix the registry write failure and retry",
-            )));
-        }
+        // (registry save still failing) or a corrupt record refuses
+        // the commit before any write; the snapshot/registries on
+        // disk are unchanged by this attempt beyond what recovery
+        // itself applied. Shared with `commit` via `recovery_gate`.
+        recovery_gate(&self.root)?;
 
         // Step 1: registries first, before any write. A missing file
         // loads as empty; a malformed file is a named error.
@@ -1262,9 +1382,9 @@ pub enum CommandError {
     /// `self.project` already reflects it, and the snapshot journal
     /// record plus the manager intent record were left in place:
     /// recovery (next open, or the recovery gate of the next
-    /// manager commit) rolls the registries forward from the
+    /// commit on either path) rolls the registries forward from the
     /// intent's after-images. If a registry save keeps failing,
-    /// recovery defers the intent and manager commits and direct
+    /// recovery defers the intent and both commit paths and direct
     /// registry saves refuse until it clears (see
     /// [`Journal::recover`]); the fix-ups are also
     /// idempotent, so a manual replay after recovery converges
@@ -1424,12 +1544,13 @@ const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 ///   stopped, or descheduled — for more than 30 s looks stale by
 ///   mtime and can be stolen from, exactly like a crashed one; the
 ///   protocol cannot distinguish the two, and there is no fencing
-///   token revalidation before writes. Manager commits mitigate
+///   token revalidation before writes. Both commit paths mitigate
 ///   the common case only: a stealer runs journal recovery
 ///   immediately after acquiring (rolling forward or aborting any
-///   pending manager intent) before loading registries, so the
-///   stealer never builds new after-images on a crashed
-///   predecessor's half-applied state. A displaced live holder
+///   pending manager intent) before the revision check, revision
+///   allocation, and (on the manager path) registry loads, so the
+///   stealer never builds new state on a crashed predecessor's
+///   half-applied journal. A displaced live holder
 ///   that resumes afterwards is NOT fenced: it may still write
 ///   its (now stale-based) snapshot and registries over the
 ///   stealer's. No lock-safety claim beyond the bounds above is

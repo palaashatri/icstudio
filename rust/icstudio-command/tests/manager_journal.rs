@@ -655,3 +655,331 @@ fn direct_registry_writes_refuse_named_while_intent_deferred() {
     assert_journal_clean(&root);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Regression (audit HIGH): a manager operation that crashes after
+/// publishing its intent but before its snapshot journal record
+/// must be aborted by the *next* commit's step-0 recovery gate —
+/// including a plain `commit`. Before the gate existed on the plain
+/// path, the plain commit consumed the intent's revision for its
+/// own snapshot, and revision-only recovery then rolled the aborted
+/// rename's registry after-images forward over the new snapshot.
+#[test]
+fn plain_commit_after_aborted_manager_intent_does_not_roll_forward_aborted_registries() {
+    let (root, mut svc) = setup("plain-after-aborted-intent");
+
+    let error = svc
+        .commit_manager_operation_with_failpoint(
+            Revision(3),
+            "req-aborted-rename",
+            "agent",
+            &ManagerOperation::RenameLibrary {
+                old_name: "analog".into(),
+                new_name: "analog2".into(),
+            },
+            CommitFailpoint::AfterManagerIntentReady,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, CommandError::InjectedTermination),
+        "{error}"
+    );
+    assert_eq!(
+        svc.snapshot().revision,
+        Revision(3),
+        "snapshot not committed"
+    );
+    assert_eq!(
+        journal_files(&root, "mgrready"),
+        1,
+        "intent rev 4 published"
+    );
+
+    // Deliberately do NOT open/recover first (open would abort the
+    // intent and mask the bug): the plain commit itself must run
+    // step-0 recovery before allocating a revision.
+    let revision = svc
+        .commit(
+            Revision(3),
+            "req-plain-other",
+            "agent",
+            &[boxed(AddLibrary {
+                name: "other".into(),
+            })],
+            CommitFailpoint::None,
+        )
+        .unwrap();
+    assert_eq!(revision, Revision(4), "plain commit takes rev 4");
+
+    icstudio_command::Journal::recover(&root).unwrap();
+    assert_eq!(
+        journal_files(&root, "mgrready"),
+        0,
+        "intent gone after recovery"
+    );
+    let mut recovered = TransactionalProjectService::open(&root).unwrap();
+    assert_eq!(recovered.snapshot().revision, Revision(4));
+    assert!(recovered.snapshot().libraries.contains_key("analog"));
+    assert!(recovered.snapshot().libraries.contains_key("other"));
+    assert!(
+        !recovered.snapshot().libraries.contains_key("analog2"),
+        "aborted rename must not be in the snapshot"
+    );
+
+    let links = ViewLinks::load(&root).unwrap();
+    assert_eq!(
+        links
+            .get("analog", "inv", "schematic")
+            .map(|l| l.name.as_str()),
+        Some("inv_sch"),
+        "original analog links intact"
+    );
+    assert_eq!(
+        links.get("analog2", "inv", "schematic"),
+        None,
+        "aborted rename's view-links must NOT be rolled forward"
+    );
+    assert_eq!(links.get("analog2", "inv", "layout"), None);
+    assert_eq!(links.get("analog2", "amp", "schematic"), None);
+    let technologies = LibraryTechnologies::load(&root).unwrap();
+    assert_eq!(technologies.get("analog"), Some("tech_a"));
+    assert_eq!(technologies.get("analog2"), None);
+
+    // Revisions stay monotonic with no committed-revision reuse: the
+    // next commit takes rev 5, not a re-taken rev 4.
+    let revision = recovered
+        .commit(
+            Revision(4),
+            "req-plain-third",
+            "agent",
+            &[boxed(AddLibrary {
+                name: "third".into(),
+            })],
+            CommitFailpoint::None,
+        )
+        .unwrap();
+    assert_eq!(revision, Revision(5));
+    assert!(recovered.snapshot().libraries.contains_key("third"));
+    assert!(recovered.snapshot().libraries.contains_key("other"));
+    assert!(!recovered.snapshot().libraries.contains_key("analog2"));
+    assert_journal_clean(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Secondary (audit): an undecodable `.mgrready` must never be
+/// silently deleted. It is deferred (left in place, snapshot
+/// authoritative) and both commit paths refuse named while it is
+/// pending; only a manual repair/removal clears it.
+#[test]
+fn corrupt_manager_intent_is_deferred_not_silently_dropped_and_blocks_commits() {
+    let (root, mut svc) = setup("corrupt-mgrready");
+
+    // Commit the snapshot (rev 4) but crash before registry saves /
+    // journal retirement: the intent now carries committed
+    // after-images. Deleting it silently would strand stale
+    // registries forever with no pending signal.
+    let error = svc
+        .commit_manager_operation_with_failpoint(
+            Revision(3),
+            "req-corrupt-intent",
+            "agent",
+            &ManagerOperation::RenameLibrary {
+                old_name: "analog".into(),
+                new_name: "analog2".into(),
+            },
+            CommitFailpoint::AfterSnapshotSave,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, CommandError::InjectedTermination),
+        "{error}"
+    );
+    drop(svc);
+    assert_eq!(journal_files(&root, "mgrready"), 1);
+
+    let journal = root.join(".icstudio").join("journal");
+    let intent_path = std::fs::read_dir(&journal)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "mgrready"))
+        .expect("one mgrready file");
+    std::fs::write(&intent_path, b"garbage\n").unwrap();
+
+    // Open still succeeds (snapshot authoritative, deferral
+    // semantics), but the corrupt record is retained.
+    let mut svc = TransactionalProjectService::open(&root).unwrap();
+    assert_eq!(svc.snapshot().revision, Revision(4));
+    assert!(svc.snapshot().libraries.contains_key("analog2"));
+    assert_eq!(
+        journal_files(&root, "mgrready"),
+        1,
+        "corrupt intent must not be silently dropped"
+    );
+
+    // Manager commits refuse named, writing nothing.
+    let error = svc
+        .commit_manager_operation(
+            Revision(4),
+            "req-blocked-by-corrupt",
+            "agent",
+            &ManagerOperation::RenameLibrary {
+                old_name: "digital".into(),
+                new_name: "digital2".into(),
+            },
+        )
+        .unwrap_err();
+    match &error {
+        CommandError::Io(io_error) => {
+            let message = io_error.to_string();
+            assert!(
+                message.contains("manager journal recovery pending"),
+                "{message}"
+            );
+            assert!(message.contains("undecodable"), "{message}");
+        }
+        other => panic!("expected pending-journal Io error, got {other}"),
+    }
+    assert_eq!(
+        journal_files(&root, "mgrready"),
+        1,
+        "intent retained after refusal"
+    );
+
+    // Plain commits refuse the same way (same step-0 gate).
+    let error = svc
+        .commit(
+            Revision(4),
+            "req-blocked-plain",
+            "agent",
+            &[boxed(AddLibrary {
+                name: "other".into(),
+            })],
+            CommitFailpoint::None,
+        )
+        .unwrap_err();
+    match &error {
+        CommandError::Io(io_error) => {
+            let message = io_error.to_string();
+            assert!(
+                message.contains("manager journal recovery pending"),
+                "{message}"
+            );
+            assert!(message.contains("undecodable"), "{message}");
+        }
+        other => panic!("expected pending-journal Io error, got {other}"),
+    }
+    assert!(!svc.snapshot().libraries.contains_key("other"));
+    assert_eq!(journal_files(&root, "mgrready"), 1);
+
+    // Explicit recovery also retains it (deferral, not deletion).
+    icstudio_command::Journal::recover(&root).unwrap();
+    assert_eq!(journal_files(&root, "mgrready"), 1);
+
+    // Manual remedy: removing the corrupt record clears the gate.
+    std::fs::remove_file(&intent_path).unwrap();
+    let revision = svc
+        .commit(
+            Revision(4),
+            "req-after-corrupt-removal",
+            "agent",
+            &[boxed(AddLibrary {
+                name: "other".into(),
+            })],
+            CommitFailpoint::None,
+        )
+        .unwrap();
+    assert_eq!(revision, Revision(5));
+    assert!(svc.snapshot().libraries.contains_key("other"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Secondary (audit): an undecodable/non-UTF8 `.ready` likewise is
+/// deferred in place (not deleted, not a raw `?` bricking open with
+/// an unnamed IO error) and blocks both commit paths named until
+/// manually repaired/removed.
+#[test]
+fn corrupt_ready_record_is_deferred_not_deleted_and_blocks_commits() {
+    let (root, mut svc) = setup("corrupt-ready");
+
+    let error = svc
+        .commit(
+            Revision(3),
+            "req-corrupt-ready",
+            "agent",
+            &[boxed(AddLibrary {
+                name: "other".into(),
+            })],
+            CommitFailpoint::AfterJournalReady,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, CommandError::InjectedTermination),
+        "{error}"
+    );
+    drop(svc);
+    assert_eq!(journal_files(&root, "ready"), 1);
+
+    let journal = root.join(".icstudio").join("journal");
+    let ready_path = std::fs::read_dir(&journal)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "ready"))
+        .expect("one ready file");
+    // Non-UTF8 bytes: previously `read_to_string(...)?` bricked open.
+    std::fs::write(&ready_path, [0xff_u8, 0xfe, 0x00]).unwrap();
+
+    let mut svc = TransactionalProjectService::open(&root).unwrap();
+    assert_eq!(
+        svc.snapshot().revision,
+        Revision(3),
+        "corrupt .ready not replayed; snapshot stays authoritative"
+    );
+    assert_eq!(
+        journal_files(&root, "ready"),
+        1,
+        "corrupt .ready must not be deleted"
+    );
+
+    let error = svc
+        .commit(
+            Revision(3),
+            "req-blocked-by-corrupt-ready",
+            "agent",
+            &[boxed(AddLibrary {
+                name: "blocked".into(),
+            })],
+            CommitFailpoint::None,
+        )
+        .unwrap_err();
+    match &error {
+        CommandError::Io(io_error) => {
+            let message = io_error.to_string();
+            assert!(
+                message.contains("manager journal recovery pending"),
+                "{message}"
+            );
+        }
+        other => panic!("expected pending-journal Io error, got {other}"),
+    }
+    assert_eq!(journal_files(&root, "ready"), 1, "corrupt .ready retained");
+
+    // Manual remedy clears the gate; the next commit allocates the
+    // still-uncommitted revision 4 for its own snapshot.
+    std::fs::remove_file(&ready_path).unwrap();
+    let revision = svc
+        .commit(
+            Revision(3),
+            "req-after-corrupt-ready-removal",
+            "agent",
+            &[boxed(AddLibrary {
+                name: "other".into(),
+            })],
+            CommitFailpoint::None,
+        )
+        .unwrap();
+    assert_eq!(revision, Revision(4));
+    assert!(svc.snapshot().libraries.contains_key("other"));
+    assert_journal_clean(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
