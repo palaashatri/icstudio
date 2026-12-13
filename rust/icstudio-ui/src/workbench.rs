@@ -2011,6 +2011,28 @@ fn tran_step_default_text() -> String {
 /// PSS shooting shared by every probe column, parsed LAST (after
 /// sweep/sources) -- and experiments remain HB-trajectory only
 /// (the field never renders under the PXF measure toggle).
+///
+/// The eleventh chip, `Pnoise`, is the bounded periodic-noise
+/// analysis (adjoint formulation, full cross-term mode): the output
+/// noise density about the HB periodic steady state at the (shared)
+/// typed period, driven by the shared harmonics field for the
+/// retained sidebands and the shared AC sweep fields for the output
+/// frequencies, at the chip's own output-node field
+/// (`inspector-simulate-pnoise-output-node-input`; blank semantics
+/// per the landed core `resolve` contract -- see
+/// [`parse_simulate_pnoise_output_node`]). The shared
+/// trajectory-steps field (see the `Pac` paragraph above) also
+/// renders under this chip (blank/0 HB, `n > 0` PSS shooting,
+/// parsed LAST after the output node), exactly as under `Pac`/`Pxf`.
+/// The readout's PNoise row prints the summary's `PnoiseSummary`
+/// counters (output node, points, residual/tail, trajectory segment
+/// when PSS, included/excluded counts, cross fraction max,
+/// integrated variance -- see the readout in `simulation_section`).
+/// Like Op/PSS/HB/DC/AC/Noise/Pac/Pxf, `Pnoise` clears adaptive step
+/// control (see [`SimulationControls::set_analysis`]) and reuses the
+/// same `--param` override path. Experiments gain NO PNoise toggle
+/// in this slice (deferred, documented): no experiment arm parses a
+/// PNoise field, and the measure toggles are unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SimulationAnalysisChoice {
     /// DC operating point (the default, exactly the pre-controls behaviour).
@@ -2070,11 +2092,21 @@ enum SimulationAnalysisChoice {
     /// the readout prints the `PxfSummary` counters (see the type
     /// docs). Like Op/PSS/HB, `Pxf` clears adaptive step control.
     Pxf,
+    /// Bounded periodic noise (adjoint, full cross-term mode) about
+    /// the trajectory at the typed (shared) period (HB by default;
+    /// PSS shooting when the shared trajectory-steps field is
+    /// positive), retained sidebands from the shared harmonics
+    /// field, output density at the typed output node (blank per
+    /// the landed core `resolve` contract) over the shared AC sweep
+    /// fields: the readout prints the `PnoiseSummary` counters (see
+    /// the type docs). Like Op/PSS/HB, `Pnoise` clears adaptive
+    /// step control.
+    Pnoise,
 }
 
 impl SimulationAnalysisChoice {
     /// Analyses in chip order.
-    const ALL: [SimulationAnalysisChoice; 10] = [
+    const ALL: [SimulationAnalysisChoice; 11] = [
         SimulationAnalysisChoice::Op,
         SimulationAnalysisChoice::Tran,
         SimulationAnalysisChoice::Pss,
@@ -2085,6 +2117,7 @@ impl SimulationAnalysisChoice {
         SimulationAnalysisChoice::Noise,
         SimulationAnalysisChoice::Pac,
         SimulationAnalysisChoice::Pxf,
+        SimulationAnalysisChoice::Pnoise,
     ];
 
     /// Visible chip text.
@@ -2100,6 +2133,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Noise => "Noise",
             SimulationAnalysisChoice::Pac => "PAC",
             SimulationAnalysisChoice::Pxf => "PXF",
+            SimulationAnalysisChoice::Pnoise => "PNoise",
         }
     }
 
@@ -2116,6 +2150,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Noise => "inspector-simulate-analysis-noise",
             SimulationAnalysisChoice::Pac => "inspector-simulate-analysis-pac",
             SimulationAnalysisChoice::Pxf => "inspector-simulate-analysis-pxf",
+            SimulationAnalysisChoice::Pnoise => "inspector-simulate-analysis-pnoise",
         }
     }
 
@@ -2184,6 +2219,15 @@ impl SimulationAnalysisChoice {
         matches!(self, SimulationAnalysisChoice::Pxf)
     }
 
+    /// Whether this is the periodic-noise analysis (the shared
+    /// period and harmonics fields are the LO period and retained
+    /// sideband count there, the AC sweep fields are its output-
+    /// frequency sweep, and its own output-node field names the
+    /// node whose density is reported).
+    fn is_pnoise(self) -> bool {
+        matches!(self, SimulationAnalysisChoice::Pnoise)
+    }
+
     /// Label of the shared period field under this choice: driven PSS
     /// keeps the historical `pss period (s)` text byte-identically,
     /// while autonomous PSS names the initial-guess semantics.
@@ -2193,6 +2237,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Hb => "hb period (s)",
             SimulationAnalysisChoice::Pac => "pac period (s)",
             SimulationAnalysisChoice::Pxf => "pxf period (s)",
+            SimulationAnalysisChoice::Pnoise => "pnoise period (s)",
             _ => "pss period (s)",
         }
     }
@@ -2517,7 +2562,7 @@ impl SimulationControls {
     const SOLVERS: [SolverKind; 2] = [SolverKind::Dense, SolverKind::Sparse];
 
     /// Selects an analysis. Switching to a non-Tran analysis (Op, Pss,
-    /// PssAuto, Hb, Dc, Ac, Noise, Pac, or Pxf) clears adaptive step control: it is
+    /// PssAuto, Hb, Dc, Ac, Noise, Pac, Pxf, or Pnoise) clears adaptive step control: it is
     /// disabled (with a hint) there, never carried silently into an
     /// operating-point or steady-state request.
     fn set_analysis(&mut self, analysis: SimulationAnalysisChoice) {
@@ -2606,10 +2651,11 @@ impl SimulationControls {
     /// handler never runs a Pss/PssAuto/Hb request built here (the Hb
     /// placeholder below likewise carries a non-finite period and a
     /// zero harmonic count the spice HB validator rejects by name).
-    /// DC/AC/Noise/Pac/Pxf are not built here either, for the same reason:
+    /// DC/AC/Noise/Pac/Pxf/Pnoise are not built here either, for the same reason:
     /// their sweep fields are click-time form text threaded through
     /// [`Self::dc_request`] / [`Self::ac_request`] /
-    /// [`Self::noise_request`] / [`Self::pac_request`] / [`Self::pxf_request`]
+    /// [`Self::noise_request`] / [`Self::pac_request`] / [`Self::pxf_request`] /
+    /// [`Self::pnoise_request`]
     /// after parsing, and the placeholders
     /// below (blank source, non-finite bounds, zero points) are
     /// rejected by name by the spice validators rather than silently
@@ -2620,7 +2666,11 @@ impl SimulationControls {
     /// placeholder likewise carries a non-finite period/bounds, zero
     /// harmonics/points, and an empty input-source list the spice
     /// PXF validator rejects by name; the handler never runs a Pxf
-    /// request built here. Tran is likewise not built here: its
+    /// request built here. The Pnoise placeholder likewise carries
+    /// a non-finite period/bounds, zero harmonics/points, and an
+    /// empty output node the spice PNoise validator rejects by
+    /// name; the handler never runs a Pnoise request built here.
+    /// Tran is likewise not built here: its
     /// stop/step are the shared tran fields' click-time texts threaded
     /// through [`Self::tran_request`] after parsing (the fields are
     /// prefilled with [`TRAN_STOP_TIME`] / [`TRAN_TIME_STEP`], so the
@@ -2669,6 +2719,9 @@ impl SimulationControls {
                 0,
                 0,
             ),
+            SimulationAnalysisChoice::Pnoise => {
+                SimulationRequest::pnoise(schematic_name, f64::NAN, 0, "", f64::NAN, f64::NAN, 0, 0)
+            }
         };
         self.with_shared_choices(request)
     }
@@ -2862,6 +2915,57 @@ impl SimulationControls {
             period,
             harmonics,
             input_sources,
+            start_frequency,
+            stop_frequency,
+            points,
+            trajectory_steps,
+        ))
+    }
+
+    /// The shared periodic-noise [`SimulationRequest`] for a stored
+    /// schematic at the already-parsed `period` (seconds; the handler
+    /// parses the shared period field, see
+    /// [`parse_simulate_pss_period`]), `harmonics` (the retained
+    /// sideband count; see [`parse_simulate_hb_harmonics`], at least 1
+    /// and at most 10), `start_frequency`/`stop_frequency` (hertz)
+    /// and `points` (the shared AC sweep fields, see
+    /// `parse_simulate_ac_sweep`'s fields), and `output_node` (the
+    /// typed node name, verbatim -- blank semantics per the landed
+    /// core `resolve` contract, see
+    /// [`parse_simulate_pnoise_output_node`]; the core validates a
+    /// named node against the circuit's node names at run time),
+    /// and `trajectory_steps` (the already-parsed shared
+    /// trajectory-steps field -- the PAC arm's contract verbatim:
+    /// `0` = HB, `n > 0` = PSS shooting with `n` steps per period,
+    /// parsed last in the handler after the output node -- see
+    /// [`parse_simulate_trajectory_steps`]), through the same
+    /// `with_*` setters as the Op/Tran/PSS/HB/PAC/PXF arms
+    /// ([`Self::with_shared_choices`]): the selected model package and
+    /// solver apply, adaptive stays cleared (PNoise is not Tran). The
+    /// temperature hook is applied by the handler on top, exactly as
+    /// for Op/Tran. Both Simulate paths consume this request: the
+    /// plain `run_simulation` path and the `--param` override runner,
+    /// which re-runs the overridden netlist with the passed request's
+    /// analysis verbatim, so a PNoise run with parameter overrides
+    /// re-runs the PNoise analysis it names (trajectory selection
+    /// included -- the steps ride the request verbatim).
+    #[allow(clippy::too_many_arguments)]
+    fn pnoise_request(
+        &self,
+        schematic_name: &str,
+        period: f64,
+        harmonics: usize,
+        output_node: &str,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+        trajectory_steps: usize,
+    ) -> SimulationRequest {
+        self.with_shared_choices(SimulationRequest::pnoise(
+            schematic_name,
+            period,
+            harmonics,
+            output_node,
             start_frequency,
             stop_frequency,
             points,
@@ -4990,6 +5094,51 @@ fn parse_simulate_pxf_sweep(
         parse_simulate_sweep_bounds("PXF", start_text, stop_text, points_text)?;
     let input_sources = parse_simulate_pxf_input_sources(inputs_text)?;
     Ok((start, stop, points, input_sources))
+}
+
+/// Parses the Simulate PNoise chip's output-node field
+/// (`inspector-simulate-pnoise-output-node-input`): the typed node
+/// name, trimmed.
+///
+/// Blank semantics follow the landed core contract (polled in
+/// `icstudio-spice/src/simulate.rs` at implementation time):
+/// `Analysis::Pnoise.output_node` is a `String` and an empty (or
+/// blank) value selects the first non-ground node of the bound
+/// circuit (filled in by the core `resolve` step,
+/// `resolve_pnoise_output_node` -- the noise output-node default in
+/// `String` form, as PAC's empty `input_source` selects the first
+/// source). A blank GUI field therefore passes the empty string
+/// through (never a named error, never a GUI-side default name); a
+/// non-blank field is the caller's typed node name, which the core
+/// validates against the circuit's node names at run time (`unknown
+/// output node '<name>'` -- the Noise output-node philosophy: the
+/// GUI parses the name shape only, never a circuit-dependent
+/// refusal).
+fn parse_simulate_pnoise_output_node(text: &str) -> String {
+    text.trim().to_string()
+}
+
+/// Parses the Simulate PNoise chip's sweep/output fields for one
+/// Simulate-button run: the shared AC start/stop/points fields
+/// through [`parse_simulate_sweep_bounds`] at `PNoise` (finite
+/// positive hertz, positive integer points, then `stop >= start`)
+/// and the output-node field through
+/// [`parse_simulate_pnoise_output_node`] -- in that field order,
+/// after the period/harmonics parses (the handler's parse order:
+/// params -> temperature -> period -> harmonics -> sweep -> output
+/// -> steps, steps parsed last by the handler). The returned output
+/// node is the caller's typed name (or empty per the landed core
+/// contract), verbatim.
+fn parse_simulate_pnoise_sweep(
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+    output_text: &str,
+) -> Result<(f64, f64, usize, String), String> {
+    let (start, stop, points) =
+        parse_simulate_sweep_bounds("PNoise", start_text, stop_text, points_text)?;
+    let output_node = parse_simulate_pnoise_output_node(output_text);
+    Ok((start, stop, points, output_node))
 }
 
 /// Parses the shared Simulate trajectory-steps field
@@ -8412,6 +8561,10 @@ fn simulate_replay_argv_with_pss_and_hb(
         // noise texts above are blank too) would emit no steps
         // token, exactly like the production blank field.
         "",
+        // Blank PNoise output node (appended at the end of the
+        // builder's parameter list with the PNoise slice): never
+        // taken here, exactly like the production blank field.
+        "",
     )
 }
 
@@ -8471,7 +8624,18 @@ fn tran_replay_token(text: &str, constant: f64) -> String {
 /// appended at the END of the parameter list like the PAC slice's
 /// text), then `--start-frequency <t> --stop-frequency <t>
 /// --points <t>` from the shared AC sweep fields, plus
-/// `--pxf-steps <t>` under the PAC arm's omission rule verbatim.
+/// `--pxf-steps <t>` under the PAC arm's omission rule verbatim;
+/// under a PNoise selection `--analysis pnoise --period <t>
+/// --harmonics <t>` plus `--output-node <t>` only when the output
+/// text is non-blank (the landed core contract's omission form --
+/// when the core defaults a blank output node, the omission is the
+/// CLI default; the period/harmonics texts are the shared
+/// PSS-period / HB-harmonics fields', the sweep texts the shared AC
+/// sweep fields'), then `--start-frequency <t> --stop-frequency <t>
+/// --points <t>`, plus `--pnoise-steps <t>` under the PAC arm's
+/// omission rule verbatim. The pnoise output text is appended at
+/// the END of this builder's parameter list (like the tran slice's
+/// texts).
 /// The trajectory-steps text is appended at the END of this
 /// builder's parameter list (like the tran slice's texts).
 /// All texts are the validated trimmed field texts, verbatim like
@@ -8512,6 +8676,7 @@ fn simulate_replay_argv_with_dc_ac_noise(
     pac_input_text: &str,
     pxf_inputs_text: &str,
     trajectory_steps_text: &str,
+    pnoise_output_text: &str,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "simulate".to_string(),
@@ -8646,6 +8811,31 @@ fn simulate_replay_argv_with_dc_ac_noise(
             let trajectory_steps = trajectory_steps_text.trim();
             if !trajectory_steps.is_empty() && trajectory_steps != "0" {
                 argv.push("--pxf-steps".to_string());
+                argv.push(trajectory_steps.to_string());
+            }
+        }
+        SimulationAnalysisChoice::Pnoise => {
+            argv.push("pnoise".to_string());
+            argv.push("--period".to_string());
+            argv.push(pss_period_text.trim().to_string());
+            argv.push("--harmonics".to_string());
+            argv.push(hb_harmonics_text.trim().to_string());
+            let output_node = pnoise_output_text.trim();
+            if !output_node.is_empty() {
+                argv.push("--output-node".to_string());
+                argv.push(output_node.to_string());
+            }
+            argv.push("--start-frequency".to_string());
+            argv.push(ac_start_text.trim().to_string());
+            argv.push("--stop-frequency".to_string());
+            argv.push(ac_stop_text.trim().to_string());
+            argv.push("--points".to_string());
+            argv.push(ac_points_text.trim().to_string());
+            // `--pnoise-steps <t>`: the PAC arm's omission rule
+            // verbatim (trimmed non-empty and not `"0"`).
+            let trajectory_steps = trajectory_steps_text.trim();
+            if !trajectory_steps.is_empty() && trajectory_steps != "0" {
+                argv.push("--pnoise-steps".to_string());
                 argv.push(trajectory_steps.to_string());
             }
         }
@@ -13449,13 +13639,13 @@ struct SchematicForm {
     /// -- PXF has no default probe (see
     /// [`parse_simulate_pxf_input_sources`]).
     simulate_pxf_input_sources: Entity<InputState>,
-    /// Run-only shared PAC/PXF trajectory steps
+    /// Run-only shared PAC/PXF/PNoise trajectory steps
     /// (`inspector-simulate-trajectory-steps-input`, label
-    /// "trajectory steps"): ONE field shared by the Simulate `Pac`
-    /// and `Pxf` chips (the shared AC sweep fields' precedent --
-    /// rendered on its own micro-row under either chip, see
-    /// `trajectory_fields_row`), parsed by the Simulate button only
-    /// under those chips, LAST in each chip's parse order (after
+    /// "trajectory steps"): ONE field shared by the Simulate `Pac`,
+    /// `Pxf`, and `Pnoise` chips (the shared AC sweep fields'
+    /// precedent -- rendered on its own micro-row under any of those
+    /// chips, see `trajectory_fields_row`), parsed by the Simulate
+    /// button only under those chips, LAST in each chip's parse order (after
     /// the sweep and the input source(s), see
     /// [`parse_simulate_trajectory_steps`]). Blank or `0` selects
     /// the HB trajectory (the historical default, byte-identical
@@ -13469,6 +13659,19 @@ struct SchematicForm {
     /// never applied to the schematic, never stored in a
     /// saved-experiment spec.
     simulate_trajectory_steps: Entity<InputState>,
+    /// Run-only PNoise output node
+    /// (`inspector-simulate-pnoise-output-node-input`): rendered
+    /// only while the Simulate `Pnoise` chip is selected (on its own
+    /// micro-row under the chip's period/harmonics row, the PAC
+    /// input-source placement precedent), parsed by the Simulate
+    /// button only under that chip, never applied to the schematic
+    /// and never read by any experiment arm -- experiments gain NO
+    /// PNoise toggle in this slice (deferred, documented), so this
+    /// field is Simulate-chip-only form state like the trajectory
+    /// steps above. Prefilled blank: a blank field's semantics are
+    /// the landed core `resolve` contract for `Analysis::Pnoise`
+    /// (see [`parse_simulate_pnoise_output_node`]).
+    simulate_pnoise_output_node: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
     /// label "PSS measure"): session-only form state, off by default.
     /// When on, every experiment-arm run (corners, Monte Carlo,
@@ -23060,6 +23263,7 @@ impl Workbench {
             pac_input_text,
             pxf_inputs_text,
             trajectory_steps_text,
+            pnoise_output_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let params_text = session
@@ -23187,6 +23391,16 @@ impl Workbench {
                 .as_ref()
                 .map(|form| form.simulate_trajectory_steps.read(cx).value().to_string())
                 .unwrap_or_default();
+            let pnoise_output_text = session
+                .form
+                .as_ref()
+                .map(|form| {
+                    form.simulate_pnoise_output_node
+                        .read(cx)
+                        .value()
+                        .to_string()
+                })
+                .unwrap_or_default();
             Some((
                 session.root.clone(),
                 session.name.clone(),
@@ -23216,6 +23430,7 @@ impl Workbench {
                 pac_input_text,
                 pxf_inputs_text,
                 trajectory_steps_text,
+                pnoise_output_text,
             ))
         })
         else {
@@ -23317,6 +23532,26 @@ impl Workbench {
             // non-blank, so a legacy PXF entry stays byte-identical).
             if !trajectory_steps_text.trim().is_empty() {
                 console_param_pairs.push(("pxfSteps", &trajectory_steps_text));
+            }
+        }
+        if controls.analysis.is_pnoise() {
+            // The PNoise entry's keys (mirroring the PAC site above):
+            // `pnoisePeriod` is the shared period field's text,
+            // `pnoiseHarmonics` the shared harmonics field's,
+            // `pnoiseOutputNode` the PNoise chip's own output field's,
+            // and `pnoiseStart`/`pnoiseStop`/`pnoisePoints` the shared
+            // AC sweep fields' texts.
+            console_param_pairs.push(("pnoisePeriod", &pss_period_text));
+            console_param_pairs.push(("pnoiseHarmonics", &hb_harmonics_text));
+            console_param_pairs.push(("pnoiseOutputNode", &pnoise_output_text));
+            console_param_pairs.push(("pnoiseStart", &ac_start_text));
+            console_param_pairs.push(("pnoiseStop", &ac_stop_text));
+            console_param_pairs.push(("pnoisePoints", &ac_points_text));
+            // `pnoiseSteps`: the PAC arm's rule verbatim (recorded
+            // only when the shared trajectory-steps text is
+            // non-blank, so a legacy entry stays byte-identical).
+            if !trajectory_steps_text.trim().is_empty() {
+                console_param_pairs.push(("pnoiseSteps", &trajectory_steps_text));
             }
         }
         let console_params = console_params_json(&console_param_pairs);
@@ -23548,6 +23783,78 @@ impl Workbench {
                 stop,
                 points,
                 input_sources,
+                trajectory_steps,
+            ))
+        } else {
+            None
+        };
+        // PNoise period/harmonics/sweep/output parse after the PXF
+        // fields (the handler's parse order: params -> temperature
+        // -> period -> harmonics -> sweep -> output -> trajectory
+        // steps, parsed last) and only under the PNoise chip, period
+        // first through the shared PSS period parser, then the
+        // harmonics count, then the shared AC sweep fields and the
+        // output-node field through `parse_simulate_pnoise_sweep`
+        // (blank output semantics per the landed core `resolve`
+        // contract): a blank/invalid field names itself in the same
+        // error slot and nothing is simulated, still before argv
+        // construction below, so its console entry records the plain
+        // params like every other parse failure. Under every other
+        // chip the PNoise fields are not parsed at all.
+        let pnoise_fields = if controls.analysis.is_pnoise() {
+            let period = match parse_simulate_pss_period(&pss_period_text) {
+                Ok(period) => period,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            let harmonics = match parse_simulate_hb_harmonics(&hb_harmonics_text) {
+                Ok(harmonics) => harmonics,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            let (start, stop, points, output_node) = match parse_simulate_pnoise_sweep(
+                &ac_start_text,
+                &ac_stop_text,
+                &ac_points_text,
+                &pnoise_output_text,
+            ) {
+                Ok(sweep) => sweep,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            // Trajectory steps parse LAST in the PNoise branch (after
+            // the sweep and the output node -- the PAC arm's position
+            // verbatim): blank/0 is the HB trajectory; a positive
+            // count is pre-checked against the pure-value floor/cap
+            // (see `parse_simulate_trajectory_steps`).
+            let trajectory_steps = match parse_simulate_trajectory_steps(
+                "PNoise",
+                &trajectory_steps_text,
+                harmonics,
+            ) {
+                Ok(steps) => steps,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            Some((
+                period,
+                harmonics,
+                start,
+                stop,
+                points,
+                output_node,
                 trajectory_steps,
             ))
         } else {
@@ -24011,6 +24318,7 @@ impl Workbench {
                 &pac_input_text,
                 &pxf_inputs_text,
                 &trajectory_steps_text,
+                &pnoise_output_text,
             ),
         );
         let request = if let Some((stop, step)) = tran_stop_step {
@@ -24063,6 +24371,26 @@ impl Workbench {
                 period,
                 harmonics,
                 input_sources,
+                start,
+                stop,
+                points,
+                trajectory_steps,
+            )
+        } else if let Some((
+            period,
+            harmonics,
+            start,
+            stop,
+            points,
+            output_node,
+            trajectory_steps,
+        )) = pnoise_fields
+        {
+            controls.pnoise_request(
+                &name,
+                period,
+                harmonics,
+                &output_node,
                 start,
                 stop,
                 points,
@@ -27881,6 +28209,13 @@ impl Workbench {
             // experiments are HB-trajectory only, so the field is
             // Simulate-chip form state alone.
             simulate_trajectory_steps: cx.new(|cx| InputState::new(window, cx)),
+            // The PNoise output-node field likewise starts blank:
+            // its blank semantics are the landed core `resolve`
+            // contract (see the form-field docs). No queued
+            // saved-experiment load ever seeds it -- experiments gain
+            // NO PNoise toggle, so the field is Simulate-chip form
+            // state alone.
+            simulate_pnoise_output_node: cx.new(|cx| InputState::new(window, cx)),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -54713,11 +55048,59 @@ fn pxf_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> i
         )]))
 }
 
-/// The shared PAC/PXF trajectory-steps field
+/// The PNoise fields, shown only under the Simulate `Pnoise` chip:
+/// the shared period field (id `inspector-simulate-pss-period-input`,
+/// label [`SimulationAnalysisChoice::pss_period_label`] reads
+/// `pnoise period (s)` there) beside the shared HB harmonics field
+/// (`inspector-simulate-hb-harmonics-input`, label `pnoise
+/// harmonics` here), then the PNoise output-node field
+/// (`inspector-simulate-pnoise-output-node-input`, label `pnoise
+/// output`) on its own micro-row (the PAC input-source placement
+/// precedent -- the measured-in-view shape at the 288 px inspector;
+/// the shared trajectory-steps row renders directly below this row
+/// under the chip -- see `trajectory_fields_row`). The output sweep
+/// is the shared AC sweep fields row (rendered by the caller under
+/// `Ac`, `Pac`, `Pxf`, or `Pnoise`); there is deliberately no
+/// time-step field under PNoise (harmonic balance has no integration
+/// step). Blank period / harmonics stay named errors on Simulate
+/// (see [`parse_simulate_pss_period`] /
+/// [`parse_simulate_hb_harmonics`]); blank output semantics are the
+/// landed core contract (see [`parse_simulate_pnoise_output_node`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn pnoise_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(field_row([
+            text_field(
+                "inspector-simulate-pss-period-input",
+                analysis.pss_period_label(),
+                &form.simulate_pss_period,
+            ),
+            text_field(
+                "inspector-simulate-hb-harmonics-input",
+                "pnoise harmonics",
+                &form.simulate_hb_harmonics,
+            ),
+        ]))
+        .child(field_row([text_field(
+            "inspector-simulate-pnoise-output-node-input",
+            "pnoise output",
+            &form.simulate_pnoise_output_node,
+        )]))
+}
+
+/// The shared PAC/PXF/PNoise trajectory-steps field
 /// (`inspector-simulate-trajectory-steps-input`, label
-/// "trajectory steps"), shown only under the Simulate `Pac`/`Pxf`
-/// chips (the shared AC sweep fields' placement precedent -- one
-/// field, two chips) on its own micro-row directly under the chip
+/// "trajectory steps"), shown only under the Simulate `Pac`/`Pxf`/
+/// `Pnoise` chips (the shared AC sweep fields' placement precedent
+/// -- one field, three chips) on its own micro-row directly under the chip
 /// fields (the PAC input-source row's placement), NOT under the
 /// experiment PAC/PXF measure toggles (experiments are
 /// HB-trajectory only in this slice -- see the form-field docs).
@@ -55223,12 +55606,16 @@ fn experiment_pxf_measure_row(pxf_measure: bool, cx: &mut Context<Workbench>) ->
 }
 
 /// The analysis chips on their two micro-rows (the five legacy
-/// chips Op/Tran/Pss/PssAuto/Hb on the first, the Dc/Ac/Noise/Pac/Pxf
-/// chips on the second -- the short PAC and PXF labels join the second
-/// row; their clickability at the 288 px inspector (five chips on the
-/// row, PXF fifth) is measured by the `simulate_pac_*` / `simulate_pxf_*`
-/// GUI tests against this row, and only a miss there would earn them a
-/// dedicated row below): nine chips on one row was measured first at
+/// chips Op/Tran/Pss/PssAuto/Hb on the first, the
+/// Dc/Ac/Noise/Pac/Pxf/Pnoise chips on the second -- the short PAC
+/// and PXF labels join the second row; their clickability at the
+/// 288 px inspector (five chips on the row, PXF fifth) is measured
+/// by the `simulate_pac_*` / `simulate_pxf_*` GUI tests against this
+/// row, and only a miss there would earn them a dedicated row below.
+/// The eleventh chip, PNoise, was measured joining the second row
+/// sixth first (the 5+1 shape) and DOES fit: the `simulate_pnoise_*`
+/// GUI tests find it visible at 288 px and their clicks select it,
+/// so no third row was needed): nine chips on one row was measured first at
 /// the 288 px inspector and does not fit -- the harness finds the
 /// eighth (Noise) chip and reads it visible, but a click at its
 /// centre misses it entirely (the DC chip sixth and the AC chip
@@ -55268,6 +55655,7 @@ fn analysis_chip_rows(
             || choice.is_noise()
             || choice.is_pac()
             || choice.is_pxf()
+            || choice.is_pnoise()
         {
             second_row = second_row.child(chip);
         } else {
@@ -55377,6 +55765,50 @@ fn pxf_summary_row(pxf: &icstudio_spice::PxfSummary) -> impl IntoElement {
                 pxf.trajectory,
                 pxf.trajectory_phase_time,
                 pxf.pss_period_evaluations
+            )
+        ),
+    )
+}
+
+/// The PNoise readout row: the `PnoiseSummary` counters verbatim
+/// (period, harmonics, samples, resolved output node, points, the
+/// adjoint block residual/tail, included/excluded source counts,
+/// the maximum cross-term fraction, the integrated output variance,
+/// and the underlying trajectory counters, plus the trajectory
+/// segment on the PSS path only -- see
+/// [`trajectory_summary_segment`]). Absent on every non-PNoise
+/// summary (the caller gates on `summary.pnoise()`), so those
+/// readouts stay byte-identical; the full-mode densities ride the
+/// sweep summary (`outputDensity` signal).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline
+/// (the chop test at the default stack is the regressor that pins
+/// it).
+#[inline(never)]
+fn pnoise_summary_row(pnoise: &icstudio_spice::PnoiseSummary) -> impl IntoElement {
+    info_row(
+        "inspector-simulate-pnoise",
+        format!(
+            "pnoise: period {:e} s, harmonics {}, samples {}, output {}, points {}, residual {:e}, tail {:e}, included {}, excluded {}, cross fraction max {:e}, integrated variance {:e} V^2, hb newton {}, hb residual {:e}, hb tail {:e}{}",
+            pnoise.period,
+            pnoise.harmonics,
+            pnoise.samples_per_period,
+            pnoise.output_node,
+            pnoise.points,
+            pnoise.residual_ratio,
+            pnoise.tail_ratio,
+            pnoise.included_source_count,
+            pnoise.excluded_source_count,
+            pnoise.cross_term_max_fraction,
+            pnoise.integrated_output_variance,
+            pnoise.hb_newton_iterations,
+            pnoise.hb_residual_ratio,
+            pnoise.hb_tail_ratio,
+            trajectory_summary_segment(
+                pnoise.trajectory,
+                pnoise.trajectory_phase_time,
+                pnoise.pss_period_evaluations
             )
         ),
     )
@@ -55790,6 +56222,26 @@ fn simulation_section(
                 };
                 simulation = simulation.child(pxf_fields_row(form, pxf_choice));
             }
+            // PNoise period/harmonics/output fields (only under the
+            // Simulate Pnoise chip -- no experiment toggle exists for
+            // PNoise in this slice, so unlike the PAC/PXF rows above
+            // this row is chip-only; see `pnoise_fields_row`): the
+            // same micro-row position the PSS/HB/PAC/PXF fields
+            // occupy, so the Op/Tran panel height is byte-identical
+            // and the PNoise tests use the taller window helper like
+            // the PSS/HB/PAC/PXF tests. While an experiment PAC or
+            // PXF measure toggle is on, that toggle's fields row
+            // (above) owns the shared period field, so this row is
+            // suppressed then to keep one period field in the tree
+            // (the PXF row's precedent). Construction lives in
+            // `pnoise_fields_row` (`#[inline(never)]`, outside
+            // `inspector`).
+            if controls.analysis.is_pnoise()
+                && !form.experiment_pac_measure
+                && !form.experiment_pxf_measure
+            {
+                simulation = simulation.child(pnoise_fields_row(form, controls.analysis));
+            }
             // Shared PAC/PXF trajectory-steps field (only under the
             // Simulate Pac/Pxf chips -- one field shared by both,
             // the AC sweep fields' precedent; NOT under the
@@ -55799,7 +56251,10 @@ fn simulation_section(
             // placement measurement). Construction lives in
             // `trajectory_fields_row` (`#[inline(never)]`, outside
             // `inspector`).
-            if controls.analysis.is_pac() || controls.analysis.is_pxf() {
+            if controls.analysis.is_pac()
+                || controls.analysis.is_pxf()
+                || controls.analysis.is_pnoise()
+            {
                 simulation = simulation.child(trajectory_fields_row(form));
             }
             // AC sweep fields (under the AC chip -- the chip's own
@@ -55815,6 +56270,7 @@ fn simulation_section(
             if controls.analysis.is_ac()
                 || controls.analysis.is_pac()
                 || controls.analysis.is_pxf()
+                || controls.analysis.is_pnoise()
                 || form.experiment_pac_measure
                 || form.experiment_pxf_measure
             {
@@ -56777,6 +57233,11 @@ fn simulation_section(
         // `pxf_summary_row`).
         if let Some(pxf) = summary.pxf() {
             simulation = simulation.child(pxf_summary_row(pxf));
+        }
+        // The PNoise row prints the PnoiseSummary counters (see
+        // `pnoise_summary_row`).
+        if let Some(pnoise) = summary.pnoise() {
+            simulation = simulation.child(pnoise_summary_row(pnoise));
         }
         // The DC row prints the DcSummary's bound source, swept node,
         // point count and final (last-point) swept-node value verbatim
@@ -64627,6 +65088,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -64682,6 +65144,7 @@ mod tests {
                 "",
                 &stop_text,
                 &step_text,
+                "",
                 "",
                 "",
                 "",
@@ -67325,6 +67788,7 @@ mod tests {
             " VPROBE ",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -67392,6 +67856,7 @@ mod tests {
             "  ",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -67454,6 +67919,7 @@ mod tests {
             "",
             "",
             "VPROBE",
+            "",
             "",
             "",
         );
@@ -67801,6 +68267,7 @@ mod tests {
                 "VPROBE",
                 "",
                 steps_text,
+                "",
             );
             match expected_steps {
                 Some(steps) => {
@@ -67861,6 +68328,7 @@ mod tests {
                 "",
                 "VPROBE",
                 steps_text,
+                "",
             );
             match expected_steps {
                 Some(steps) => {
@@ -67939,6 +68407,7 @@ mod tests {
             "",
             " VPROBE , IPROBE ",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -68009,6 +68478,7 @@ mod tests {
             "",
             "  ",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -68043,6 +68513,7 @@ mod tests {
             &op_controls,
             &BTreeMap::new(),
             None,
+            "",
             "",
             "",
             "",
@@ -68560,6 +69031,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -68630,6 +69102,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -68678,6 +69151,7 @@ mod tests {
             "100",
             "10000",
             "3",
+            "",
             "",
             "",
             "",
@@ -68754,6 +69228,7 @@ mod tests {
             "",
             "",
             "",
+            "",
         );
         assert_eq!(
             argv,
@@ -68804,6 +69279,7 @@ mod tests {
             "3",
             "out",
             " V1 ",
+            "",
             "",
             "",
             "",
@@ -70440,6 +70916,1118 @@ mod tests {
             assert!(
                 !counters.input_source.is_empty(),
                 "blank input resolves to a named source: {counters:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn simulate_pnoise_request_mirrors_setters_and_clears_adaptive() {
+        // Adaptive on under Tran, then Pnoise selected: cleared (the
+        // generic non-Tran clearing precedent, PNoise included),
+        // toggling there is a no-op, and the PNoise request carries
+        // the same package/solver setters as Op/Tran/PSS/HB/PAC with
+        // adaptive off.
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Tran);
+        controls.toggle_adaptive();
+        assert!(controls.adaptive_enabled());
+        controls.set_analysis(SimulationAnalysisChoice::Pnoise);
+        assert!(!controls.adaptive);
+        assert!(!controls.adaptive_enabled());
+        assert!(!controls.adaptive_available());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
+
+        // The output node threaded here is the typed node name
+        // verbatim; the empty string is the core resolve default
+        // (the first non-ground node -- the landed contract).
+        let request = controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 0);
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::Pnoise {
+                period: 1e-3,
+                harmonics: 5,
+                output_node: "out".to_string(),
+                start_frequency: 200.0,
+                stop_frequency: 20_000.0,
+                points: 3,
+                trajectory_steps: 0,
+            }
+        );
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.model_package, "open_demo_level1");
+        assert_eq!(request.temperature_k, None);
+
+        let request = controls.pnoise_request("rcpac", 1e-3, 5, "", 200.0, 20_000.0, 3, 0);
+        assert!(matches!(
+            request.analysis,
+            icstudio_spice::Analysis::Pnoise {
+                output_node,
+                ..
+            } if output_node.is_empty()
+        ));
+
+        // A positive trajectory-steps count threads verbatim as the
+        // trailing selection (the PSS trajectory; the handler parses
+        // and pre-checks it -- see `parse_simulate_trajectory_steps`).
+        let request = controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 1000);
+        assert!(matches!(
+            request.analysis,
+            icstudio_spice::Analysis::Pnoise {
+                trajectory_steps,
+                ..
+            } if trajectory_steps == 1000
+        ));
+
+        // Solver/package choices thread identically on the PNoise arm.
+        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_model_package(SimulationModelPackageChoice::Bsim4);
+        let request = controls.pnoise_request("rcpac", 1e-3, 5, "out", 200.0, 20_000.0, 3, 0);
+        assert_eq!(request.solver, SolverKind::Sparse);
+        assert_eq!(request.model_package, "open_demo_bsim4");
+
+        // The analysis-independent builder stays total under Pnoise
+        // with the rejected-by-validator placeholder (non-finite
+        // period/bounds, zero harmonics/points, empty output),
+        // exactly like the PSS/HB/DC/AC/Noise/PAC/PXF arms: the
+        // handler never runs a request built this way.
+        let mut placeholder_controls = SimulationControls::default();
+        placeholder_controls.set_analysis(SimulationAnalysisChoice::Pnoise);
+        let placeholder = placeholder_controls.request("rcpac");
+        assert!(matches!(
+            placeholder.analysis,
+            icstudio_spice::Analysis::Pnoise {
+                period,
+                harmonics,
+                ref output_node,
+                start_frequency,
+                stop_frequency,
+                points,
+                trajectory_steps,
+            } if period.is_nan()
+                && harmonics == 0
+                && output_node.is_empty()
+                && start_frequency.is_nan()
+                && stop_frequency.is_nan()
+                && points == 0
+                && trajectory_steps == 0
+        ));
+    }
+
+    #[test]
+    fn simulate_pnoise_sweep_fields_parse_blank_invalid_and_valid() {
+        // Valid: finite positive bounds, positive integer points,
+        // trimmed output node.
+        assert_eq!(
+            parse_simulate_pnoise_sweep(" 200 ", "20000", "3", " out ").expect("pnoise sweep"),
+            (200.0, 20_000.0, 3, "out".to_string())
+        );
+        // Blank output is the empty string, not an error: the
+        // landed core contract resolves it to the first non-ground
+        // node (`resolve_pnoise_output_node` in `icstudio-spice`).
+        assert_eq!(
+            parse_simulate_pnoise_sweep("200", "20000", "3", "  ").expect("blank output"),
+            (200.0, 20_000.0, 3, String::new())
+        );
+        assert_eq!(parse_simulate_pnoise_output_node(" out "), "out");
+        assert_eq!(parse_simulate_pnoise_output_node("   "), "");
+        // Equal start/stop is the core's valid repeated frequency.
+        assert_eq!(
+            parse_simulate_pnoise_sweep("2000", "2000", "1", "out").expect("equal bounds"),
+            (2_000.0, 2_000.0, 1, "out".to_string())
+        );
+        // Blank start (no silent default), bad stop text.
+        let error = parse_simulate_pnoise_sweep("", "20000", "3", "out").expect_err("blank start");
+        assert!(
+            error.contains("simulate PNoise start is required") && error.contains("blank"),
+            "{error}"
+        );
+        let error = parse_simulate_pnoise_sweep("200", "abc", "3", "out").expect_err("bad stop");
+        assert!(
+            error.contains("simulate PNoise stop") && error.contains("'abc'"),
+            "{error}"
+        );
+        // Points: blank, zero, non-integer all named.
+        let error =
+            parse_simulate_pnoise_sweep("200", "20000", "", "out").expect_err("blank points");
+        assert!(
+            error.contains("simulate PNoise points is required") && error.contains("blank"),
+            "{error}"
+        );
+        for text in ["0", "abc"] {
+            let error =
+                parse_simulate_pnoise_sweep("200", "20000", text, "out").expect_err("bad points");
+            assert!(
+                error.contains("simulate PNoise points") && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+        // stop < start: the core `ac_frequencies` bound.
+        let error =
+            parse_simulate_pnoise_sweep("20000", "200", "3", "out").expect_err("stop < start");
+        assert!(
+            error.contains("simulate PNoise stop must be greater than or equal to start"),
+            "{error}"
+        );
+        // Non-positive / non-finite bounds name the field.
+        for text in ["0", "-200", "inf", "NaN"] {
+            let error =
+                parse_simulate_sweep_hz("PNoise", "start", text).expect_err("invalid start");
+            assert!(
+                error.contains("simulate PNoise start") && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+        // The shared trajectory-steps parser reused verbatim at the
+        // PNoise chip: blank/0 is HB, floor/cap named at this chip.
+        assert_eq!(
+            parse_simulate_trajectory_steps("PNoise", "", 1).expect("hb selection"),
+            0
+        );
+        assert_eq!(
+            parse_simulate_trajectory_steps("PNoise", "5", 1).expect("at the floor for H=1"),
+            5
+        );
+        let error = parse_simulate_trajectory_steps("PNoise", "4", 1).expect_err("below floor");
+        assert!(
+            error.contains("simulate PNoise trajectory steps 4 is below the minimum 5"),
+            "{error}"
+        );
+        let error =
+            parse_simulate_trajectory_steps("PNoise", "20001", 1).expect_err("over the cap");
+        assert!(
+            error.contains("simulate PNoise trajectory steps 20001 exceeds the cap 20000"),
+            "{error}"
+        );
+        let error = parse_simulate_trajectory_steps("PNoise", "abc", 1).expect_err("bad text");
+        assert!(
+            error.contains("simulate PNoise trajectory steps")
+                && error.contains("non-negative integer")
+                && error.contains("'abc'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn simulate_pnoise_replay_argv_carries_exact_tokens() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Pnoise);
+        let overrides: BTreeMap<String, String> = [("gain".to_string(), "3".to_string())]
+            .into_iter()
+            .collect();
+        // Exact typed texts (trimmed, verbatim like the temperature
+        // element), period/harmonics/output immediately after
+        // `--analysis pnoise`, then the shared AC sweep tokens, then
+        // `--pnoise-steps` for a positive trajectory selection. The
+        // output text is appended at the END of the builder's
+        // parameter list, like the tran slice's texts.
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcpac",
+            &controls,
+            &overrides,
+            Some(293.25),
+            " 20.1 ",
+            " 1e-3 ",
+            "",
+            " 5 ",
+            "",
+            "",
+            "",
+            "",
+            " 200 ",
+            "20000",
+            " 3 ",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            " 1000 ",
+            " out ",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpac",
+                "--analysis",
+                "pnoise",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "5",
+                "--output-node",
+                "out",
+                "--start-frequency",
+                "200",
+                "--stop-frequency",
+                "20000",
+                "--points",
+                "3",
+                "--pnoise-steps",
+                "1000",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--temperature-celsius",
+                "20.1",
+                "--param",
+                "gain=3",
+            ]
+        );
+
+        // A blank output node omits `--output-node` entirely (the
+        // landed core resolve default: the first non-ground node),
+        // and blank/0 trajectory steps omit `--pnoise-steps` (the
+        // HB trajectory): the omission forms replay the blank-field
+        // run exactly.
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcpac",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "",
+            "5",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "0",
+            "  ",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpac",
+                "--analysis",
+                "pnoise",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "5",
+                "--start-frequency",
+                "200",
+                "--stop-frequency",
+                "20000",
+                "--points",
+                "3",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--param",
+                "gain=3",
+            ]
+        );
+
+        // Non-PNoise entries are unchanged by the PNoise arm: Op
+        // through the comprehensive builder (with stray PNoise texts
+        // present) still carries exactly the Op tokens and no PNoise
+        // tokens (legacy argv byte-identical).
+        controls.set_analysis(SimulationAnalysisChoice::Op);
+        let argv = simulate_replay_argv_with_dc_ac_noise(
+            Path::new("/tmp/proj"),
+            "rcpac",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "",
+            "5",
+            "",
+            "",
+            "",
+            "",
+            "200",
+            "20000",
+            "3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "1000",
+            "out",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcpac",
+                "--analysis",
+                "op",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--param",
+                "gain=3",
+            ]
+        );
+    }
+
+    /// PNoise through the `--param` override runner (the PAC
+    /// override test's harness): at `rval=2k` the RC tau doubles to
+    /// 2 ms and the resistance to 2 kOhm, so the overridden PNoise
+    /// run's `outputDensity` follows the 2 ms / 2 kOhm analytic
+    /// resistor PSD -- proving the runner re-runs the overridden
+    /// netlist with the request's PNoise analysis.
+    #[test]
+    fn simulate_pnoise_with_parameter_overrides_runs_pnoise_analysis() {
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-pnoise-override-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let fixture = pac_rc_fixture();
+        SchematicStore::save(root.path(), 0, &fixture).expect("save rcpac");
+
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Pnoise);
+        let request = controls.pnoise_request("rcpac", 1e-3, 1, "out", 200.0, 20_000.0, 3, 0);
+        let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
+            .into_iter()
+            .collect();
+        let summary = run_simulation_with_parameter_overrides(
+            root.path(),
+            "rcpac",
+            &fixture,
+            &overrides,
+            &request,
+            &icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+                .expect("default structural package"),
+        )
+        .expect("pnoise override run");
+        assert_eq!(summary.analysis(), "pnoise");
+        let counters = summary.pnoise().expect("pnoise counters");
+        assert_eq!(counters.harmonics, 1);
+        assert_eq!(counters.samples_per_period, 9);
+        assert_eq!(counters.output_node, "out");
+        assert_eq!(counters.points, 3);
+        assert_eq!(counters.included_source_count, 1);
+        assert_eq!(counters.excluded_source_count, 1);
+        assert!(counters.residual_ratio <= 1.0 + 1e-6, "{counters:?}");
+        assert!(counters.hb_residual_ratio <= 1.0 + 1e-6, "{counters:?}");
+
+        // Analytic resistor PSD at R = 2 kOhm, tau = 2 ms:
+        // S(f) = 4 k T R / (1 + (2 pi f tau)^2) V^2/Hz (the GUI
+        // analytic test's derivation), asserted at 1e-3 relative.
+        const BAND: f64 = 1.0e-3;
+        let density = summary
+            .sweep()
+            .expect("pnoise sweep")
+            .signals
+            .iter()
+            .find(|signal| signal.name == "outputDensity")
+            .expect("outputDensity signal");
+        assert_eq!(density.preview.len(), 3, "all three points previewed");
+        for (freq, value) in &density.preview {
+            let omega_tau = 2.0 * std::f64::consts::PI * freq * 2.0e-3;
+            let expected = 4.0 * 1.380_649e-23 * 300.15 * 2_000.0 / (1.0 + omega_tau * omega_tau);
+            let rel = (value - expected).abs() / expected;
+            println!("gui pnoise-override: f={freq:e} S={value:e} vs analytic {expected:e}");
+            assert!(
+                rel <= BAND,
+                "f={freq}: {value:e} vs analytic {expected:e} (rel {rel:e})"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pnoise_on_rc_matches_resistor_psd_closed_form(cx: &mut TestAppContext) {
+        let (_root, window, content) = pac_rc_workbench(cx, "simulate-pnoise-rc-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No PNoise (or PSS/HB/PAC) fields under the default Op
+            // selection; the PNoise chip renders inside the 288 px
+            // inspector (visible at its centre -- the harness click
+            // probe; the click below is the clickability measurement
+            // on the chip rows).
+            for field in [
+                "inspector-simulate-pnoise-output-node-input",
+                "inspector-simulate-hb-harmonics-input",
+                "inspector-simulate-pss-period-input",
+                "inspector-simulate-ac-start-input",
+                "inspector-simulate-trajectory-steps-input",
+            ] {
+                assert!(window.try_find(field).is_none(), "{field}");
+            }
+            assert_eq!(
+                window.find("inspector-simulate-analysis-pnoise").selected(),
+                Some(false)
+            );
+            assert!(window.find("inspector-simulate-analysis-pnoise").visible());
+
+            // Baseline Tran run (adaptive on), for the run-id comparison.
+            window.click("inspector-simulate-analysis-tran", cx);
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(true)
+            );
+            window.click("simulate-schematic", cx);
+            let tran_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("tran run label")
+                .to_string();
+            assert!(tran_run.starts_with("run: rcpac-tran-"), "{tran_run}");
+
+            // Selecting Pnoise clears adaptive (non-Tran precedent),
+            // shows the pnoise period/harmonics row, the PNoise
+            // output-node field, the shared trajectory-steps field,
+            // and the shared AC sweep fields exactly once; hides the
+            // time-step field and the Tran defaults row.
+            window.click("inspector-simulate-analysis-pnoise", cx);
+            assert_eq!(
+                window.find("inspector-simulate-analysis-pnoise").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-analysis-tran").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-hint").value(),
+                Some("adaptive: tran only")
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-tran-defaults")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-pss-time-step-input")
+                    .is_none(),
+                "no time-step field under PNoise"
+            );
+            assert!(window.find("inspector-simulate-pss-period-input").visible());
+            assert!(
+                window
+                    .find("inspector-simulate-hb-harmonics-input")
+                    .visible()
+            );
+            assert!(
+                window
+                    .find("inspector-simulate-pnoise-output-node-input")
+                    .visible()
+            );
+            assert!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input")
+                    .visible(),
+                "trajectory-steps field visible (and clickable) under PNoise at 288 px"
+            );
+            for field in [
+                "inspector-simulate-ac-start-input",
+                "inspector-simulate-ac-stop-input",
+                "inspector-simulate-ac-points-input",
+            ] {
+                assert!(window.find(field).visible(), "{field}");
+            }
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pss-period-input-label")
+                    .value(),
+                Some("pnoise period (s)")
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-hb-harmonics-input-label")
+                    .value(),
+                Some("pnoise harmonics")
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pnoise-output-node-input-label")
+                    .value(),
+                Some("pnoise output")
+            );
+
+            // 1 ms LO period (1 kHz), H = 1, output node out, sweep
+            // 200 Hz .. 20 kHz at 3 log points (all clear of the
+            // k = -1 DC crossing at the 1 kHz LO frequency).
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pnoise-output-node-input",
+                "out",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+            window.click("simulate-schematic", cx);
+
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("pnoise run label")
+                .to_string();
+            assert!(run.starts_with("run: rcpac-pnoise-"), "{run}");
+            assert_ne!(run, tran_run, "pnoise identity must differ from tran");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: pnoise")
+            );
+            let pnoise_row = window
+                .find("inspector-simulate-pnoise")
+                .value()
+                .expect("pnoise readout row")
+                .to_string();
+            assert!(
+                pnoise_row.starts_with(
+                    "pnoise: period 1e-3 s, harmonics 1, samples 9, output out, points 3, residual "
+                ),
+                "{pnoise_row}"
+            );
+            assert!(
+                pnoise_row.contains(", included 1, excluded 1,"),
+                "{pnoise_row}"
+            );
+            assert!(pnoise_row.contains(", cross fraction max "), "{pnoise_row}");
+            assert!(
+                pnoise_row.contains(", integrated variance "),
+                "{pnoise_row}"
+            );
+            assert!(pnoise_row.contains(", hb newton "), "{pnoise_row}");
+            assert!(
+                !pnoise_row.contains("trajectory pss"),
+                "HB readout carries no trajectory segment: {pnoise_row}"
+            );
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("inspector-simulate-adaptive").is_none());
+            assert!(window.try_find("inspector-simulate-pac").is_none());
+            assert!(window.try_find("inspector-simulate-hb").is_none());
+            assert!(window.try_find("inspector-simulate-pss").is_none());
+
+            // Analytic resistor PSD, derived in-test: the fixture is
+            // LTI, so PNoise collapses to OP noise at `out` (the core
+            // G1b gate). The only included noise source is R1 (1k;
+            // C1 is excluded by name, the voltage sources are
+            // drives). Its thermal current (4kT/R) sees the parallel
+            // impedance R1 || C1 -- the far end of R1 is AC ground
+            // through the ideal probe/LO voltage sources -- so
+            // S(f) = (4kT/R) * |R/(1+j*2*pi*f*R*C)|^2
+            //      = 4kT*R / (1 + (2*pi*f*tau)^2), tau = 1 ms,
+            // at the nominal 300.15 K the HB context runs at with a
+            // blank temperature field. Band: the GMIN shunt perturbs
+            // the density by ~2e-9 relative (the G1b derivation) and
+            // the Moderate HB stopping rule bounds the trajectory
+            // coefficient far tighter than 1e-3 on this LTI circuit
+            // (the PAC GUI test's derivation); asserted at 1e-3
+            // relative, far tighter than any Op-shaped confusion
+            // (an operating-point readout carries no density at all).
+            const BAND: f64 = 1.0e-3;
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored pnoise summary");
+            assert_eq!(summary.analysis(), "pnoise");
+            let counters = summary.pnoise().expect("pnoise counters");
+            assert!((counters.period - 1e-3).abs() <= 1e-9, "{counters:?}");
+            assert_eq!(counters.harmonics, 1);
+            assert_eq!(counters.samples_per_period, 9);
+            assert_eq!(counters.output_node, "out");
+            assert_eq!(counters.points, 3);
+            assert_eq!(counters.included_source_count, 1);
+            assert_eq!(counters.included_source_classes, vec!["resistor thermal"]);
+            assert_eq!(counters.excluded_source_count, 1);
+            assert_eq!(counters.excluded_source_classes, vec!["capacitor"]);
+            assert!(
+                (0.0..=1.0 + 1e-6).contains(&counters.residual_ratio),
+                "{counters:?}"
+            );
+            assert!(
+                counters.tail_ratio.is_finite() && counters.tail_ratio >= 0.0,
+                "{counters:?}"
+            );
+            assert!(counters.hb_newton_iterations >= 1, "{counters:?}");
+            assert!(
+                (0.0..=1.0 + 1e-6).contains(&counters.hb_residual_ratio),
+                "{counters:?}"
+            );
+            assert!(
+                counters.hb_tail_ratio.is_finite() && counters.hb_tail_ratio >= 0.0,
+                "{counters:?}"
+            );
+            // Constant resistor intensity on an LTI circuit: full ==
+            // diagonal, so the cross fraction is zero to rounding.
+            assert!(
+                counters.cross_term_max_fraction.abs() <= 1e-6,
+                "{counters:?}"
+            );
+            assert!(
+                counters.integrated_output_variance.is_finite()
+                    && counters.integrated_output_variance > 0.0,
+                "{counters:?}"
+            );
+            assert_eq!(counters.trajectory, icstudio_spice::PacTrajectory::Hb);
+            let density = summary
+                .sweep()
+                .expect("pnoise sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == "outputDensity")
+                .expect("outputDensity signal");
+            assert_eq!(density.preview.len(), 3, "all three points previewed");
+            for (freq, value) in &density.preview {
+                let omega_tau = 2.0 * std::f64::consts::PI * freq * 1.0e-3;
+                let expected =
+                    4.0 * 1.380_649e-23 * 300.15 * 1_000.0 / (1.0 + omega_tau * omega_tau);
+                let rel = (value - expected).abs() / expected;
+                println!("gui pnoise-rc: f={freq:e} S={value:e} vs analytic {expected:e}");
+                assert!(
+                    rel <= BAND,
+                    "f={freq}: {value:e} vs analytic {expected:e} (rel {rel:e})"
+                );
+            }
+            // The summary's integrated variance is the core's
+            // log-trapezoidal integral of the same densities
+            // (`PnoiseSolution::integrate`): recompute it in-test
+            // from the previewed analytic band points' neighbours --
+            // instead, pin it against the integral of the previewed
+            // values themselves (the log-trapezoid formula re-derived
+            // here, so a wiring slip in the summary field shows).
+            let preview = &density.preview;
+            let mut integrated = 0.0;
+            for pair in preview.windows(2) {
+                let (f0, s0) = pair[0];
+                let (f1, s1) = pair[1];
+                if f1 > f0 {
+                    integrated += 0.5 * (s0 * f0 + s1 * f1) * (f1 / f0).ln();
+                }
+            }
+            let rel = (counters.integrated_output_variance - integrated).abs() / integrated;
+            assert!(
+                rel <= 1e-9,
+                "integrated variance {} vs recomputed {integrated:e} (rel {rel:e})",
+                counters.integrated_output_variance
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pnoise_pulse_lo_runs_only_on_the_pss_trajectory(cx: &mut TestAppContext) {
+        let (_root, window, content) = pac_pulse_rc_workbench(cx, "simulate-pnoise-pulse-lo-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the refusal must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: rcpacpulse-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-pnoise", cx);
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pnoise-output-node-input",
+                "out",
+            );
+            type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+
+            // Blank steps (HB trajectory): the pulse LO is refused
+            // by name (the sine-only HB source rule), nothing is
+            // simulated, and the previous readout is kept.
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("pulse LO HB refusal")
+                .to_string();
+            assert!(
+                error.contains("pulse"),
+                "HB must refuse the pulse LO by name: {error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "the refusal must keep the previous readout"
+            );
+
+            // Positive steps (PSS trajectory): the pulse LO is
+            // admitted and the densities are finite (the LTI closed
+            // form still holds -- constant resistor intensity,
+            // asserted finite-and-positive plus the analytic band,
+            // printed for the record).
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-trajectory-steps-input",
+                "1000",
+            );
+            window.click("simulate-schematic", cx);
+            assert!(
+                window.try_find("inspector-error").is_none(),
+                "PSS trajectory must admit the pulse LO"
+            );
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("pss pulse pnoise run label")
+                .to_string();
+            assert!(run.starts_with("run: rcpacpulse-pnoise-"), "{run}");
+            let row = window
+                .find("inspector-simulate-pnoise")
+                .value()
+                .expect("pss pulse pnoise readout row")
+                .to_string();
+            assert!(
+                row.contains("trajectory pss steps 1000"),
+                "PSS readout carries the trajectory segment: {row}"
+            );
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored pss pulse pnoise summary");
+            let counters = summary.pnoise().expect("pss pulse pnoise counters");
+            assert_eq!(
+                counters.trajectory,
+                icstudio_spice::PacTrajectory::Pss {
+                    steps_per_period: 1000
+                }
+            );
+            assert_eq!(counters.samples_per_period, 1000);
+            let density = summary
+                .sweep()
+                .expect("pss pulse pnoise sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == "outputDensity")
+                .expect("outputDensity signal");
+            assert_eq!(density.preview.len(), 3, "all three points previewed");
+            for (freq, value) in &density.preview {
+                assert!(
+                    value.is_finite() && *value > 0.0,
+                    "f={freq}: finite positive density, got {value}"
+                );
+                let omega_tau = 2.0 * std::f64::consts::PI * freq * 1.0e-3;
+                let expected =
+                    4.0 * 1.380_649e-23 * 300.15 * 1_000.0 / (1.0 + omega_tau * omega_tau);
+                let rel = (value - expected).abs() / expected;
+                println!("gui pnoise-pulse-pss: f={freq:e} S={value:e} vs analytic {expected:e}");
+                assert!(
+                    rel <= 1.0e-2,
+                    "f={freq}: {value:e} vs analytic {expected:e} (rel {rel:e})"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_pnoise_blank_and_invalid_fields_name_errors_and_keep_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = pac_rc_workbench(cx, "simulate-pnoise-errors-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the failures must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: rcpac-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-pnoise", cx);
+            macro_rules! assert_readout_kept {
+                () => {
+                    assert_eq!(
+                        window
+                            .find("inspector-simulate-run")
+                            .value()
+                            .map(|value| value.to_string()),
+                        Some(kept_run.clone()),
+                        "pnoise field failure must keep the previous readout"
+                    )
+                };
+            }
+            macro_rules! fill_valid_pnoise_fields {
+                () => {
+                    type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+                    type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+                    type_into(
+                        window,
+                        cx,
+                        "inspector-simulate-pnoise-output-node-input",
+                        "out",
+                    );
+                    type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+                    type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+                    type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+                };
+            }
+            macro_rules! form_field {
+                ($field:ident, $what:expr) => {
+                    content
+                        .read(cx)
+                        .schematic
+                        .as_ref()
+                        .and_then(|canvas| canvas.session.as_ref())
+                        .and_then(|session| session.form.as_ref())
+                        .map(|form| form.$field.clone())
+                        .expect($what)
+                };
+            }
+
+            // Blank period (everything else valid): the shared PSS
+            // period parser names it first (the handler's parse
+            // order), nothing simulated.
+            fill_valid_pnoise_fields!();
+            let period_state = form_field!(simulate_pss_period, "pnoise period field");
+            set_input_value(window, cx, &period_state, "");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank period error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS period is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Valid period, blank harmonics: the shared HB parser
+            // names it.
+            set_input_value(window, cx, &period_state, "1e-3");
+            let harmonics_state = form_field!(simulate_hb_harmonics, "pnoise harmonics field");
+            set_input_value(window, cx, &harmonics_state, "");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank harmonics error")
+                .to_string();
+            assert!(
+                error.contains("simulate HB harmonics is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Harmonics 0 and 11: named, echoing the typed text.
+            for text in ["0", "11"] {
+                set_input_value(window, cx, &harmonics_state, text);
+                window.click("simulate-schematic", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid harmonics error")
+                    .to_string();
+                assert!(
+                    error.contains("simulate HB harmonics") && error.contains(&format!("'{text}'")),
+                    "{error}"
+                );
+                assert_readout_kept!();
+            }
+            set_input_value(window, cx, &harmonics_state, "1");
+
+            // Sweep points 0 and abc: named at the PNoise chip,
+            // echoing the text.
+            let points_state =
+                form_field!(simulate_ac_points, "pnoise points field (shared AC points)");
+            for text in ["0", "abc"] {
+                set_input_value(window, cx, &points_state, text);
+                window.click("simulate-schematic", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid points error")
+                    .to_string();
+                assert!(
+                    error.contains("simulate PNoise points")
+                        && error.contains(&format!("'{text}'")),
+                    "{error}"
+                );
+                assert_readout_kept!();
+            }
+            set_input_value(window, cx, &points_state, "3");
+
+            // stop < start: the core-mirrored bound, named.
+            let start_state = form_field!(simulate_ac_stop, "pnoise stop field (shared AC stop)");
+            set_input_value(window, cx, &start_state, "100");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("stop<start error")
+                .to_string();
+            assert!(
+                error.contains("simulate PNoise stop must be greater than or equal to start"),
+                "{error}"
+            );
+            assert_readout_kept!();
+            set_input_value(window, cx, &start_state, "20000");
+
+            // Trajectory steps (parsed last): non-integer text, the
+            // pure-value floor for H = 1, and the 20000 cap all name
+            // themselves at the PNoise chip.
+            let steps_state = form_field!(simulate_trajectory_steps, "trajectory steps field");
+            for text in ["abc", "-1"] {
+                set_input_value(window, cx, &steps_state, text);
+                window.click("simulate-schematic", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("bad trajectory steps error")
+                    .to_string();
+                assert!(
+                    error.contains("simulate PNoise trajectory steps")
+                        && error.contains("non-negative integer")
+                        && error.contains(&format!("'{text}'")),
+                    "{text}: {error}"
+                );
+                assert_readout_kept!();
+            }
+            set_input_value(window, cx, &steps_state, "4");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("below-floor steps error")
+                .to_string();
+            assert!(
+                error.contains("simulate PNoise trajectory steps 4 is below the minimum 5"),
+                "{error}"
+            );
+            assert_readout_kept!();
+            set_input_value(window, cx, &steps_state, "20001");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("over-cap steps error")
+                .to_string();
+            assert!(
+                error.contains("simulate PNoise trajectory steps 20001 exceeds the cap 20000"),
+                "{error}"
+            );
+            assert_readout_kept!();
+            set_input_value(window, cx, &steps_state, "");
+
+            // Unknown output node: the core resolve refuses it by
+            // name at run time, previous readout kept.
+            let output_state = form_field!(simulate_pnoise_output_node, "pnoise output field");
+            set_input_value(window, cx, &output_state, "NOPE");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("unknown output node error")
+                .to_string();
+            assert!(error.contains("unknown output node 'NOPE'"), "{error}");
+            assert_readout_kept!();
+
+            // Blank output (the landed core contract): passes empty
+            // and the core resolves the first non-ground node, so
+            // the same valid fields now simulate successfully.
+            set_input_value(window, cx, &output_state, "");
+            window.click("simulate-schematic", cx);
+            assert!(
+                window.try_find("inspector-error").is_none(),
+                "blank output must run through the core default, error: {:?}",
+                window.find("inspector-error").value()
+            );
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("defaulted pnoise run label")
+                .to_string();
+            assert!(run.starts_with("run: rcpac-pnoise-"), "{run}");
+            assert_ne!(run, kept_run, "the blank-output run is the PNoise run");
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored defaulted pnoise summary");
+            let counters = summary.pnoise().expect("pnoise counters");
+            assert!(
+                !counters.output_node.is_empty() && counters.output_node != "0",
+                "blank output resolves to the first non-ground node: {counters:?}"
             );
         })
         .unwrap();
