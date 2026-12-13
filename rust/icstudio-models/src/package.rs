@@ -31,6 +31,30 @@ pub struct DiodeModel {
     /// disables the temperature scaling entirely. The explicit
     /// `thermal_voltage` field is *not* rescaled with temperature.
     pub xti: f64,
+    /// Series resistance `RS` in ohms between the terminals and the
+    /// internal junction: the terminal current solves
+    /// `Id = Ishockley(Vd - Id * RS)`. `0.0` (the default) disables it
+    /// and is bit-identical to the historical subset.
+    pub rs: f64,
+    /// Zero-bias junction capacitance `CJO` in farads. Junction charge
+    /// is active iff `cjo > 0.0` (and then `pb` must be in `(0, 10]`,
+    /// see [`DiodeModel::validate`]); `cjo == 0.0` ignores `pb`/`m`.
+    pub cjo: f64,
+    /// Junction grading coefficient `M` (dimensionless, `[0, 1]` when
+    /// validated). Only read when `cjo > 0.0`.
+    pub m: f64,
+    /// Junction built-in potential `PB` in volts. Only read when
+    /// `cjo > 0.0`; must then be in `(0, 10]`.
+    pub pb: f64,
+    /// Transit time `TT` in seconds (diffusion charge). `0.0` (the
+    /// default) disables diffusion charge.
+    pub tt: f64,
+    /// Reverse-breakdown voltage `BV` in volts (magnitude). Breakdown
+    /// conduction is active iff `bv > 0.0` and `ibv > 0.0`.
+    pub bv: f64,
+    /// Breakdown current `IBV` in amperes (magnitude at the knee
+    /// `Vj = -BV`). Inert unless `bv > 0.0`.
+    pub ibv: f64,
 }
 
 impl Default for DiodeModel {
@@ -40,6 +64,13 @@ impl Default for DiodeModel {
             emission: 1.0,
             thermal_voltage: 0.025_852,
             xti: 0.0,
+            rs: 0.0,
+            cjo: 0.0,
+            m: 0.0,
+            pb: 0.0,
+            tt: 0.0,
+            bv: 0.0,
+            ibv: 0.0,
         }
     }
 }
@@ -91,7 +122,67 @@ impl DiodeModel {
                 self.xti
             )));
         }
+        if !self.rs.is_finite() || self.rs < 0.0 {
+            return Err(invalid_error(format!(
+                "diode model series resistance RS must be finite and non-negative, got {}",
+                self.rs
+            )));
+        }
+        if !self.cjo.is_finite() || self.cjo < 0.0 {
+            return Err(invalid_error(format!(
+                "diode model zero-bias junction capacitance CJO must be finite and non-negative, got {}",
+                self.cjo
+            )));
+        }
+        if !self.pb.is_finite() {
+            return Err(invalid_error(format!(
+                "diode model built-in potential PB must be finite, got {}",
+                self.pb
+            )));
+        }
+        if self.cjo > 0.0 && !(self.pb > 0.0 && self.pb <= 10.0) {
+            return Err(invalid_error(format!(
+                "diode model built-in potential PB must be in (0, 10] when CJO > 0, got {}",
+                self.pb
+            )));
+        }
+        if !self.m.is_finite() || !(0.0..=1.0).contains(&self.m) {
+            return Err(invalid_error(format!(
+                "diode model junction grading coefficient M must be in [0, 1], got {}",
+                self.m
+            )));
+        }
+        if !self.tt.is_finite() || self.tt < 0.0 {
+            return Err(invalid_error(format!(
+                "diode model transit time TT must be finite and non-negative, got {}",
+                self.tt
+            )));
+        }
+        if !self.bv.is_finite() || self.bv < 0.0 {
+            return Err(invalid_error(format!(
+                "diode model breakdown voltage BV must be finite and non-negative, got {}",
+                self.bv
+            )));
+        }
+        if !self.ibv.is_finite() || self.ibv < 0.0 {
+            return Err(invalid_error(format!(
+                "diode model breakdown current IBV must be finite and non-negative, got {}",
+                self.ibv
+            )));
+        }
         Ok(())
+    }
+
+    /// Whether the card carries any charge (`cjo > 0` junction charge
+    /// or `tt > 0` diffusion charge). The default card carries none.
+    pub fn has_charges(&self) -> bool {
+        self.cjo > 0.0 || self.tt > 0.0
+    }
+
+    /// Whether reverse-breakdown conduction is active (`bv > 0` and
+    /// `ibv > 0`; either field alone is inert).
+    pub fn has_breakdown(&self) -> bool {
+        self.bv > 0.0 && self.ibv > 0.0
     }
 }
 
@@ -500,6 +591,35 @@ mod tests {
         assert_eq!(card.emission, 1.0);
         assert_eq!(card.thermal_voltage, 0.025_852);
         assert_eq!(card.xti, 0.0);
+        // Completeness fields default off (0.0): bit-identical legacy.
+        assert_eq!(card.rs, 0.0);
+        assert_eq!(card.cjo, 0.0);
+        assert_eq!(card.m, 0.0);
+        assert_eq!(card.pb, 0.0);
+        assert_eq!(card.tt, 0.0);
+        assert_eq!(card.bv, 0.0);
+        assert_eq!(card.ibv, 0.0);
+        assert!(!card.has_charges());
+        assert!(!card.has_breakdown());
+        // Charge semantics: tt alone is diffusion charge; cjo needs pb.
+        assert!(DiodeModel { tt: 1e-9, ..card }.has_charges());
+        assert!(
+            DiodeModel {
+                cjo: 1e-12,
+                pb: 0.8,
+                ..card
+            }
+            .has_charges()
+        );
+        assert!(
+            DiodeModel {
+                bv: 5.0,
+                ibv: 1e-3,
+                ..card
+            }
+            .has_breakdown()
+        );
+        assert!(!DiodeModel { bv: 5.0, ..card }.has_breakdown());
 
         let model = DeviceModel::Diode(card);
         assert_eq!(model.family(), "diode");
@@ -587,6 +707,70 @@ mod tests {
                 },
                 "XTI must be finite",
             ),
+            (
+                DiodeModel { rs: -1.0, ..card },
+                "series resistance RS must be finite and non-negative",
+            ),
+            (
+                DiodeModel {
+                    rs: f64::NAN,
+                    ..card
+                },
+                "series resistance RS must be finite and non-negative",
+            ),
+            (
+                DiodeModel {
+                    cjo: -1e-12,
+                    ..card
+                },
+                "zero-bias junction capacitance CJO must be finite and non-negative",
+            ),
+            (
+                DiodeModel {
+                    pb: f64::NAN,
+                    ..card
+                },
+                "built-in potential PB must be finite",
+            ),
+            (
+                DiodeModel {
+                    cjo: 1e-12,
+                    pb: 0.0,
+                    ..card
+                },
+                "built-in potential PB must be in (0, 10] when CJO > 0",
+            ),
+            (
+                DiodeModel {
+                    cjo: 1e-12,
+                    pb: 11.0,
+                    ..card
+                },
+                "built-in potential PB must be in (0, 10] when CJO > 0",
+            ),
+            (
+                DiodeModel { m: -0.1, ..card },
+                "junction grading coefficient M must be in [0, 1]",
+            ),
+            (
+                DiodeModel { m: 1.1, ..card },
+                "junction grading coefficient M must be in [0, 1]",
+            ),
+            (
+                DiodeModel { tt: -1e-9, ..card },
+                "transit time TT must be finite and non-negative",
+            ),
+            (
+                DiodeModel { bv: -5.0, ..card },
+                "breakdown voltage BV must be finite and non-negative",
+            ),
+            (
+                DiodeModel {
+                    ibv: f64::INFINITY,
+                    ..card
+                },
+                "breakdown current IBV must be finite and non-negative",
+            ),
         ];
         for (bad, wording) in refusals {
             let error = DeviceModel::Diode(bad).validate().unwrap_err();
@@ -597,5 +781,20 @@ mod tests {
         // A negative (but finite) XTI is physical in the subset
         // power law and stays valid.
         DiodeModel { xti: -2.0, ..card }.validate().unwrap();
+        // PB range is only enforced when junction charge is active;
+        // with cjo == 0 a finite PB is ignored, as are m/tt for charge.
+        DiodeModel { pb: 11.0, ..card }.validate().unwrap();
+        DiodeModel {
+            cjo: 1e-12,
+            pb: 10.0,
+            m: 1.0,
+            rs: 10.0,
+            tt: 1e-9,
+            bv: 5.0,
+            ibv: 1e-3,
+            ..card
+        }
+        .validate()
+        .unwrap();
     }
 }

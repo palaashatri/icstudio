@@ -1578,9 +1578,23 @@ impl Circuit {
                     validate_diode_card(name, model)?;
                     let v =
                         operating_point.voltage_at(*anode) - operating_point.voltage_at(*cathode);
-                    let (_, g) =
-                        diode_current_at_temperature(v, model, self.effective_temperature_k());
-                    complex_g(&mut matrix, *anode, *cathode, nodes, Complex::real(g));
+                    let temperature_k = self.effective_temperature_k();
+                    let (_, g) = diode_current_at_temperature(v, model, temperature_k);
+                    // Unlike the Level-1 gate charge (conductive-only in
+                    // AC, see the Mosfet arm below), the diode charge is
+                    // a two-terminal charge `Q(Vd)` with
+                    // `Q_anode + Q_cathode = 0`, so its small-signal
+                    // susceptance `jw * dQ/dVd` at the operating point
+                    // is a physical (reciprocal) stamp. Charge-free
+                    // cards (the default) remain conductive-only,
+                    // bit-identical.
+                    let value = if model.has_charges() {
+                        let (_, capacitance) = diode_charge_at_temperature(v, model, temperature_k);
+                        Complex::new(g, omega * capacitance)
+                    } else {
+                        Complex::real(g)
+                    };
+                    complex_g(&mut matrix, *anode, *cathode, nodes, value);
                 }
                 Element::Mosfet {
                     drain,
@@ -2551,6 +2565,34 @@ impl Circuit {
                     system.add_g(*anode, *cathode, conductance);
                     system.add_i(*anode, -equivalent);
                     system.add_i(*cathode, equivalent);
+                    // Junction/diffusion displacement currents, backward
+                    // Euler from the previous accepted point, exactly as
+                    // the MOSFET charge stamps below: charges evaluated
+                    // at the same pnjlim-limited terminal voltage as the
+                    // conduction current (internal limiting when RS > 0),
+                    // open outside transient analysis. A charge-free
+                    // card (the default) stamps nothing.
+                    if let Some(state) = transient
+                        && model.has_charges()
+                    {
+                        let previous_v = node_voltage(state.previous, nodes, *anode)
+                            - node_voltage(state.previous, nodes, *cathode);
+                        let temperature_k = self.effective_temperature_k();
+                        let (charge_now, capacitance) =
+                            diode_charge_at_temperature(v, model, temperature_k);
+                        let (charge_previous, _) =
+                            diode_charge_at_temperature(previous_v, model, temperature_k);
+                        stamp_diode_charges(
+                            system,
+                            *anode,
+                            *cathode,
+                            v,
+                            charge_now,
+                            capacitance,
+                            charge_previous,
+                            state.time_step,
+                        );
+                    }
                 }
                 Element::Mosfet {
                     drain,
@@ -2960,11 +3002,67 @@ fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> f64 {
 /// `temperature_k` exactly as [`diode_current_at_temperature`] derives
 /// them (emission-scaled thermal voltage; temperature-adjusted
 /// saturation current through the card's `xti` law).
+///
+/// With series resistance the limiter wraps the *internal* junction
+/// voltage: both terminal iterates are mapped to their internal
+/// voltages (see [`diode_internal_voltage`]), [`pnjlim`] limits the
+/// internal step, and the result is mapped back to the terminal
+/// voltage `Vj_lim + RS * Id_junction(Vj_lim)` that realises it, so
+/// the stamp companion built at the returned voltage evaluates the
+/// limited junction. `RS = 0` is the historical direct `pnjlim` on
+/// the terminal (== internal) voltage, bit-identical.
 fn limited_diode_voltage(vnew: f64, vold: f64, model: &DiodeModel, temperature_k: f64) -> f64 {
     let vt = model.emission * model.thermal_voltage;
     let saturation_current = model.saturation_current_at_temperature(temperature_k);
     let vcrit = diode_critical_voltage(vt, saturation_current);
-    pnjlim(vnew, vold, vt, vcrit)
+    if model.rs == 0.0 {
+        let limited = pnjlim(vnew, vold, vt, vcrit);
+        return limited_breakdown_voltage(limited, vold, vt, model.bv, model.has_breakdown());
+    }
+    let vj_new = diode_internal_voltage(vnew, saturation_current, vt, vcrit, model);
+    let vj_old = diode_internal_voltage(vold, saturation_current, vt, vcrit, model);
+    let vj_lim = pnjlim(vj_new, vj_old, vt, vcrit);
+    let vj_lim = limited_breakdown_voltage(vj_lim, vj_old, vt, model.bv, model.has_breakdown());
+    let current = diode_junction_at(vj_lim, saturation_current, vt, vcrit, model).current;
+    vj_lim + model.rs * current
+}
+
+/// Past-knee step limiting for the breakdown exponential, applied to
+/// the internal voltage after [`pnjlim`] (which limits the forward
+/// Shockley excursion but passes a reverse step from a non-negative
+/// previous iterate through unlimited — harmless for the saturating
+/// reverse Shockley current, fatal for the exponential breakdown
+/// branch evaluated arbitrarily far past the knee, where the capped
+/// current/conductance pair sends Newton to absurd voltages).
+///
+/// In overdrive-below-the-knee coordinates `u = -(Vj + BV) > 0` past
+/// the knee, an evaluated point may move at most `2 * vt` deeper
+/// than the previous evaluated point (or at most `2 * vt` past the
+/// knee from a not-yet-past-knee previous point, where the branch
+/// current is at most `IBV * e^2`). Moves back toward the knee and
+/// steps within `2 * vt` pass through unchanged, so near a solution
+/// the iteration is exact Newton. Inert when breakdown is inactive.
+fn limited_breakdown_voltage(
+    vnew: f64,
+    vold: f64,
+    vt: f64,
+    bv: f64,
+    breakdown_active: bool,
+) -> f64 {
+    if !breakdown_active || vt <= 0.0 || bv <= 0.0 {
+        return vnew;
+    }
+    let u_new = -(vnew + bv);
+    if u_new <= 0.0 {
+        return vnew;
+    }
+    let u_old = -(vold + bv);
+    let max_u = if u_old > 0.0 {
+        u_old + 2.0 * vt
+    } else {
+        2.0 * vt
+    };
+    if u_new > max_u { -bv - max_u } else { vnew }
 }
 
 /// Real MNA system being stamped.
@@ -3132,12 +3230,255 @@ pub(crate) fn diode_current_at_temperature(
     // The critical voltage bounds the exponential so Newton stays finite.
     // Shared with the pnjlim limiter so both see the identical cap.
     let vcrit = diode_critical_voltage(vt, saturation_current);
-    let effective = v.min(vcrit);
+    if model.rs == 0.0 && !model.has_breakdown() {
+        // Historical subset evaluation, operation-for-operation: with
+        // every completeness field at its default this path is
+        // bit-identical to the pre-completeness evaluator.
+        let effective = v.min(vcrit);
+        let x = (effective / vt).clamp(-100.0, vcrit / vt);
+        let exponential = x.exp();
+        let current = saturation_current * (exponential - 1.0);
+        let conductance = saturation_current / vt * exponential;
+        return (current, conductance);
+    }
+    let vj = diode_internal_voltage(v, saturation_current, vt, vcrit, model);
+    let junction = diode_junction_at(vj, saturation_current, vt, vcrit, model);
+    // Terminal stamp conductance with series resistance: differentiating
+    // `Id = Idj(Vj)`, `Vj = Vd - Id * RS` gives
+    // `dId/dVd = gd_j / (1 + RS * gd_j)` (the stamp-convention junction
+    // conductance above), so stamps and noise see the terminal value.
+    let conductance = if model.rs == 0.0 {
+        junction.conductance_stamp
+    } else {
+        junction.conductance_stamp / (1.0 + model.rs * junction.conductance_stamp)
+    };
+    (junction.current, conductance)
+}
+
+/// One intrinsic-junction evaluation at internal voltage `vj`: the
+/// capped Shockley current (plus the capped breakdown branch when
+/// active), its stamp conductance (the historical returned
+/// conductance, kept at the cap value in capped regions), its true
+/// derivative `dId/dVj` (zero where a clamp is active), and the
+/// capped Shockley exponential the diffusion charge reuses.
+struct DiodeJunction {
+    current: f64,
+    conductance_stamp: f64,
+    conductance_true: f64,
+    exponential: f64,
+    shock_uncapped: bool,
+}
+
+fn diode_junction_at(
+    vj: f64,
+    saturation_current: f64,
+    vt: f64,
+    vcrit: f64,
+    model: &DiodeModel,
+) -> DiodeJunction {
+    let effective = vj.min(vcrit);
     let x = (effective / vt).clamp(-100.0, vcrit / vt);
     let exponential = x.exp();
-    let current = saturation_current * (exponential - 1.0);
-    let conductance = saturation_current / vt * exponential;
-    (current, conductance)
+    let raw = vj / vt;
+    // The Shockley true derivative is the stamp value inside the
+    // uncapped window and zero on either clamp (above `vcrit` the
+    // capped current is constant; below `-100 * vt` the floored
+    // exponent is constant).
+    let shock_uncapped = raw <= vcrit / vt && raw >= -100.0;
+    let shock_current = saturation_current * (exponential - 1.0);
+    let shock_conductance = saturation_current / vt * exponential;
+    let mut current = shock_current;
+    let mut conductance_stamp = shock_conductance;
+    let mut conductance_true = if shock_uncapped {
+        shock_conductance
+    } else {
+        0.0
+    };
+    if model.has_breakdown() && vj < -model.bv {
+        // `Id += -IBV * exp(-(Vj + BV) / vt)`, exponent capped at the
+        // same `vcrit / vt` bound the Shockley branch uses, so the
+        // branch is finite (never inf/NaN from a valid card) however
+        // far below the knee `vj` sits. Its derivative wrt `Vj` is
+        // positive (`IBV / vt * exp(...)`), zero-true past the cap.
+        let y_raw = -(vj + model.bv) / vt;
+        let y = y_raw.min(vcrit / vt);
+        let breakdown_exponential = y.exp();
+        current += -model.ibv * breakdown_exponential;
+        let breakdown_conductance = model.ibv / vt * breakdown_exponential;
+        conductance_stamp += breakdown_conductance;
+        if y_raw < vcrit / vt {
+            conductance_true += breakdown_conductance;
+        }
+    }
+    DiodeJunction {
+        current,
+        conductance_stamp,
+        conductance_true,
+        exponential,
+        shock_uncapped,
+    }
+}
+
+/// Internal junction voltage for a terminal voltage `v`:
+/// `Vj = v - RS * Id_junction(Vj)`, solved by bisection on `Vj`
+/// (the residual `Vj + RS * Id_junction(Vj) - v` is monotone
+/// non-decreasing in `Vj`, mirroring the BSIM4 `RDS` bisection in
+/// `icstudio-models`). The bracket uses the capped junction-current
+/// bounds: the Shockley cap `Is (exp(vcrit/vt) - 1)` above and the
+/// floored-Shockley-plus-capped-breakdown bound below, so the root
+/// always lies inside `[v - RS * Id_max, v - RS * Id_min]`.
+/// `RS = 0` returns `v` unchanged.
+fn diode_internal_voltage(
+    v: f64,
+    saturation_current: f64,
+    vt: f64,
+    vcrit: f64,
+    model: &DiodeModel,
+) -> f64 {
+    if model.rs == 0.0 {
+        return v;
+    }
+    let id_max = saturation_current * ((vcrit / vt).exp() - 1.0);
+    let mut id_min = saturation_current * ((-100.0_f64).exp() - 1.0);
+    if model.has_breakdown() {
+        id_min += -model.ibv * (vcrit / vt).exp();
+    }
+    let residual = |vj: f64| {
+        vj + model.rs * diode_junction_at(vj, saturation_current, vt, vcrit, model).current - v
+    };
+    let mut low = v - model.rs * id_max;
+    let mut high = v - model.rs * id_min;
+    if high < low {
+        std::mem::swap(&mut low, &mut high);
+    }
+    for _ in 0..100 {
+        let middle = 0.5 * (low + high);
+        if high - low <= 1.0e-14 * middle.abs().max(1.0) {
+            break;
+        }
+        if residual(middle) > 0.0 {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    0.5 * (low + high)
+}
+
+/// True terminal derivative `dId/dVd` at device temperature: the
+/// derivative of the current [`diode_current_at_temperature`]
+/// actually returns, including the series-resistance factor
+/// `gd_term_true = gd_j_true / (1 + RS * gd_j_true)` and zero in
+/// capped regions. This is the HB/PAC Jacobian convention (a
+/// Jacobian must differentiate the evaluated residual); stamps and
+/// noise keep the returned stamp conductance instead.
+pub(crate) fn diode_true_conductance_at_temperature(
+    v: f64,
+    model: &DiodeModel,
+    temperature_k: f64,
+) -> f64 {
+    let saturation_current = model.saturation_current_at_temperature(temperature_k);
+    let vt = model.emission * model.thermal_voltage;
+    let vcrit = diode_critical_voltage(vt, saturation_current);
+    let vj = diode_internal_voltage(v, saturation_current, vt, vcrit, model);
+    let junction = diode_junction_at(vj, saturation_current, vt, vcrit, model);
+    if model.rs == 0.0 {
+        junction.conductance_true
+    } else {
+        junction.conductance_true / (1.0 + model.rs * junction.conductance_true)
+    }
+}
+
+/// Floor on `1 - Vj/PB` in the diode junction charge, mirroring the
+/// Level-1 junction-charge clamp (`JUNCTION_ARGUMENT_FLOOR` there):
+/// beyond `Vj = PB * (1 - floor)` the charge continues linearly at
+/// the clamped capacitance instead of diverging at `Vj = PB`.
+const DIODE_JUNCTION_ARGUMENT_FLOOR: f64 = 0.05;
+
+/// Diode terminal charge `Q(Vj)` (anode charge; cathode is `-Q`) at
+/// the internal voltage `vj`, and its true internal capacitance
+/// `dQ/dVj`:
+///
+/// - diffusion: `TT * Is * (exp_capped(Vj) - 1) / vt`, reusing the
+///   conduction branch's capped exponential (true derivative zero
+///   where that cap/floor is active);
+/// - junction (`CJO > 0`, `PB` validated in `(0, 10]`):
+///   `CJO * PB / (1 - M) * (1 - (1 - Vj/PB)^(1 - M))` for
+///   `Vj <= PB * (1 - floor)`, continued linearly at the clamped
+///   capacitance `CJO * floor^(-M)` beyond it (the Level-1
+///   `junction_charge` pattern); at `M = 1` the formula's limit
+///   `-CJO * PB * ln(1 - Vj/PB)` is used so the validated endpoint
+///   stays finite. Derivative `CJO * (1 - Vj/PB)^(-M)` inside.
+fn diode_charge_at_internal(
+    vj: f64,
+    saturation_current: f64,
+    vt: f64,
+    junction: &DiodeJunction,
+    model: &DiodeModel,
+) -> (f64, f64) {
+    let mut charge = 0.0;
+    let mut capacitance = 0.0;
+    if model.tt > 0.0 {
+        charge += model.tt * saturation_current * (junction.exponential - 1.0) / vt;
+        if junction.shock_uncapped {
+            // Exact derivative of the diffusion charge above wrt Vj
+            // (`TT * Is * exp / vt^2`); zero where the conduction cap
+            // makes the charge constant.
+            capacitance += model.tt * saturation_current / (vt * vt) * junction.exponential;
+        }
+    }
+    if model.cjo > 0.0 && model.pb > 0.0 {
+        let pb = model.pb;
+        let clamp_voltage = pb * (1.0 - DIODE_JUNCTION_ARGUMENT_FLOOR);
+        let clamped_charge = |argument: f64| {
+            if model.m == 1.0 {
+                -model.cjo * pb * argument.ln()
+            } else {
+                model.cjo * pb / (1.0 - model.m) * (1.0 - argument.powf(1.0 - model.m))
+            }
+        };
+        if vj <= clamp_voltage {
+            let argument = 1.0 - vj / pb;
+            charge += clamped_charge(argument);
+            capacitance += model.cjo * argument.powf(-model.m);
+        } else {
+            let clamped_capacitance = model.cjo * DIODE_JUNCTION_ARGUMENT_FLOOR.powf(-model.m);
+            charge += clamped_charge(DIODE_JUNCTION_ARGUMENT_FLOOR)
+                + clamped_capacitance * (vj - clamp_voltage);
+            capacitance += clamped_capacitance;
+        }
+    }
+    (charge, capacitance)
+}
+
+/// Diode anode charge and terminal capacitance `dQ/dVd` at a
+/// terminal voltage and device temperature. The terminal
+/// capacitance is the internal `dQ/dVj` times the true internal-
+/// voltage derivative `dVj/dVd = 1 / (1 + RS * gd_j_true)`, so with
+/// `RS > 0` the charge seen from the terminals is the charge at the
+/// solved internal voltage, differentiated through the implicit
+/// solve. Zero charge/capacitance for a charge-free card.
+pub(crate) fn diode_charge_at_temperature(
+    v: f64,
+    model: &DiodeModel,
+    temperature_k: f64,
+) -> (f64, f64) {
+    if !model.has_charges() {
+        return (0.0, 0.0);
+    }
+    let saturation_current = model.saturation_current_at_temperature(temperature_k);
+    let vt = model.emission * model.thermal_voltage;
+    let vcrit = diode_critical_voltage(vt, saturation_current);
+    let vj = diode_internal_voltage(v, saturation_current, vt, vcrit, model);
+    let junction = diode_junction_at(vj, saturation_current, vt, vcrit, model);
+    let (charge, internal_capacitance) =
+        diode_charge_at_internal(vj, saturation_current, vt, &junction, model);
+    let capacitance = if model.rs == 0.0 {
+        internal_capacitance
+    } else {
+        internal_capacitance / (1.0 + model.rs * junction.conductance_true)
+    };
+    (charge, capacitance)
 }
 
 /// Linearised MOSFET drain current and its derivatives.
@@ -3412,6 +3753,31 @@ fn stamp_bsim4_charges(
     );
 }
 
+/// Stamps one diode's backward-Euler charge currents for one step:
+/// anode displacement current `(Q_now - Q_prev) / h` linearised in the
+/// terminal voltage `v` with the terminal capacitance `C = dQ/dVd`
+/// (conductance `C / h` plus the history companion, exactly the
+/// conduction companion shape and the discrete-capacitor companion in
+/// `stamp_transient_companions`). The cathode carries the negated
+/// charge, so terminal charge sums to zero by construction.
+#[allow(clippy::too_many_arguments)]
+fn stamp_diode_charges(
+    system: &mut RealSystem,
+    anode: usize,
+    cathode: usize,
+    v: f64,
+    charge_now: f64,
+    capacitance: f64,
+    charge_previous: f64,
+    time_step: f64,
+) {
+    let conductance = capacitance / time_step;
+    let equivalent = (charge_now - charge_previous) / time_step - conductance * v;
+    system.add_g(anode, cathode, conductance);
+    system.add_i(anode, -equivalent);
+    system.add_i(cathode, equivalent);
+}
+
 /// Forward-frame terminal charges `[Qd, Qg, Qs, Qb]` mirrored into the
 /// physical frame by the polarity sign.
 fn physical_charges(charges: &MosfetCharges, sign: f64) -> [f64; 4] {
@@ -3564,7 +3930,8 @@ impl TransientSolution {
 #[cfg(test)]
 mod tests {
     use super::{
-        Circuit, DiodeModel, Waveform, diode_critical_voltage, limited_diode_voltage, pnjlim,
+        Circuit, DiodeModel, Waveform, diode_critical_voltage, diode_current_at_temperature,
+        limited_diode_voltage, pnjlim,
     };
 
     fn pulse(period: f64) -> Waveform {
@@ -3845,5 +4212,70 @@ mod tests {
             (vcrit_default - 0.729_911_841_342_226_4).abs() <= 1e-12,
             "vcrit default: {vcrit_default}"
         );
+    }
+
+    /// Bit-identical legacy gate: constants recorded from the
+    /// pre-completeness evaluator (default card, 300.15 K) before the
+    /// RS/charge/breakdown fields existed. The all-defaults card must
+    /// reproduce them exactly (current, stamp conductance, and the
+    /// shared noise PSD built from them).
+    #[test]
+    fn legacy_diode_defaults_are_bit_identical() {
+        let model = DiodeModel::default();
+        // (v, current bits, conductance bits, noise-psd bits)
+        let cases: [(f64, u64, u64, u64); 7] = [
+            (
+                -1.0,
+                13620719926542150555,
+                4170090910438755424,
+                4120973226964401973,
+            ),
+            (
+                -0.3,
+                13620719868707059052,
+                4346051746935489668,
+                4120973269739953935,
+            ),
+            (0.0, 0, 4421189340156741536, 4125479168136839165),
+            (
+                0.3,
+                4472870317280212298,
+                4496494927733260453,
+                4203230322395415324,
+            ),
+            (
+                0.6,
+                4548490511225413921,
+                4572006284989181541,
+                4278828654563436596,
+            ),
+            (
+                0.7,
+                4573276489697341772,
+                4597178120504820535,
+                4303780675010309036,
+            ),
+            (
+                1.0,
+                4580926108571241408,
+                4604544271217802181,
+                4311282752363394828,
+            ),
+        ];
+        for (v, i_bits, g_bits, psd_bits) in cases {
+            let (current, conductance) = diode_current_at_temperature(v, &model, 300.15);
+            assert_eq!(current.to_bits(), i_bits, "current at {v}");
+            assert_eq!(conductance.to_bits(), g_bits, "conductance at {v}");
+            let psd = crate::noise::diode_noise_psd(current, conductance, 300.15);
+            assert_eq!(psd.to_bits(), psd_bits, "noise psd at {v}");
+        }
+        // Extreme voltages stay finite on the legacy path too.
+        for v in [-1000.0, -5.0, 5.0] {
+            let (current, conductance) = diode_current_at_temperature(v, &model, 300.15);
+            assert!(
+                current.is_finite() && conductance.is_finite(),
+                "finite at {v}"
+            );
+        }
     }
 }

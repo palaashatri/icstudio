@@ -1725,7 +1725,7 @@ fn commit_manager_mutation(
 /// instances by name in both the execution run and the DC/noise
 /// source-circuit bind -- an undefined model name is the binder's named
 /// `unknown diode model ...` failure. A card parse failure (for
-/// example an unsupported parameter such as `RS=`, named verbatim by
+/// example an unsupported parameter such as `EG=`, named verbatim by
 /// the card parser) and a duplicate or package-colliding model name
 /// are named invalid-netlist failures before any simulation, so
 /// nothing is persisted. Level-1 `NMOS`/`PMOS` `.model` lines are
@@ -15250,7 +15250,7 @@ fn load_netlist_file(
 /// left in the deck for the structural parser to reject, byte-identically
 /// to the pre-extraction behaviour. Cards are single-line (the card
 /// parser's bound); a card for a model no instance references is still
-/// parsed, so a strict unsupported-parameter error (for example `RS=`)
+/// parsed, so a strict unsupported-parameter error (for example `EG=`)
 /// fires whether or not the model is instantiated. A duplicate model
 /// name is a named error, mirroring the duplicate-companion-module
 /// refusal in [`load_verilog_a_registry`]. Inline `;` comments are
@@ -56960,16 +56960,16 @@ mod tests {
         let path = root.to_string_lossy().to_string();
         let cases: Vec<(PathBuf, &str)> = vec![
             (
-                diode_detector_deck(&root, "diode_rs.spice", ".model dmod D (IS=1e-14 N=1 RS=1)"),
-                "unsupported diode model parameter 'RS' in model 'dmod'",
+                diode_detector_deck(&root, "diode_eg.spice", ".model dmod D (IS=1e-14 N=1 EG=1.11)"),
+                "unsupported diode model parameter 'EG' in model 'dmod'",
             ),
             (
                 {
-                    let file = root.join("diode_unused_rs.spice");
+                    let file = root.join("diode_unused_eg.spice");
                     std::fs::write(
                         &file,
                         "unused card\n\
-                         .model dmod D (IS=1e-14 RS=1)\n\
+                         .model dmod D (IS=1e-14 EG=1.11)\n\
                          .subckt top out 0\n\
                          R1 out 0 1k\n\
                          V1 out 0 1\n\
@@ -56978,7 +56978,7 @@ mod tests {
                     .expect("write unused-card deck");
                     file
                 },
-                "unsupported diode model parameter 'RS' in model 'dmod'",
+                "unsupported diode model parameter 'EG' in model 'dmod'",
             ),
             (
                 {

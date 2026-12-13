@@ -140,8 +140,8 @@ use std::collections::BTreeMap;
 
 use crate::{
     AccuracyMode, AccuracySettings, Bsim4Subset, Circuit, Complex, Element, GMIN, NoiseParameters,
-    SimError, Waveform, bsim4_operating_point, diode_current_at_temperature, forward_frame,
-    invalid,
+    SimError, Waveform, bsim4_operating_point, diode_charge_at_temperature,
+    diode_current_at_temperature, diode_true_conductance_at_temperature, forward_frame, invalid,
     linalg::{Matrix, solve_real},
     mosfet_operating_point_at_temperature, physical_charges, validate_diode_card,
 };
@@ -653,8 +653,9 @@ pub(crate) fn sample_device_terms(
                 model,
                 ..
             } => {
-                let v = sample_node_voltage(xm, node_count, *anode)
-                    - sample_node_voltage(xm, node_count, *cathode);
+                let va = sample_node_voltage(xm, node_count, *anode);
+                let vc = sample_node_voltage(xm, node_count, *cathode);
+                let v = va - vc;
                 let (value, conductance) =
                     diode_current_at_temperature(v, model, context.temperature_k);
                 // The evaluator caps its exponential at a
@@ -668,18 +669,27 @@ pub(crate) fn sample_device_terms(
                 // finite-difference derivative), so the
                 // Jacobian conductance is zero where the cap
                 // is active and the returned conductance
-                // elsewhere.
-                let saturation = model.saturation_current_at_temperature(context.temperature_k);
-                let vt = model.emission * model.thermal_voltage;
-                let jac_conductance = if saturation > 0.0 && vt > 0.0 {
-                    let vcrit = vt * (vt / (2.0_f64.sqrt() * saturation)).ln();
-                    if v > vcrit || v < -100.0 * vt {
-                        0.0
+                // elsewhere. With RS/breakdown the cap test and
+                // the derivative are at the internal junction
+                // voltage and through the RS factor
+                // (`diode_true_conductance_at_temperature`); the
+                // legacy branch below is verbatim for cards
+                // without those fields.
+                let jac_conductance = if model.rs == 0.0 && !model.has_breakdown() {
+                    let saturation = model.saturation_current_at_temperature(context.temperature_k);
+                    let vt = model.emission * model.thermal_voltage;
+                    if saturation > 0.0 && vt > 0.0 {
+                        let vcrit = vt * (vt / (2.0_f64.sqrt() * saturation)).ln();
+                        if v > vcrit || v < -100.0 * vt {
+                            0.0
+                        } else {
+                            conductance
+                        }
                     } else {
                         conductance
                     }
                 } else {
-                    conductance
+                    diode_true_conductance_at_temperature(v, model, context.temperature_k)
                 };
                 for (row_node, sign) in [(*anode, 1.0), (*cathode, -1.0)] {
                     if row_node == 0 || row_node >= node_count {
@@ -692,6 +702,33 @@ pub(crate) fn sample_device_terms(
                     if *cathode > 0 && *cathode < node_count {
                         jm.add(row_node - 1, *cathode - 1, -sign * jac_conductance);
                     }
+                }
+                // Terminal charges (only a card carrying junction/
+                // diffusion charge has any), mirroring the Level-1
+                // charge sampling: anode `+Q`, cathode `-Q`, with the
+                // 2x2 terminal capacitance block `[[C, -C], [-C, C]]`
+                // (`C = dQ/dVd` through the RS implicit solve) in the
+                // 4-terminal stamp helper's unused slots.
+                if context.has_charge && model.has_charges() {
+                    let (charge, capacitance) =
+                        diode_charge_at_temperature(v, model, context.temperature_k);
+                    stamp_charge_samples(
+                        &mut charge_samples,
+                        &mut charge_minus_cx,
+                        &mut cm,
+                        0,
+                        n,
+                        node_count,
+                        [*anode, *cathode, 0, 0],
+                        [va, vc, 0.0, 0.0],
+                        [charge, -charge, 0.0, 0.0],
+                        [
+                            [capacitance, -capacitance, 0.0, 0.0],
+                            [-capacitance, capacitance, 0.0, 0.0],
+                            [0.0; 4],
+                            [0.0; 4],
+                        ],
+                    );
                 }
             }
             Element::Mosfet {
@@ -1719,6 +1756,12 @@ impl Circuit {
                     // `lib.rs` (`validate_diode_card`).
                     validate_diode_card(name, model)?;
                     has_nonlinear = true;
+                    // A charge-bearing diode card enters through the
+                    // charge-sampling conversion in
+                    // `sample_device_terms`, exactly like a
+                    // capacitance-bearing Level-1 card; a charge-free
+                    // card's charges are identically zero.
+                    has_charge |= model.has_charges();
                 }
                 Element::Mosfet { model, .. } => {
                     has_nonlinear = true;

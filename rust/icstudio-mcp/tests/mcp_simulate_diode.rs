@@ -209,9 +209,9 @@ fn netlist_simulate_diode_model_op_matches_closed_form() {
 fn netlist_simulate_diode_model_errors_are_named_and_persist_nothing() {
     let root = diode_project();
     std::fs::write(
-        root.join("diode_rs.spice"),
+        root.join("diode_eg.spice"),
         "diode detector\n\
-         .model dmod D (IS=1e-14 N=1 RS=1)\n\
+         .model dmod D (IS=1e-14 N=1 EG=1.11)\n\
          .subckt top out 0\n\
          I1 out 0 1m\n\
          D1 out 0 dmod\n\
@@ -230,9 +230,9 @@ fn netlist_simulate_diode_model_errors_are_named_and_persist_nothing() {
     let server = McpServer::new(root.clone(), Some(root.clone()));
     let cases = [
         (
-            "{\"netlist\":\"diode_rs.spice\",\"analysis\":\"op\",\"persist\":true}",
-            "invalid netlist 'diode_rs.spice': unsupported diode model \
-             parameter 'RS' in model 'dmod'",
+            "{\"netlist\":\"diode_eg.spice\",\"analysis\":\"op\",\"persist\":true}",
+            "invalid netlist 'diode_eg.spice': unsupported diode model \
+             parameter 'EG' in model 'dmod'",
         ),
         (
             "{\"netlist\":\"diode_unknown.spice\",\"analysis\":\"op\",\"persist\":true}",

@@ -761,7 +761,10 @@ fn set_bound_source_ac(
 /// linear in `Isat`, so a device of area `A` is a card whose
 /// `saturation_current` is multiplied by `A`; and because the `XTI` law
 /// multiplies `saturation_current` by `(T / TNOM)^xti`, the area factor
-/// commutes with temperature scaling. `Element::Diode` has no area field,
+/// commutes with temperature scaling. The completeness currents/capacitances
+/// scale the same way (`CJO` and `IBV` multiply by `A`, the per-area
+/// series resistance `RS` divides by `A`); `TT`/`BV`/`PB`/`M` are
+/// intensive and unchanged. `Element::Diode` has no area field,
 /// so the scaled copy is what is bound. The `area` value must be a finite
 /// positive SPICE number; anything else is a named error echoing the
 /// instance, as for the BSIM4 dimension check. Parameters other than
@@ -795,6 +798,9 @@ fn bind_diode(
             )));
         }
         model.saturation_current *= area;
+        model.cjo *= area;
+        model.ibv *= area;
+        model.rs /= area;
         if !model.saturation_current.is_finite() || model.saturation_current <= 0.0 {
             return Err(SimError(format!(
                 "instance '{}' diode parameter 'area' '{raw_area}' scales the saturation \
@@ -1385,14 +1391,17 @@ fn bsim4_scan_tokens(logical: &str) -> Result<Vec<String>, SimError> {
     Ok(tokens)
 }
 
-/// Parses one diode `.model` line, `.model <name> D (IS=.. N=.. XTI=..)`,
-/// into its name and [`DiodeModel`] card. Omitted parameters keep the
-/// [`DiodeModel::default`] values. `XTI` is the optional
-/// saturation-current temperature exponent in the documented subset
-/// power-law form (see [`DiodeModel::xti`]); the full SPICE `EG`
-/// band-gap factor is not modelled, so `EG` -- like every other
-/// unrecognised parameter -- is an error naming it rather than being
-/// silently dropped.
+/// Parses one diode `.model` line,
+/// `.model <name> D (IS=.. N=.. XTI=.. RS=.. CJO=.. M=.. PB=.. TT=..
+/// BV=.. IBV=..)`, into its name and [`DiodeModel`] card. Omitted
+/// parameters keep the [`DiodeModel::default`] values (every
+/// completeness parameter defaults to `0.0` = off). `XTI` is the
+/// optional saturation-current temperature exponent in the
+/// documented subset power-law form (see [`DiodeModel::xti`]); the
+/// full SPICE `EG` band-gap factor is not modelled, so `EG` -- like
+/// every other unrecognised parameter -- is an error naming it
+/// rather than being silently dropped. `CJO > 0` requires `PB` in
+/// `(0, 10]` (see [`DiodeModel::validate`]).
 pub fn parse_diode_model_card(line: &str) -> Result<(String, DiodeModel), SimError> {
     let (name, model_type, parameters) = model_card_tokens(line, "diode")?;
     if !model_type.eq_ignore_ascii_case("D") {
@@ -1406,6 +1415,13 @@ pub fn parse_diode_model_card(line: &str) -> Result<(String, DiodeModel), SimErr
             "IS" => model.saturation_current = *value,
             "N" => model.emission = *value,
             "XTI" => model.xti = *value,
+            "RS" => model.rs = *value,
+            "CJO" => model.cjo = *value,
+            "M" => model.m = *value,
+            "PB" => model.pb = *value,
+            "TT" => model.tt = *value,
+            "BV" => model.bv = *value,
+            "IBV" => model.ibv = *value,
             other => {
                 return Err(SimError(format!(
                     "unsupported diode model parameter '{other}' in model '{name}'"
@@ -1429,6 +1445,54 @@ pub fn parse_diode_model_card(line: &str) -> Result<(String, DiodeModel), SimErr
         return Err(SimError(format!(
             "diode model '{name}' XTI must be finite, got {}",
             model.xti
+        )));
+    }
+    if !model.rs.is_finite() || model.rs < 0.0 {
+        return Err(SimError(format!(
+            "diode model '{name}' series resistance RS must be finite and non-negative, got {}",
+            model.rs
+        )));
+    }
+    if !model.cjo.is_finite() || model.cjo < 0.0 {
+        return Err(SimError(format!(
+            "diode model '{name}' zero-bias junction capacitance CJO must be finite and non-negative, got {}",
+            model.cjo
+        )));
+    }
+    if !model.pb.is_finite() {
+        return Err(SimError(format!(
+            "diode model '{name}' built-in potential PB must be finite, got {}",
+            model.pb
+        )));
+    }
+    if model.cjo > 0.0 && !(model.pb > 0.0 && model.pb <= 10.0) {
+        return Err(SimError(format!(
+            "diode model '{name}' built-in potential PB must be in (0, 10] when CJO > 0, got {}",
+            model.pb
+        )));
+    }
+    if !model.m.is_finite() || !(0.0..=1.0).contains(&model.m) {
+        return Err(SimError(format!(
+            "diode model '{name}' junction grading coefficient M must be in [0, 1], got {}",
+            model.m
+        )));
+    }
+    if !model.tt.is_finite() || model.tt < 0.0 {
+        return Err(SimError(format!(
+            "diode model '{name}' transit time TT must be finite and non-negative, got {}",
+            model.tt
+        )));
+    }
+    if !model.bv.is_finite() || model.bv < 0.0 {
+        return Err(SimError(format!(
+            "diode model '{name}' breakdown voltage BV must be finite and non-negative, got {}",
+            model.bv
+        )));
+    }
+    if !model.ibv.is_finite() || model.ibv < 0.0 {
+        return Err(SimError(format!(
+            "diode model '{name}' breakdown current IBV must be finite and non-negative, got {}",
+            model.ibv
         )));
     }
     Ok((name, model))
@@ -1647,6 +1711,42 @@ mod tests {
         assert!(parse_diode_model_card(".model dmod NPN (IS=1e-14)").is_err());
         assert!(parse_diode_model_card(".model dmod D (IS=-1e-14)").is_err());
         assert!(parse_diode_model_card(".model dmod D (N=0)").is_err());
+
+        // Completeness parameters parse (SPICE suffixes included) and
+        // omitted ones keep the 0.0 (off) defaults.
+        let (_, card) = parse_diode_model_card(
+            ".model dmod D (IS=1e-14 RS=10 CJO=2p M=0.5 PB=0.8 TT=1n BV=5 IBV=1m)",
+        )
+        .unwrap();
+        assert_eq!(card.rs, 10.0);
+        assert_eq!(card.cjo, 2.0e-12);
+        assert_eq!(card.m, 0.5);
+        assert_eq!(card.pb, 0.8);
+        assert_eq!(card.tt, 1.0e-9);
+        assert_eq!(card.bv, 5.0);
+        assert_eq!(card.ibv, 1.0e-3);
+        card.validate().unwrap();
+
+        // Invalid completeness combinations refuse by name.
+        let error = parse_diode_model_card(".model dmod D (CJO=2p)").unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("built-in potential PB must be in (0, 10] when CJO > 0"),
+            "{error}"
+        );
+        for line in [
+            ".model dmod D (RS=-1)",
+            ".model dmod D (CJO=-2p PB=0.8)",
+            ".model dmod D (M=1.5)",
+            ".model dmod D (TT=-1n)",
+            ".model dmod D (BV=-5)",
+            ".model dmod D (IBV=-1m)",
+            ".model dmod D (CJO=2p PB=0)",
+            ".model dmod D (CJO=2p PB=11)",
+        ] {
+            assert!(parse_diode_model_card(line).is_err(), "{line}");
+        }
     }
 
     fn diode_model_map() -> BTreeMap<String, DiodeModel> {

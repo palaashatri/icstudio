@@ -3941,11 +3941,13 @@ fn verilog_a_identity_text(registry: &BTreeMap<String, VerilogAModule>) -> Strin
 /// The run-identity lines folded for diode model cards supplied alongside
 /// a run: one line per card, sorted by model name (the map is a
 /// [`BTreeMap`], so iteration order is canonical and insertion order
-/// never matters), rendering all four card fields with
+/// never matters), rendering the four legacy card fields with
 /// [`canonical_number`] -- saturation current, emission coefficient,
-/// thermal voltage, and the `XTI` exponent. The thermal voltage is not
-/// settable from a `.model` card, but a hand-built card can differ in
-/// it and it changes the bound circuit, so it folds too.
+/// thermal voltage, and the `XTI` exponent -- plus the
+/// presence-keyed completeness suffix of [`diode_completeness_suffix`].
+/// The thermal voltage is not settable from a `.model` card, but a
+/// hand-built card can differ in it and it changes the bound circuit,
+/// so it folds too.
 ///
 /// Empty map adds nothing (byte-identical legacy text). A non-empty map
 /// always adds its lines, even when a card equals the defaults: the map
@@ -3960,14 +3962,40 @@ fn diode_identity_text(diode_models: &BTreeMap<String, DiodeModel>) -> String {
     let mut text = String::new();
     for (name, card) in diode_models {
         text.push_str(&format!(
-            "diode: {name} is={} n={} vt={} xti={}\n",
+            "diode: {name} is={} n={} vt={} xti={}{}\n",
             canonical_number(card.saturation_current),
             canonical_number(card.emission),
             canonical_number(card.thermal_voltage),
-            canonical_number(card.xti)
+            canonical_number(card.xti),
+            diode_completeness_suffix(card)
         ));
     }
     text
+}
+
+/// Presence-keyed completeness suffix for diode identity lines: one
+/// ` <name>=<value>` per non-default (`!= 0.0`) completeness field, in
+/// the fixed order `rs cjo m pb tt bv ibv`, rendered with
+/// [`canonical_number`]. An all-defaults card renders `""`, so legacy
+/// diode lines (and their run ids) are byte-identical; a card that
+/// differs only in a completeness field folds a different suffix and
+/// no longer collides with the default card's run.
+fn diode_completeness_suffix(card: &DiodeModel) -> String {
+    let mut suffix = String::new();
+    for (name, value) in [
+        ("rs", card.rs),
+        ("cjo", card.cjo),
+        ("m", card.m),
+        ("pb", card.pb),
+        ("tt", card.tt),
+        ("bv", card.bv),
+        ("ibv", card.ibv),
+    ] {
+        if value != 0.0 {
+            suffix.push_str(&format!(" {name}={}", canonical_number(value)));
+        }
+    }
+    suffix
 }
 
 /// Renders one optional card field for [`bound_model_identity_text`]:
@@ -3987,8 +4015,12 @@ fn bound_model_option(value: Option<f64>) -> String {
 /// ```text
 /// boundModels <name>:level1 kind=<nmos|pmos> vto=<v> kp=<v> lambda=<v> gamma=<v> phi=<v> cox=<v> cgso=<v> cgdo=<v> cj=<v> pb=<v> junction_length=<v> kt1=<v> ute=<v> flicker_kf=<v> flicker_af=<v>\n
 /// boundModels <name>:bsim4 vth0=<v> k1=<v> eta0=<v> nfactor=<v> u0=<v> vsat=<v> lambda=<v> width=<v> length=<v> toxe=<v> phi=<v> temperature_k=<v> kt1=<v> ute=<v> ua=<v> rds=<v> cgso=<v> cgdo=<v> cj=<v> pb=<v> junction_length=<v> flicker_kf=<v> flicker_af=<v>\n
-/// boundModels <name>:diode is=<v> n=<v> vt=<v> xti=<v>\n
+/// boundModels <name>:diode is=<v> n=<v> vt=<v> xti=<v>[ rs=<v> cjo=<v> m=<v> pb=<v> tt=<v> bv=<v> ibv=<v>]\n
 /// ```
+///
+/// (The diode completeness fields fold presence-keyed only — each
+/// non-default field appends ` <name>=<v>` in the fixed order above —
+/// so default diode lines stay byte-identical to the historical form.)
 ///
 /// Presence-keyed like the temperature/supply/Verilog-A/diode folds:
 /// a circuit with no foldable element (empty circuit, or only
@@ -3998,9 +4030,9 @@ fn bound_model_option(value: Option<f64>) -> String {
 /// ([`Element::Mosfet`] `model`, [`Element::Bsim4Mosfet`] `card`,
 /// [`Element::Diode`] `model`), so the fold is derived from the bound
 /// circuit itself -- no caller-supplied map is needed, which is how
-/// diode cards fold on the plain netlist entries too (the same four
-/// fields `diode_identity_text` renders, keyed by element name
-/// instead of model name). The `model-package:` line folds only the
+/// diode cards fold on the plain netlist entries too (the same legacy
+/// fields and completeness suffix `diode_identity_text` renders, keyed
+/// by element name instead of model name). The `model-package:` line folds only the
 /// package *name*, so without this block two same-name packages whose
 /// cards differ (e.g. only in `KP`) collided on one run id -- and one
 /// persisted `results_root/<run_id>` directory -- at different
@@ -4088,11 +4120,12 @@ fn bound_model_identity_text(circuit: &Circuit) -> String {
                 lines.push((
                     name,
                     format!(
-                        "boundModels {name}:diode is={} n={} vt={} xti={}\n",
+                        "boundModels {name}:diode is={} n={} vt={} xti={}{}\n",
                         canonical_number(model.saturation_current),
                         canonical_number(model.emission),
                         canonical_number(model.thermal_voltage),
-                        canonical_number(model.xti)
+                        canonical_number(model.xti),
+                        diode_completeness_suffix(model)
                     ),
                 ));
             }
@@ -6498,6 +6531,97 @@ mod tests {
             present(base).contains(&expected_line),
             "folded identity must name the card canonically: {:?}",
             present(base)
+        );
+
+        // Completeness fields fold presence-keyed: each non-default
+        // field changes the identity on its own, and an all-defaults
+        // card folds no suffix (the legacy line above is byte-identical).
+        for (label, card) in [
+            ("RS", DiodeModel { rs: 10.0, ..base }),
+            (
+                "CJO+PB",
+                DiodeModel {
+                    cjo: 2.0e-12,
+                    pb: 0.8,
+                    ..base
+                },
+            ),
+            ("M", DiodeModel { m: 0.5, ..base }),
+            ("PB", DiodeModel { pb: 0.8, ..base }),
+            ("TT", DiodeModel { tt: 1.0e-9, ..base }),
+            ("BV", DiodeModel { bv: 5.0, ..base }),
+            (
+                "IBV",
+                DiodeModel {
+                    ibv: 1.0e-3,
+                    ..base
+                },
+            ),
+        ] {
+            assert_ne!(present(card), present(base), "{label} must fold");
+        }
+        let full = DiodeModel {
+            rs: 10.0,
+            cjo: 2.0e-12,
+            m: 0.5,
+            pb: 0.8,
+            tt: 1.0e-9,
+            bv: 5.0,
+            ibv: 1.0e-3,
+            ..base
+        };
+        let expected_suffix = format!(
+            " rs={} cjo={} m={} pb={} tt={} bv={} ibv={}",
+            canonical_number(full.rs),
+            canonical_number(full.cjo),
+            canonical_number(full.m),
+            canonical_number(full.pb),
+            canonical_number(full.tt),
+            canonical_number(full.bv),
+            canonical_number(full.ibv)
+        );
+        let full_line = format!(
+            "diode: dmod is={} n={} vt={} xti={}{}\n",
+            canonical_number(base.saturation_current),
+            canonical_number(base.emission),
+            canonical_number(base.thermal_voltage),
+            canonical_number(base.xti),
+            expected_suffix
+        );
+        assert!(
+            present(full).contains(&full_line),
+            "completeness suffix must append in fixed order: {:?}",
+            present(full)
+        );
+        // The bound-circuit fold renders the identical legacy bytes for
+        // a default card and the same suffix for a completeness card.
+        let bound_line = |card: DiodeModel| {
+            let mut circuit = Circuit::new();
+            let out = circuit.node("out");
+            let ground = circuit.ground();
+            circuit.diode("D1", out, ground, card);
+            bound_model_identity_text(&circuit)
+        };
+        assert_eq!(
+            bound_line(base),
+            format!(
+                "boundModels D1:diode is={} n={} vt={} xti={}\n",
+                canonical_number(base.saturation_current),
+                canonical_number(base.emission),
+                canonical_number(base.thermal_voltage),
+                canonical_number(base.xti)
+            )
+        );
+        assert_eq!(
+            bound_line(full),
+            format!(
+                "boundModels D1:diode is={} n={} vt={} xti={}{}\n",
+                canonical_number(base.saturation_current),
+                canonical_number(base.emission),
+                canonical_number(base.thermal_voltage),
+                canonical_number(base.xti),
+                expected_suffix
+            )
         );
 
         // Map insertion order never matters (canonical BTreeMap order).
