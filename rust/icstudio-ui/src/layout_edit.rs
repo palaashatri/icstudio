@@ -194,6 +194,24 @@ pub enum LayoutOperation {
         /// Absolute GDS `STRANS` transform to set (one of the eight).
         transform: Transform,
     },
+    /// Translate one existing instance's origin by `(dx, dy)` database
+    /// units.
+    ///
+    /// Addressing mirrors [`LayoutOperation::SetInstanceTransform`]:
+    /// `cell` is the *defining* cell holding the instance and
+    /// `instance` is its name inside `cell`. The origin moves with
+    /// checked arithmetic; an unknown cell/instance or an overflowing
+    /// coordinate is a named error and no layout is returned.
+    MoveInstance {
+        /// Name of the cell defining the instance.
+        cell: String,
+        /// Name of the instance inside `cell`.
+        instance: String,
+        /// Horizontal delta in database units.
+        dx: i64,
+        /// Vertical delta in database units.
+        dy: i64,
+    },
 }
 
 impl LayoutOperation {
@@ -282,6 +300,12 @@ impl LayoutOperation {
                 "set instance {instance} in {cell} transform to {}",
                 transform_name(*transform)
             ),
+            LayoutOperation::MoveInstance {
+                cell,
+                instance,
+                dx,
+                dy,
+            } => format!("move instance {instance} in {cell} by ({dx},{dy})"),
         }
     }
 }
@@ -806,6 +830,33 @@ pub fn apply_layout_operation(
             existing.transform = *transform;
             Ok(next)
         }
+        LayoutOperation::MoveInstance {
+            cell,
+            instance,
+            dx,
+            dy,
+        } => {
+            let mut next = layout.clone();
+            let target = next.cells.get_mut(cell).ok_or_else(|| {
+                LayoutError(format!(
+                    "cell '{cell}' does not exist in layout '{}'",
+                    next.name
+                ))
+            })?;
+            let existing = target
+                .instances
+                .iter_mut()
+                .find(|candidate| &candidate.name == instance)
+                .ok_or_else(|| {
+                    LayoutError(format!(
+                        "instance '{instance}' does not exist in cell '{cell}'"
+                    ))
+                })?;
+            let origin_x = checked_coordinate(existing.origin.0, *dx, "instance origin x")?;
+            let origin_y = checked_coordinate(existing.origin.1, *dy, "instance origin y")?;
+            existing.origin = (origin_x, origin_y);
+            Ok(next)
+        }
         LayoutOperation::InsertPcell {
             fragment,
             cell,
@@ -1094,6 +1145,19 @@ fn resolve_cell(layout: &Layout, instance_path: &[String]) -> Result<String, Lay
         cell_name = instance.cell.clone();
     }
     Ok(cell_name)
+}
+
+/// A copy of `shape` translated by `(dx, dy)` database units (checked
+/// arithmetic via [`translate`], then validated): the clone-half of a
+/// duplicate-selected-shapes edit, leaving the source shape untouched.
+pub fn translated_shape(shape: &LayoutShape, dx: i64, dy: i64) -> Result<LayoutShape, LayoutError> {
+    let translated = LayoutShape {
+        layer: shape.layer,
+        datatype: shape.datatype,
+        geometry: translate(&shape.geometry, dx, dy)?,
+    };
+    translated.validate()?;
+    Ok(translated)
 }
 
 /// Translates geometry with checked coordinate arithmetic.
@@ -2208,6 +2272,60 @@ mod tests {
             Transform::R0,
             "input is untouched after every rejection"
         );
+    }
+
+    #[test]
+    fn move_instance_translates_origin_describes_and_rejects_unknowns() {
+        let layout = fixture();
+        let operation = LayoutOperation::MoveInstance {
+            cell: "TOP".to_string(),
+            instance: "leaf".to_string(),
+            dx: 5,
+            dy: -7,
+        };
+        assert_eq!(operation.describe(), "move instance leaf in TOP by (5,-7)");
+        let next = apply_layout_operation(&layout, &operation).expect("move leaf");
+        assert_eq!(next.cells["TOP"].instances[0].origin, (305, -7));
+        assert_eq!(
+            layout.cells["TOP"].instances[0].origin,
+            (300, 0),
+            "input untouched on success"
+        );
+
+        // Unknown cell, unknown instance, and overflow are named errors.
+        for (op, needle) in [
+            (
+                LayoutOperation::MoveInstance {
+                    cell: "GHOST".to_string(),
+                    instance: "leaf".to_string(),
+                    dx: 1,
+                    dy: 0,
+                },
+                "GHOST",
+            ),
+            (
+                LayoutOperation::MoveInstance {
+                    cell: "TOP".to_string(),
+                    instance: "ghost".to_string(),
+                    dx: 1,
+                    dy: 0,
+                },
+                "ghost",
+            ),
+            (
+                LayoutOperation::MoveInstance {
+                    cell: "TOP".to_string(),
+                    instance: "leaf".to_string(),
+                    dx: i64::MAX,
+                    dy: 0,
+                },
+                "overflow",
+            ),
+        ] {
+            let error = apply_layout_operation(&layout, &op).unwrap_err();
+            assert!(error.0.contains(needle), "{error}");
+        }
+        assert_eq!(layout.cells["TOP"].instances[0].origin, (300, 0));
     }
 
     #[test]

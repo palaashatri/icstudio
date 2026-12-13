@@ -16475,6 +16475,13 @@ pub struct Workbench {
     /// `layout-import-error` label; cleared by the next successful import.
     /// Failed imports write nothing.
     layout_import_error: Option<String>,
+    /// Display-resources path entry of the Hierarchy panel's "Layout file"
+    /// controls, created on first render. The Load button beside it calls
+    /// [`Workbench::open_display_resources`] on the typed path (resolved
+    /// against the project root when relative); failures surface in the
+    /// existing `layout-display-error` LSW slot. Stipple/outline/priority
+    /// painting from display resources is a follow-up, not this slice.
+    display_path_input: Option<Entity<InputState>>,
     /// Schematic-import path entry of the Hierarchy panel's "Schematic
     /// file" controls, created on first render.
     schematic_import_path: Option<Entity<InputState>>,
@@ -17255,6 +17262,7 @@ impl Workbench {
             layout_import_lef_path: None,
             layout_import_format: LayoutFileFormat::default(),
             layout_import_error: None,
+            display_path_input: None,
             schematic_import_path: None,
             schematic_import_format: SchematicImportFormat::default(),
             schematic_import_confirmation: None,
@@ -23028,12 +23036,22 @@ impl Workbench {
         }
     }
 
-    /// Reads the move form and translates the selected shape.
+    /// Reads the move form and translates the selected shape -- or,
+    /// when an instance occurrence is selected instead, moves that
+    /// instance's origin by the same typed `(dx, dy)`
+    /// ([`move_selected_layout_instance`](Workbench::move_selected_layout_instance)).
+    /// With neither selected the legacy `no shape selected` error is
+    /// recorded and nothing is committed.
     fn apply_move_form(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = self.selected_shape_key() else {
+        let shape_key = self.selected_shape_key();
+        let instance_selected = self
+            .layout
+            .as_ref()
+            .is_some_and(|canvas| matches!(canvas.selected, Some(LayoutSelection::Instance(_))));
+        if shape_key.is_none() && !instance_selected {
             self.last_error = Some("no shape selected".to_string());
             return;
-        };
+        }
         let Some((dx, dy)) = self.layout_form().map(|form| {
             (
                 form.dx.read(cx).value().to_string(),
@@ -23045,16 +23063,122 @@ impl Workbench {
         let outcome = (|| -> Result<(), String> {
             let dx = parse_i64("dx", &dx)?;
             let dy = parse_i64("dy", &dy)?;
-            self.commit_layout_operation(LayoutOperation::MoveShape {
-                instance_path: key.instance_path().to_vec(),
-                shape_index: key.shape_index(),
-                dx,
-                dy,
-            })
+            match shape_key {
+                Some(key) => self.commit_layout_operation(LayoutOperation::MoveShape {
+                    instance_path: key.instance_path().to_vec(),
+                    shape_index: key.shape_index(),
+                    dx,
+                    dy,
+                }),
+                None => self.move_selected_layout_instance(dx, dy),
+            }
         })();
         if let Err(message) = outcome {
             self.last_error = Some(message);
         }
+    }
+
+    /// Duplicates every selected layout shape (primary plus shift-click
+    /// secondaries) translated by `(dx, dy)`: clones are built with
+    /// [`translated_shape`](crate::layout_edit::translated_shape) via
+    /// [`shape_at`](crate::layout_edit::shape_at), grouped by owning
+    /// cell, and committed as one `AddShapes` batch per cell through a
+    /// single [`commit_layout_operations`](Workbench::commit_layout_operations)
+    /// call -- exactly one revision on success, so one undo removes
+    /// every copy. The selection moves to the copies (appended at the
+    /// known pre-commit indices). Instance selections are not shapes
+    /// and record the named error with no commit.
+    fn duplicate_selected_shapes(&mut self, dx: i64, dy: i64) -> Result<(), String> {
+        let fail = |workbench: &mut Workbench, message: String| -> String {
+            workbench.last_error = Some(message.clone());
+            message
+        };
+        let Some(layout) = self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+            .map(|session| session.layout.clone())
+        else {
+            let message = fail(self, "no editable layout is open".to_string());
+            return Err(message);
+        };
+        let keys: Vec<ShapeKey> = self
+            .layout
+            .as_ref()
+            .map(|canvas| {
+                canvas
+                    .selected_entries()
+                    .iter()
+                    .filter_map(|selection| match selection {
+                        LayoutSelection::Shape(key) => Some(key.clone()),
+                        LayoutSelection::Instance(_) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if keys.is_empty() {
+            let message = fail(
+                self,
+                "no shape selected: duplicate requires a selected layout shape".to_string(),
+            );
+            return Err(message);
+        }
+        let mut by_cell: BTreeMap<String, Vec<LayoutShape>> = BTreeMap::new();
+        let mut new_keys: Vec<ShapeKey> = Vec::new();
+        for key in &keys {
+            let cell = match crate::layout_edit::cell_name_at(&layout, key.instance_path()) {
+                Some(cell) => cell,
+                None => {
+                    let message = fail(
+                        self,
+                        format!(
+                            "owning cell of selected shape {} does not exist",
+                            key.shape_index()
+                        ),
+                    );
+                    return Err(message);
+                }
+            };
+            let shape = match crate::layout_edit::shape_at(&layout, key) {
+                Some(shape) => shape,
+                None => {
+                    let message = fail(
+                        self,
+                        format!("selected shape {} no longer exists", key.shape_index()),
+                    );
+                    return Err(message);
+                }
+            };
+            let copy = match crate::layout_edit::translated_shape(shape, dx, dy) {
+                Ok(copy) => copy,
+                Err(error) => {
+                    let message = fail(self, error.to_string());
+                    return Err(message);
+                }
+            };
+            let base = layout
+                .cells
+                .get(&cell)
+                .map(|owning| owning.shapes.len())
+                .unwrap_or_default();
+            let index = base + by_cell.get(&cell).map_or(0, Vec::len);
+            new_keys.push(ShapeKey::new(key.instance_path().to_vec(), index));
+            by_cell.entry(cell).or_default().push(copy);
+        }
+        let operations: Vec<LayoutOperation> = by_cell
+            .into_iter()
+            .map(|(cell, shapes)| LayoutOperation::AddShapes { cell, shapes })
+            .collect();
+        self.commit_layout_operations(operations)?;
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.selected = new_keys.first().cloned().map(LayoutSelection::Shape);
+            canvas.secondary = new_keys
+                .into_iter()
+                .skip(1)
+                .map(LayoutSelection::Shape)
+                .collect();
+        }
+        Ok(())
     }
 
     /// Removes the selected shape through the revision-checked store.
@@ -23231,6 +23355,71 @@ impl Workbench {
         Ok((cell, instance, current))
     }
 
+    /// Selected instance occurrence for a move edit: the defining cell
+    /// and the instance name inside it, resolved exactly like
+    /// [`selected_instance_for_transform_op`](Workbench::selected_instance_for_transform_op)
+    /// (all but the last path element resolve to the defining cell, the
+    /// last is the instance name). Move-specific error wording, so the
+    /// inspector names the move rather than rotate/mirror.
+    fn selected_instance_for_move_op(&self) -> Result<(String, String), String> {
+        let path = match self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.selected.as_ref())
+        {
+            Some(LayoutSelection::Instance(path)) => path.clone(),
+            _ => {
+                return Err(
+                    "no instance selected: move requires a selected instance occurrence"
+                        .to_string(),
+                );
+            }
+        };
+        let layout = self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+            .map(|session| &session.layout)
+            .ok_or_else(|| "no editable layout is open".to_string())?;
+        let instance = path.last().cloned().ok_or_else(|| {
+            "no instance selected: move requires a selected instance occurrence".to_string()
+        })?;
+        let cell =
+            crate::layout_edit::cell_name_at(layout, &path[..path.len() - 1]).ok_or_else(|| {
+                format!(
+                    "defining cell of instance '{}' does not exist",
+                    path.join("/")
+                )
+            })?;
+        if instance_transform(layout, &cell, &instance).is_none() {
+            return Err(format!(
+                "selected instance '{instance}' in cell '{cell}' no longer exists"
+            ));
+        }
+        Ok((cell, instance))
+    }
+
+    /// Moves the selected instance occurrence's origin by `(dx, dy)`
+    /// through the revision-checked store: exactly one revision on
+    /// success (history undo restores the origin), and an error with
+    /// no change when no instance is selected or the store rejects
+    /// the commit.
+    fn move_selected_layout_instance(&mut self, dx: i64, dy: i64) -> Result<(), String> {
+        let (cell, instance) = match self.selected_instance_for_move_op() {
+            Ok(address) => address,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        self.commit_layout_operation(LayoutOperation::MoveInstance {
+            cell,
+            instance,
+            dx,
+            dy,
+        })
+    }
+
     /// Rotates the selected instance occurrence by +90 degrees through the
     /// revision-checked store: exactly one revision on success (the UI
     /// computes the next absolute transform, the operation sets it), and
@@ -23289,18 +23478,28 @@ impl Workbench {
         self.transform_selected_schematic_orientation(Orientation::mirrored)
     }
 
-    /// Computes the selected schematic instance's next orientation
-    /// with `transform` and commits it as a single `set_orientation`
-    /// patch: revision-checked store save for a store-backed
-    /// schematic ([`apply_patch`](Workbench::apply_patch)), in-memory
-    /// patch for an ephemeral one (mirroring
-    /// [`add_wire_between`](Workbench::add_wire_between)). Failures
-    /// record the error and change neither memory nor disk.
+    /// Computes every selected schematic instance's next orientation
+    /// with `transform` and commits them as ONE `set_orientation`
+    /// patch (one revision, one undo step): revision-checked store
+    /// save for a store-backed schematic
+    /// ([`apply_patch`](Workbench::apply_patch)), in-memory patch for
+    /// an ephemeral one (mirroring
+    /// [`add_wire_between`](Workbench::add_wire_between)). The helper
+    /// was single-instance by construction (`selected_instance_name`
+    /// plus a one-op vec); it now loops the same per-instance
+    /// computation over `selected_instance_names`, each instance's
+    /// next orientation derived independently from
+    /// `source.orientation(name)` (`transform` is a pure
+    /// `fn(Orientation) -> Orientation`), batching at the apply level
+    /// like `remove_selected`'s multi-remove. A single selection
+    /// therefore commits the identical one-op patch as before.
+    /// Failures record the error and change neither memory nor disk.
     fn transform_selected_schematic_orientation(
         &mut self,
         transform: fn(Orientation) -> Orientation,
     ) -> Result<(), SchematicError> {
-        let Some(name) = self.selected_instance_name() else {
+        let names = self.selected_instance_names();
+        if names.is_empty() {
             return Err(record_error(
                 &mut self.last_error,
                 SchematicError(
@@ -23309,24 +23508,30 @@ impl Workbench {
                         .to_string(),
                 ),
             ));
-        };
+        }
         let Some(source) = self.schematic_source() else {
             return Err(record_error(&mut self.last_error, no_schematic()));
         };
-        if !source.instances().contains_key(&name) {
-            return Err(record_error(
-                &mut self.last_error,
-                SchematicError(format!(
-                    "instance '{name}' does not exist in schematic '{}'",
-                    source.name()
-                )),
-            ));
+        let mut operations: Vec<PatchOp> = Vec::with_capacity(names.len());
+        for name in &names {
+            if !source.instances().contains_key(name) {
+                return Err(record_error(
+                    &mut self.last_error,
+                    SchematicError(format!(
+                        "instance '{name}' does not exist in schematic '{}'",
+                        source.name()
+                    )),
+                ));
+            }
+            operations.push(PatchOp::set_orientation(
+                name,
+                transform(source.orientation(name)),
+            )?);
         }
-        let operation = PatchOp::set_orientation(&name, transform(source.orientation(&name)))?;
         if self.schematic_in_session().is_some() {
-            return self.apply_patch(vec![operation]);
+            return self.apply_patch(operations);
         }
-        match SchematicPatch::new(vec![operation]).apply(&source) {
+        match SchematicPatch::new(operations).apply(&source) {
             Ok(next) => {
                 let scene = self
                     .schematic
@@ -31308,6 +31513,218 @@ impl Workbench {
         }
     }
 
+    /// Duplicates every selected schematic instance in ONE patch (one
+    /// revision, one undo step): each selected instance is cloned under
+    /// the next free `<prefix><n>` name (seeded by
+    /// [`next_instance_name`](Workbench::next_instance_name), bumped past
+    /// names already assigned in this batch and, for ephemeral
+    /// schematics, past names the session-only helper cannot see), its
+    /// IR position (when recorded) is offset by one
+    /// [`SCHEMATIC_GRID`] step on both axes, and its non-default
+    /// orientation (when recorded) is carried over. A wire whose BOTH
+    /// endpoints are among the duplicated instances is cloned in the
+    /// same patch, remapped to the new names with its via points
+    /// shifted by the same grid step when the first endpoint had a
+    /// recorded position; wires touching an unselected instance are
+    /// NOT cloned (documented scope: instances only, plus internal
+    /// wires). Net labels are not cloned. On success the selection
+    /// moves to the new instances; on failure nothing is committed and
+    /// the error is recorded.
+    fn duplicate_selected_schematic_instances(&mut self) -> Result<(), SchematicError> {
+        let names = self.selected_instance_names();
+        if names.is_empty() {
+            return Err(record_error(
+                &mut self.last_error,
+                SchematicError(
+                    "no instance selected: duplicate requires a selected schematic instance"
+                        .to_string(),
+                ),
+            ));
+        }
+        let Some(source) = self.schematic_source() else {
+            return Err(record_error(&mut self.last_error, no_schematic()));
+        };
+        let placements_snapshot = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.placements.clone())
+            .unwrap_or_default();
+
+        // Rename map: old name -> next free name, in selection order.
+        let mut rename: BTreeMap<String, String> = BTreeMap::new();
+        let mut assigned: Vec<String> = Vec::new();
+        for name in &names {
+            if !source.instances().contains_key(name) {
+                return Err(record_error(
+                    &mut self.last_error,
+                    SchematicError(format!(
+                        "instance '{name}' does not exist in schematic '{}'",
+                        source.name()
+                    )),
+                ));
+            }
+            let prefix_end = name
+                .trim_end_matches(|character: char| character.is_ascii_digit())
+                .len();
+            let prefix = if prefix_end == 0 {
+                name.as_str()
+            } else {
+                &name[..prefix_end]
+            };
+            let mut candidate = self.next_instance_name(prefix);
+            let mut suffix: i64 = candidate[prefix.len()..].parse().unwrap_or(1);
+            while source.instances().contains_key(&candidate) || assigned.contains(&candidate) {
+                suffix += 1;
+                candidate = format!("{prefix}{suffix}");
+            }
+            assigned.push(candidate.clone());
+            rename.insert(name.clone(), candidate);
+        }
+
+        let record = |error: SchematicError, slot: &mut Option<String>| record_error(slot, error);
+        let mut operations: Vec<PatchOp> = Vec::new();
+        // (new name, sidecar point) for clones whose original had only a
+        // placement-sidecar position (no IR position to offset into).
+        let mut sidecar: Vec<(String, ScenePoint)> = Vec::new();
+        for (old, new) in &rename {
+            let original = &source.instances()[old];
+            let cloned = Instance::from_parts(
+                new.as_str(),
+                original.master().clone(),
+                original.terminals().to_vec(),
+                original.model_or_value(),
+                original.parameters().clone(),
+            )
+            .map_err(|error| record(error, &mut self.last_error))?;
+            operations.push(PatchOp::AddInstance(cloned));
+            match source.position(old) {
+                Some((x, y)) => {
+                    let shifted = (x.checked_add(SCHEMATIC_GRID), y.checked_add(SCHEMATIC_GRID));
+                    let (next_x, next_y) = match shifted {
+                        (Some(next_x), Some(next_y)) => (next_x, next_y),
+                        _ => {
+                            return Err(record(
+                                SchematicError(format!(
+                                    "cannot duplicate instance '{old}': offset position overflows i64"
+                                )),
+                                &mut self.last_error,
+                            ));
+                        }
+                    };
+                    operations.push(
+                        PatchOp::set_position(new.as_str(), (next_x, next_y))
+                            .map_err(|error| record(error, &mut self.last_error))?,
+                    );
+                }
+                None => {
+                    if let Some(point) = placements_snapshot.get(old) {
+                        sidecar.push((
+                            new.clone(),
+                            ScenePoint::new(
+                                (point.x + metrics.grid_step).max(0.0),
+                                (point.y + metrics.grid_step).max(0.0),
+                            ),
+                        ));
+                    }
+                }
+            }
+            let orientation = source.orientation(old);
+            if orientation != Orientation::R0 {
+                operations.push(
+                    PatchOp::set_orientation(new.as_str(), orientation)
+                        .map_err(|error| record(error, &mut self.last_error))?,
+                );
+            }
+        }
+        // Internal wires only: both endpoints duplicated.
+        for wire in source.wires() {
+            let (Some(new_from), Some(new_to)) = (
+                rename.get(&wire.from.instance),
+                rename.get(&wire.to.instance),
+            ) else {
+                continue;
+            };
+            let shift = if source.position(&wire.from.instance).is_some() {
+                SCHEMATIC_GRID
+            } else {
+                0
+            };
+            let mut via = Vec::with_capacity(wire.via.len());
+            for &(via_x, via_y) in &wire.via {
+                let shifted = (via_x.checked_add(shift), via_y.checked_add(shift));
+                let (next_x, next_y) = match shifted {
+                    (Some(next_x), Some(next_y)) => (next_x, next_y),
+                    _ => {
+                        return Err(record(
+                            SchematicError(format!(
+                                "cannot duplicate wire between '{}' and '{}': shifted via point overflows i64",
+                                wire.from.instance, wire.to.instance
+                            )),
+                            &mut self.last_error,
+                        ));
+                    }
+                };
+                via.push((next_x, next_y));
+            }
+            let operation = PatchOp::add_wire_with_via(
+                PinRef::new(new_from.clone(), wire.from.pin)
+                    .map_err(|error| record(error, &mut self.last_error))?,
+                PinRef::new(new_to.clone(), wire.to.pin)
+                    .map_err(|error| record(error, &mut self.last_error))?,
+                via,
+            )
+            .map_err(|error| record(error, &mut self.last_error))?;
+            operations.push(operation);
+        }
+
+        let new_names: Vec<String> = rename.values().cloned().collect();
+        if self.schematic_in_session().is_some() {
+            self.apply_patch(operations)?;
+        } else {
+            match SchematicPatch::new(operations).apply(&source) {
+                Ok(next) => {
+                    let scene = self
+                        .schematic
+                        .as_ref()
+                        .map(|canvas| self.scene_for(&next, &canvas.placements));
+                    if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
+                        self.last_error = scene.warnings().first().cloned();
+                        canvas.scene = scene;
+                        canvas.retain_wire_selection(&next);
+                        canvas.ephemeral = Some(next);
+                    }
+                }
+                Err(error) => return Err(record_error(&mut self.last_error, error)),
+            }
+        }
+
+        // Sidecar-carried clones and the selection move to the copies.
+        let sidecar_scene = if sidecar.is_empty() {
+            None
+        } else {
+            let mut placements = placements_snapshot.clone();
+            for (new, point) in &sidecar {
+                placements.insert(new.clone(), *point);
+            }
+            self.schematic_source()
+                .map(|current| self.scene_for(&current, &placements))
+        };
+        if let Some(canvas) = self.schematic.as_mut() {
+            for (new, point) in sidecar {
+                canvas.placements.insert(new, point);
+            }
+            if let Some(scene) = sidecar_scene {
+                canvas.scene = scene;
+            }
+            canvas.selected.clear();
+            canvas.selected.extend(new_names);
+            canvas.selected_pins.clear();
+            canvas.selected_label = None;
+            canvas.clear_wire_selection();
+        }
+        Ok(())
+    }
+
     // --- Direct manipulation ---
 
     /// First free `<prefix><n>` instance name in the open schematic.
@@ -32142,7 +32559,7 @@ impl Workbench {
                 .schematic
                 .as_ref()
                 .is_some_and(|canvas| canvas.mode == CanvasMode::Move)
-            && self.selected_instance_name().is_some()
+            && !self.selected_instance_names().is_empty()
         {
             self.move_selected_instance(dx, dy);
             return;
@@ -32150,78 +32567,102 @@ impl Workbench {
         self.pan_by(dx as f32 * ds::zoom::PAN, dy as f32 * ds::zoom::PAN);
     }
 
-    /// Moves the selected schematic instance by one grid step.
+    /// Moves every selected schematic instance by one grid step, in
+    /// ONE patch (one revision, one undo step) for a store-backed
+    /// schematic. A single selection takes exactly the legacy path:
+    /// one `set_position` op, nothing else.
     ///
     /// Placement precedence is IR positions > sidecar > default grid.
     ///
     /// * Store-backed schematic (`session` present): the move is a design
-    ///   edit. The next IR position (current IR position, or the current
+    ///   edit. Each next IR position (current IR position, or the current
     ///   canvas origin snapped to [`SCHEMATIC_GRID`], stepped by one grid
     ///   unit and clamped so the canvas origin stays non-negative) is
-    ///   committed through a `set_position` patch and the revision-checked
-    ///   store save in [`apply_patch`](Workbench::apply_patch); the
-    ///   revision only advances when the store accepts the save. A stale
-    ///   sidecar entry for the instance is dropped afterwards, since the
-    ///   IR position now shadows it. A clamped no-op move (already at the
-    ///   origin) commits nothing.
+    ///   committed through `set_position` ops in one patch via the
+    ///   revision-checked store save in
+    ///   [`apply_patch`](Workbench::apply_patch); the revision only
+    ///   advances when the store accepts the save. Stale sidecar entries
+    ///   for moved instances are dropped afterwards, since the IR
+    ///   positions now shadow them. When every selected instance is
+    ///   clamped at the origin, nothing is committed.
     /// * Ephemeral schematic (no session): there is no store revision to
     ///   save against, so the legacy sidecar path applies — the in-memory
-    ///   placements map moves by the design-system grid step and is also
-    ///   written to the sidecar file when a project root is bound. An IR
-    ///   position on an ephemeral schematic still shadows the sidecar in
-    ///   the scene, so the visible move only takes effect for instances
-    ///   the IR has not placed.
+    ///   placements map moves each selected instance by the design-system
+    ///   grid step and is also written to the sidecar file when a project
+    ///   root is bound. An IR position on an ephemeral schematic still
+    ///   shadows the sidecar in the scene, so the visible move only takes
+    ///   effect for instances the IR has not placed.
+    #[allow(clippy::type_complexity)]
     fn move_selected_instance(&mut self, dx: i64, dy: i64) {
-        let Some(name) = self.selected_instance_name() else {
+        let names = self.selected_instance_names();
+        if names.is_empty() {
             return;
-        };
+        }
         // Snapshot everything the two paths need, releasing the borrow
         // before either path commits or writes files.
         let Some(canvas) = self.schematic.as_ref() else {
             return;
         };
         let from_store = canvas.session.is_some();
-        let ir_position = canvas
-            .session
-            .as_ref()
-            .map(|session| session.schematic.position(&name))
-            .unwrap_or_else(|| canvas.ephemeral.as_ref().and_then(|s| s.position(&name)));
-        let canvas_origin = canvas
-            .scene
-            .instance(&name)
-            .map(|instance| {
-                let rect = instance.rect();
-                ScenePoint::new(rect.x, rect.y)
-            })
-            .or_else(|| canvas.placements.get(&name).copied())
-            .unwrap_or(ScenePoint::new(
-                crate::schematic_scene::MARGIN,
-                crate::schematic_scene::MARGIN,
-            ));
+        // Per-name (IR position, canvas origin) snapshots, in selection
+        // order.
+        let mut snapshots: Vec<(String, Option<(i64, i64)>, ScenePoint)> =
+            Vec::with_capacity(names.len());
+        for name in &names {
+            let ir_position = canvas
+                .session
+                .as_ref()
+                .map(|session| session.schematic.position(name))
+                .unwrap_or_else(|| canvas.ephemeral.as_ref().and_then(|s| s.position(name)));
+            let canvas_origin = canvas
+                .scene
+                .instance(name)
+                .map(|instance| {
+                    let rect = instance.rect();
+                    ScenePoint::new(rect.x, rect.y)
+                })
+                .or_else(|| canvas.placements.get(name).copied())
+                .unwrap_or(ScenePoint::new(
+                    crate::schematic_scene::MARGIN,
+                    crate::schematic_scene::MARGIN,
+                ));
+            snapshots.push((name.clone(), ir_position, canvas_origin));
+        }
         let ephemeral = canvas.ephemeral.clone();
         let project_root = self.project_root.clone();
 
         if from_store {
-            let base = ir_position.unwrap_or_else(|| canvas_position_to_ir(canvas_origin));
-            let next = (
-                (base.0 + dx * SCHEMATIC_GRID).max(0),
-                (base.1 + dy * SCHEMATIC_GRID).max(0),
-            );
-            if next == base {
+            let mut operations: Vec<PatchOp> = Vec::new();
+            let mut moved: Vec<String> = Vec::new();
+            for (name, ir_position, canvas_origin) in &snapshots {
+                let base = ir_position.unwrap_or_else(|| canvas_position_to_ir(*canvas_origin));
+                let next = (
+                    (base.0 + dx * SCHEMATIC_GRID).max(0),
+                    (base.1 + dy * SCHEMATIC_GRID).max(0),
+                );
+                if next == base {
+                    continue;
+                }
+                let operation = match PatchOp::set_position(name, next) {
+                    Ok(operation) => operation,
+                    Err(error) => {
+                        self.last_error = Some(error.to_string());
+                        return;
+                    }
+                };
+                operations.push(operation);
+                moved.push(name.clone());
+            }
+            if operations.is_empty() {
                 self.last_error = None;
                 return;
             }
-            let operation = match PatchOp::set_position(&name, next) {
-                Ok(operation) => operation,
-                Err(error) => {
-                    self.last_error = Some(error.to_string());
-                    return;
-                }
-            };
-            if self.apply_patch(vec![operation]).is_ok()
+            if self.apply_patch(operations).is_ok()
                 && let Some(canvas) = self.schematic.as_mut()
             {
-                canvas.placements.remove(&name);
+                for name in &moved {
+                    canvas.placements.remove(name);
+                }
             }
             return;
         }
@@ -32229,22 +32670,20 @@ impl Workbench {
         let Some(source) = ephemeral else {
             return;
         };
-        let current = self
-            .schematic
-            .as_ref()
-            .and_then(|canvas| canvas.placements.get(&name).copied())
-            .unwrap_or(canvas_origin);
-        let next = ScenePoint::new(
-            (current.x + dx as f32 * metrics.grid_step).max(0.0),
-            (current.y + dy as f32 * metrics.grid_step).max(0.0),
-        );
         let schematic_name = source.name().to_string();
         let mut placements = self
             .schematic
             .as_ref()
             .map(|canvas| canvas.placements.clone())
             .unwrap_or_default();
-        placements.insert(name, next);
+        for (name, _ir_position, canvas_origin) in &snapshots {
+            let current = placements.get(name).copied().unwrap_or(*canvas_origin);
+            let next = ScenePoint::new(
+                (current.x + dx as f32 * metrics.grid_step).max(0.0),
+                (current.y + dy as f32 * metrics.grid_step).max(0.0),
+            );
+            placements.insert(name.clone(), next);
+        }
         let scene = self.scene_for(&source, &placements);
         {
             let Some(canvas) = self.schematic.as_mut() else {
@@ -33817,6 +34256,17 @@ impl Workbench {
                 }
             }
             "y" | "Y" if command => self.redo(),
+            "d" | "D" if command => match self.active_canvas() {
+                // Cmd-D duplicates on the active canvas: schematic
+                // instances (internal wires cloned) or layout shapes,
+                // by one grid step either way, one revision each.
+                ActiveCanvas::Schematic => {
+                    let _ = self.duplicate_selected_schematic_instances();
+                }
+                ActiveCanvas::Layout => {
+                    let _ = self.duplicate_selected_shapes(ds::draw::SNAP_DBU, ds::draw::SNAP_DBU);
+                }
+            },
             "=" | "+" => self.zoom(ds::zoom::STEP),
             "-" | "_" => self.zoom(1.0 / ds::zoom::STEP),
             "0" => self.zoom_fit(),
@@ -35916,6 +36366,9 @@ impl Workbench {
         if self.layout_import_lef_path.is_none() {
             self.layout_import_lef_path = Some(cx.new(|cx| InputState::new(window, cx)));
         }
+        if self.display_path_input.is_none() {
+            self.display_path_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
     }
 
     /// Creates the schematic import input on first render.
@@ -36000,6 +36453,33 @@ impl Workbench {
             .as_ref()
             .map(|state| state.read(cx).value().to_string())
             .unwrap_or_default()
+    }
+
+    /// Text currently in the display-resources path field.
+    fn display_path_value(&self, cx: &Context<Self>) -> String {
+        self.display_path_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Loads the display-resources file named in the Hierarchy "Layout
+    /// file" display path field through
+    /// [`Workbench::open_display_resources`]: success names/colours the
+    /// LSW and persists the path (the existing semantics); any read or
+    /// parse failure (including an empty field) is recorded in the
+    /// existing `layout-display-error` slot with the previously loaded
+    /// resources left in effect.
+    fn apply_display_path_form(&mut self, cx: &mut Context<Self>) {
+        let text = self.display_path_value(cx);
+        if text.trim().is_empty() {
+            let message = "display resources path is empty".to_string();
+            self.display_error = Some(message.clone());
+            self.last_error = Some(message);
+            return;
+        }
+        let path = self.resolve_typed_layout_path(&text);
+        self.open_display_resources(&path);
     }
 
     /// Text currently in the schematic import path field.
@@ -41534,6 +42014,9 @@ struct LayoutFileControls<'a> {
     /// Last import failure, shown as `error: <message>` in
     /// `layout-import-error`.
     import_error: Option<&'a str>,
+    /// Display-resources path entry (Load button beside it; see
+    /// [`Workbench::apply_display_path_form`]).
+    display_path: Option<&'a Entity<InputState>>,
 }
 
 /// Borrowed state the "Schematic file" CDL/Spectre export/import controls
@@ -41978,7 +42461,11 @@ fn layout_format_chip(
 /// `layout-import-format-gds`/`layout-import-format-oasis`/
 /// `layout-import-format-def`, LEF path `layout-import-lef-path-input`,
 /// Import button `layout-import-button`, import error
-/// `layout-import-error`. Paths are typed only (no native dialog) and
+/// `layout-import-error`, display-resources path
+/// `layout-display-path-input` with Load button
+/// `layout-display-load-button` (loads through
+/// [`Workbench::open_display_resources`]; failures surface in the LSW's
+/// `layout-display-error` slot, not here). Paths are typed only (no native dialog) and
 /// resolve against the project root when relative. Compact rows (one
 /// header, one export row, two import rows) keep the panel growth to
 /// three field rows so the rows below in the Hierarchy panel stay in
@@ -42004,6 +42491,7 @@ fn layout_file_controls(
         import_lef,
         import_format,
         import_error,
+        display_path,
     } = controls_state;
     let mut controls = div()
         .flex()
@@ -42159,6 +42647,45 @@ fn layout_file_controls(
                 .id("layout-import-error")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.error)),
+        );
+    }
+
+    // Display-resources row: typed path plus Load. Loading goes through
+    // `open_display_resources`, whose failures already land in the LSW's
+    // `layout-display-error` slot, so no error label is rendered here.
+    if let Some(state) = display_path {
+        controls = controls.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .h(gpui_kit::px(metrics.field_height))
+                        .child(
+                            Input::new(state)
+                                .id("layout-display-path-input")
+                                .aria_label("Display resources path"),
+                        ),
+                )
+                .child(
+                    Button::new("layout-display-load-button")
+                        .label("Load")
+                        .compact()
+                        .tooltip("Load display resources from the typed path")
+                        .accessibility_label("Load display resources")
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.apply_display_path_form(cx);
+                                cx.notify();
+                            },
+                        )),
+                ),
         );
     }
     controls
@@ -52719,6 +53246,7 @@ fn dock_content(
                             import_lef: workbench.layout_import_lef_path.as_ref(),
                             import_format: workbench.layout_import_format,
                             import_error: workbench.layout_import_error.as_deref(),
+                            display_path: workbench.display_path_input.as_ref(),
                         },
                         schematic_file: SchematicFileControls {
                             export_path: workbench.schematic_export_path.as_ref(),
@@ -63112,6 +63640,15 @@ fn schematic_orientation_controls(
     let selected = canvas
         .selected_one()
         .and_then(|name| canvas.scene.instance(name));
+    // Multi-selection: rotate/mirror now transforms every selected
+    // instance in one patch (see
+    // `transform_selected_schematic_orientation`), so the controls are
+    // enabled when every selected instance still resolves in the scene.
+    let multi_resolved = canvas.selected.len() > 1
+        && canvas
+            .selected
+            .iter()
+            .all(|name| canvas.scene.instance(name).is_some());
     let (enabled, status) = match (editable, selected) {
         (false, _) => (
             false,
@@ -63120,6 +63657,10 @@ fn schematic_orientation_controls(
         (true, Some(instance)) => (
             true,
             format!("orientation: {}", instance.orientation().text()),
+        ),
+        (true, None) if multi_resolved => (
+            true,
+            format!("orientation: {} selected", canvas.selected.len()),
         ),
         (true, None) => (
             false,
@@ -63647,17 +64188,44 @@ fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) ->
                 )),
         )
         .child(
-            Button::new("remove-selected")
-                .label("Remove selected")
-                .on_click(cx.listener(
-                    |this: &mut Workbench,
-                     _: &ClickEvent,
-                     _: &mut Window,
-                     cx: &mut Context<Workbench>| {
-                        this.remove_selected();
-                        cx.notify();
-                    },
-                )),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    Button::new("remove-selected")
+                        .label("Remove selected")
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.remove_selected();
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("duplicate-selected-schematic")
+                        .label("Duplicate")
+                        .compact()
+                        .tooltip(
+                            "Duplicate selected instances offset by one grid step \
+                             (Cmd-D); wires between duplicated instances are cloned, \
+                             wires to unselected instances are not",
+                        )
+                        .accessibility_label("Duplicate selected schematic instances")
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.duplicate_selected_schematic_instances();
+                                cx.notify();
+                            },
+                        )),
+                ),
         );
 
     if let Some(selected) = selected {
@@ -63994,6 +64562,10 @@ fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
         .unwrap_or_else(|| session.layout.top.clone());
     let (shape_ops_enabled, shape_ops_status) = layout_shape_op_status(canvas);
     let (instance_ops_enabled, instance_ops_status) = layout_instance_op_status(canvas);
+    let has_shape_selection = canvas
+        .selected_entries()
+        .iter()
+        .any(|selection| matches!(selection, LayoutSelection::Shape(_)));
 
     section
         .child(
@@ -64322,6 +64894,31 @@ fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
                             },
                         )),
                 ),
+        )
+        // Duplicate sits last in the editor (like rotate/mirror above),
+        // so it pushes no existing control down the inspector.
+        .child(
+            Button::new("duplicate-selected-shapes")
+                .label("Duplicate selected")
+                .compact()
+                .tooltip(
+                    "Duplicate selected shapes offset by one grid step (Cmd-D), \
+                     in one revision",
+                )
+                .accessibility_label("Duplicate selected layout shapes")
+                .disabled(!has_shape_selection)
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        let _ = this.duplicate_selected_shapes(
+                            ds::draw::SNAP_DBU,
+                            ds::draw::SNAP_DBU,
+                        );
+                        cx.notify();
+                    },
+                )),
         )
 }
 
@@ -130295,7 +130892,10 @@ END LIBRARY
         );
         assert_eq!(workbench.view_link_error, None);
 
-        let (window, _content) = open_workbench(cx, workbench);
+        // Taller window: the display-resources row in the "Layout file"
+        // controls pushes the view rows below the default window's
+        // visible fold; assertions unchanged.
+        let (window, _content) = open_tall_workbench(cx, workbench);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -130400,7 +131000,8 @@ END LIBRARY
         LayoutStore::save_at(root.path(), 0, &fixture_layout()).expect("save layout");
 
         let workbench = Workbench::open(root.path()).expect("open project");
-        let (window, _content) = open_workbench(cx, workbench);
+        // Taller window: see `hierarchy_shows_view_link_and_opens_linked_schematic`.
+        let (window, _content) = open_tall_workbench(cx, workbench);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -130462,7 +131063,8 @@ END LIBRARY
             workbench.view_link_error
         );
 
-        let (window, _content) = open_workbench(cx, workbench);
+        // Taller window: see `hierarchy_shows_view_link_and_opens_linked_schematic`.
+        let (window, _content) = open_tall_workbench(cx, workbench);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -133894,6 +134496,323 @@ END LIBRARY
             .expect("label out")
     }
 
+    /// Slice 2 gate (schematic): duplicating R1+R2 clones instances at
+    /// +1 grid with terminals/models intact, remaps ONLY the internal
+    /// R1.0-R2.0 wire (via shifted), leaves the R2-R3 wire uncloned, in
+    /// ONE revision; one undo restores the fixture exactly.
+    #[test]
+    fn duplicate_selected_schematic_instances_clones_internal_wires_in_one_revision() {
+        let root = TempRoot::new();
+        SchematicStore::save(root.path(), 0, &select_wire_fixture()).expect("save fixture");
+        let mut workbench =
+            Workbench::open_schematic(root.path(), "wired").expect("open schematic");
+        workbench
+            .schematic
+            .as_mut()
+            .expect("schematic canvas")
+            .select_only("R1");
+        workbench
+            .schematic
+            .as_mut()
+            .expect("schematic canvas")
+            .toggle_selected("R2");
+
+        workbench
+            .duplicate_selected_schematic_instances()
+            .expect("duplicate R1+R2");
+
+        let reopened = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+        assert_eq!(reopened.revision(), 2, "duplicate is exactly one revision");
+        assert_eq!(reopened.instances().len(), 5);
+        let r4 = reopened.instances().get("R4").expect("R1 clone R4");
+        assert_eq!(r4.terminals(), ["", "in"]);
+        assert_eq!(r4.model_or_value(), "1k");
+        let r5 = reopened.instances().get("R5").expect("R2 clone R5");
+        assert_eq!(r5.terminals(), ["", "out"]);
+        assert_eq!(r5.model_or_value(), "2k");
+        assert_eq!(
+            reopened.position("R4"),
+            Some((SCHEMATIC_GRID, SCHEMATIC_GRID)),
+            "R1 clone offset by one grid step on both axes"
+        );
+        assert_eq!(
+            reopened.position("R5"),
+            Some((400 + SCHEMATIC_GRID, SCHEMATIC_GRID))
+        );
+        assert_eq!(reopened.wires().len(), 3, "only the internal wire clones");
+        assert!(
+            reopened.wires().iter().any(|wire| {
+                wire.from.instance == "R4"
+                    && wire.from.pin == 0
+                    && wire.to.instance == "R5"
+                    && wire.to.pin == 0
+                    && wire.via == [(SCHEMATIC_GRID, 200 + SCHEMATIC_GRID), (450, 250)]
+            }),
+            "internal wire remapped with shifted via: {:?}",
+            reopened.wires()
+        );
+        assert!(
+            !reopened
+                .wires()
+                .iter()
+                .any(|wire| { wire.from.instance == "R5" && wire.to.instance == "R3" }),
+            "wires to unselected instances are not cloned"
+        );
+        assert_eq!(workbench.selected_instance_names(), ["R4", "R5"]);
+
+        // One undo step restores the original three instances/two wires.
+        workbench.undo();
+        let reopened = SchematicStore::open(root.path(), "wired").expect("reopen after undo");
+        assert_eq!(reopened.revision(), 3);
+        assert_eq!(reopened.instances().len(), 3);
+        assert_eq!(reopened.wires().len(), 2);
+    }
+
+    /// Slice 2 gate (schematic button + Cmd-D): the Duplicate button in
+    /// the schematic editor row and a Cmd-D press each duplicate the
+    /// selection in one revision apiece.
+    #[gpui_kit::test]
+    fn schematic_duplicate_button_and_cmd_d_duplicate_the_selection(cx: &mut TestAppContext) {
+        let (root, window) = schematic_tall_window(cx, select_wire_fixture());
+        let reopen = |revision: u64| {
+            let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+            assert_eq!(stored.revision(), revision, "durable revision");
+            stored
+        };
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("schematic-instance-R1", cx);
+            // Measured at the 288 px inspector: the Duplicate button
+            // joins Remove selected's existing row and stays visible.
+            assert!(window.find("duplicate-selected-schematic").visible());
+            window.click("duplicate-selected-schematic", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            assert_eq!(reopen(2).instances().len(), 4);
+            assert!(window.find("schematic-instance-R4").visible());
+
+            // Cmd-D on the (moved) selection duplicates the clone again.
+            window.press("cmd-d", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 3")
+            );
+            assert_eq!(reopen(3).instances().len(), 5);
+        })
+        .unwrap();
+    }
+
+    /// Slice 2 gate (layout): duplicating the primary + secondary TOP
+    /// shapes appends offset copies in one revision; one undo removes
+    /// them all, and the selection follows the copies meanwhile.
+    #[test]
+    fn duplicate_selected_shapes_offsets_copies_in_one_revision_with_one_undo() {
+        let root = root_with_layout_fixture();
+        let mut workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (first, second) = {
+            let canvas = workbench.layout.as_ref().expect("layout canvas");
+            (
+                canvas.scene.shapes()[0].key(),
+                canvas.scene.shapes()[1].key(),
+            )
+        };
+        {
+            let canvas = workbench.layout.as_mut().expect("layout canvas");
+            canvas.selected = Some(LayoutSelection::Shape(first));
+            canvas.secondary = vec![LayoutSelection::Shape(second)];
+        }
+
+        workbench
+            .duplicate_selected_shapes(50, 50)
+            .expect("duplicate two shapes");
+
+        let reopened = stored_layout(root.path(), 2);
+        let top = &reopened.cells["TOP"];
+        assert_eq!(top.shapes.len(), 5, "one revision adds both copies");
+        assert_eq!(
+            top.shapes[3].geometry,
+            Geometry::Rectangle(LayoutRect::new(150, 150, 350, 250).unwrap())
+        );
+        assert_eq!(
+            top.shapes[4].geometry,
+            Geometry::Path {
+                points: vec![(150, 300), (250, 330), (350, 300)],
+                width: 4,
+            }
+        );
+        let canvas = workbench.layout.as_ref().expect("layout canvas");
+        assert_eq!(
+            canvas.selected,
+            Some(LayoutSelection::Shape(ShapeKey::new(vec![], 3))),
+            "selection moves to the first copy"
+        );
+        assert_eq!(
+            canvas.secondary,
+            vec![LayoutSelection::Shape(ShapeKey::new(vec![], 4))]
+        );
+
+        workbench.undo_layout().expect("undo duplicate");
+        let reopened = stored_layout(root.path(), 3);
+        assert_eq!(
+            reopened.cells["TOP"].shapes.len(),
+            3,
+            "one undo removes every copy"
+        );
+    }
+
+    /// Slice 2 gate (layout button): the layout editor's Duplicate
+    /// button clones the clicked shape offset by one grid step.
+    #[gpui_kit::test]
+    fn layout_duplicate_button_clones_the_selected_shape(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-shape-0", cx);
+            assert_ne!(
+                window.find("duplicate-selected-shapes").disabled(),
+                Some(true)
+            );
+            window.click("duplicate-selected-shapes", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+            let reopened = stored_layout(root.path(), 2);
+            assert_eq!(reopened.cells["TOP"].shapes.len(), 4);
+            assert_eq!(
+                reopened.cells["TOP"].shapes[3].geometry,
+                Geometry::Rectangle(LayoutRect::new(150, 150, 350, 250).unwrap())
+            );
+        })
+        .unwrap();
+    }
+
+    /// Slice 3 gate (schematic multi): with R1+R2 selected, one nudge
+    /// shifts both IR positions in ONE revision and one rotate turns
+    /// both in ONE more revision; single undo steps restore each.
+    #[test]
+    fn multi_select_nudge_and_rotate_commit_one_revision_each() {
+        let root = TempRoot::new();
+        SchematicStore::save(root.path(), 0, &select_wire_fixture()).expect("save fixture");
+        let mut workbench =
+            Workbench::open_schematic(root.path(), "wired").expect("open schematic");
+        workbench.active_canvas = ActiveCanvas::Schematic;
+        {
+            let canvas = workbench.schematic.as_mut().expect("schematic canvas");
+            canvas.mode = CanvasMode::Move;
+            canvas.select_only("R1");
+            canvas.toggle_selected("R2");
+        }
+        let reopen = |revision: u64| {
+            let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+            assert_eq!(stored.revision(), revision, "durable revision");
+            stored
+        };
+
+        workbench.nudge(1, 0);
+        let nudged = reopen(2);
+        assert_eq!(nudged.position("R1"), Some((SCHEMATIC_GRID, 0)));
+        assert_eq!(nudged.position("R2"), Some((400 + SCHEMATIC_GRID, 0)));
+        assert_eq!(nudged.position("R3"), Some((800, 0)), "unselected stays");
+
+        workbench
+            .rotate_selected_schematic_instance()
+            .expect("multi rotate");
+        let rotated = reopen(3);
+        assert_eq!(rotated.orientation("R1"), Orientation::R90);
+        assert_eq!(rotated.orientation("R2"), Orientation::R90);
+        assert_eq!(rotated.orientation("R3"), Orientation::R0);
+
+        // One undo restores both orientations (the rotate was one patch).
+        workbench.undo();
+        let undone = reopen(4);
+        assert_eq!(undone.orientation("R1"), Orientation::R0);
+        assert_eq!(undone.orientation("R2"), Orientation::R0);
+        assert_eq!(
+            undone.position("R1"),
+            Some((SCHEMATIC_GRID, 0)),
+            "undoing rotate does not undo the earlier nudge"
+        );
+    }
+
+    /// Slice 3 gate (layout MoveInstance through the workbench): the
+    /// direct call and the move-form dispatch (instance selected) each
+    /// move the leaf origin in one revision; undo restores it.
+    #[test]
+    fn move_selected_layout_instance_commits_and_undoes() {
+        let root = root_with_layout_fixture();
+        let mut workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        workbench.layout.as_mut().expect("layout canvas").selected =
+            Some(LayoutSelection::Instance(vec!["leaf".to_string()]));
+
+        workbench
+            .move_selected_layout_instance(10, -5)
+            .expect("move leaf instance");
+
+        let moved = stored_layout(root.path(), 2);
+        assert_eq!(moved.cells["TOP"].instances[0].origin, (410, 95));
+
+        workbench.undo_layout().expect("undo instance move");
+        let restored = stored_layout(root.path(), 3);
+        assert_eq!(restored.cells["TOP"].instances[0].origin, (400, 100));
+    }
+
+    /// Slice 3 gate (move-form dispatch): with an instance occurrence
+    /// selected, the existing Move selected button + dx/dy fields move
+    /// the instance (not a shape) in one revision.
+    #[gpui_kit::test]
+    fn move_form_moves_selected_instance_origin(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Top-level mode: clicking the LEAF rectangle selects the
+            // `leaf` instance occurrence (origin (400, 100)).
+            window.click("hierarchy-mode-toggle", cx);
+            window.click("layout-shape-3", cx);
+            assert_eq!(
+                window.find("inspector-layout-instance").value(),
+                Some("instance: leaf")
+            );
+
+            type_into(window, cx, "move-dx", "10");
+            type_into(window, cx, "move-dy", "-5");
+            window.click("move-selected", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+            let reopened = stored_layout(root.path(), 2);
+            assert_eq!(reopened.cells["TOP"].instances[0].origin, (410, 95));
+            assert_eq!(
+                reopened.cells["TOP"].shapes.len(),
+                3,
+                "no shape was touched"
+            );
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn wire_mode_via_insert_drag_delete_round_trips_through_store(cx: &mut TestAppContext) {
         let (root, window) = schematic_window(cx, wire_via_fixture());
@@ -136602,6 +137521,78 @@ END LIBRARY
             );
         })
         .unwrap();
+    }
+
+    /// Slice 1 gate: the Hierarchy "Layout file" display path field and
+    /// Load button drive the existing `open_display_resources` path --
+    /// a missing file names the failure in `layout-display-error`, and
+    /// a good file then loads (LSW label switches, no error, path
+    /// persisted in the workspace session file).
+    #[gpui_kit::test]
+    fn hierarchy_display_path_load_button_loads_and_names_failures(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let display_path = write_display_file(&root, display_fixture_text());
+        let missing_path = root.path().join("nope.display");
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("layout-display-path-input").is_some());
+            assert!(window.try_find("layout-display-load-button").is_some());
+            assert!(window.try_find("layout-display-error").is_none());
+
+            // Failure first: the error is named in the LSW slot.
+            type_into(
+                window,
+                cx,
+                "layout-display-path-input",
+                &missing_path.to_string_lossy(),
+            );
+            window.click("layout-display-load-button", cx);
+            window.render_frame(cx);
+            let display_error = window
+                .find("layout-display-error")
+                .value()
+                .expect("LSW display error label")
+                .to_string();
+            assert!(
+                display_error.starts_with("error: cannot read display resources"),
+                "{display_error}"
+            );
+
+            // Then a good file: the error clears and the LSW takes the
+            // display names.
+            let state = content
+                .read(cx)
+                .display_path_input
+                .clone()
+                .expect("display path input created on render");
+            set_input_value(window, cx, &state, &display_path.to_string_lossy());
+            window.click("layout-display-load-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("layout-display-error").is_none());
+            assert_eq!(
+                window.find("layout-layer-1-0-label").value(),
+                Some("metal1:drawing")
+            );
+            assert_eq!(
+                window.find("layout-layer-10-2-label").value(),
+                Some("poly:drawing")
+            );
+        })
+        .unwrap();
+
+        // The successful load persisted the path like the direct API.
+        let file = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(
+            file.display_resources_path,
+            Some(display_path.to_string_lossy().into_owned())
+        );
     }
 
     // --- Unified markers and the review findings panel ---
