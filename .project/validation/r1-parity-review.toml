@@ -1,0 +1,70 @@
+schema_version = 1
+# R1 workbench parity review for ADR-0002 phase R1 (gpui workbench parity).
+# Evidence paths are relative to the repository root; each item is backed by code
+# and by tests that run in `cargo test --workspace`.
+
+phase = "R1"
+adr = "ADR-0002"
+stack = "Rust + gpui + gpui-kit"
+reviewed_commit = "7155175"
+# Evidence integrity (issue #11): the reviewed commit has no green CI run.
+# GitHub Actions run 48011792041 for head 7155175 concluded "cancelled", as did
+# the runs for the next two commits that recorded this acceptance. The review
+# rests on the local tests cited per criterion, not on a green pipeline.
+ci_evidence = "run 48011792041 (7155175): cancelled; no green run for the reviewed commit"
+# Scope limit (issue #12): the UI criteria were checked with headless unit
+# tests of the scenes and workbench, not by running the desktop binary.
+ui_scope = "headless unit tests only; the shipped app was not exercised"
+
+[[criterion]]
+id = "gpui-shell"
+statement = "The desktop workbench runs on gpui/gpui-kit, not Swing."
+status = "evidenced"
+evidence = ["rust/icstudio-ui/src/workbench.rs", "rust/icstudio-ui/src/main.rs"]
+test = "rust/icstudio-ui/src/workbench.rs (renders_workbench_with_status)"
+
+[[criterion]]
+id = "engineering-scenes"
+statement = "Schematic, layout, and waveform scenes render on gpui."
+status = "evidenced"
+evidence = [
+  "rust/icstudio-ui/src/schematic_scene.rs",
+  "rust/icstudio-ui/src/layout_scene.rs",
+  "rust/icstudio-ui/src/waveform_view.rs",
+]
+test = "rust/icstudio-ui/src/workbench.rs (schematic/layout/waveform headless tests)"
+
+[[criterion]]
+id = "design-tokens"
+statement = "The workbench uses ICStudio semantic design tokens."
+status = "evidenced"
+evidence = ["rust/icstudio-ui/src/design_system.rs", "rust/icstudio-ui/src/workbench.rs"]
+test = "rust/icstudio-ui/src/workbench.rs (design regression test)"
+
+[[criterion]]
+id = "keyboard-accessibility"
+statement = "Keyboard navigation, shortcuts, and accessibility roles/labels exist."
+status = "evidenced"
+evidence = ["rust/icstudio-ui/src/workbench.rs"]
+test = "rust/icstudio-ui/src/workbench.rs (mode unwind, palette, roles)"
+
+[[criterion]]
+id = "panels"
+statement = "Panels are tabbed and organised per activity."
+status = "evidenced"
+evidence = ["rust/icstudio-ui/src/workbench.rs"]
+detail = "Dockable Left/Right/Bottom panels with tabs, collapse, reorder, activity presets, named workspaces, and session restore (macOS scope; drag-to-dock not implemented)."
+
+[[criterion]]
+id = "retire-swing-surfaces"
+statement = "The Java/Swing UI surfaces are retired."
+status = "evidenced"
+evidence = [".project/decisions/ADR-0002-rust-gpui-pivot.toml", "rust/icstudio-ui"]
+detail = "The Java stack was removed in R3; git history retains it."
+
+[summary]
+evidenced = 6
+partial = 0
+missing = 0
+r1_accepted = true
+note = "All R1 exit criteria are evidenced on the macOS scope; drag-to-dock remains an optional refinement."

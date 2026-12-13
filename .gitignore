@@ -7,3 +7,7 @@ Thumbs.db
 *.log
 *.tmp
 .project/checkpoints/*.local.json
+
+# Rust build output for the Rust + gpui workspace (ADR-0002)
+rust/target/
+

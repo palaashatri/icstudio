@@ -1,0 +1,7 @@
+ICSTUDIO_PEX	1
+conductor	M1	10	0	0.1	1.0
+contact	VIA	11	0
+label	in	14	0
+label	out	15	0
+label	vdd	16	0
+label	vss	17	0

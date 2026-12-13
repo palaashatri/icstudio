@@ -1,4 +1,29 @@
-name: Cross-platform release builds
+name: Release builds
+
+# Release checklist (docs/CONSTITUTION.md section 27). Runs on a `v*` tag, or
+# manually from the Actions tab for a dry run.
+#
+# 1. Tag a green main commit and push the tag: the `v*` filter starts this run.
+# 2. All jobs green: release-binaries (3 OS), headless-container (built and
+#    smoke-tested, not pushed), desktop-package (3 OS).
+# 3. Every binary artifact carries SHA256SUMS and manifest.tsv (name, target, sha256).
+# 4. Every desktop archive is versioned and contains an installer: macOS an
+#    ICStudio.app bundle (Contents/MacOS binaries + Info.plist + icon) inside a
+#    tar.gz; Linux a tar.gz with the binaries, icstudio.desktop, an icon and
+#    install.sh; Windows a zip with the binaries, the icon and icstudio.cmd.
+# 5. `just release-check` passes locally on the packaged artifacts.
+# 6. Attach the CycloneDX SBOM (`just sbom-check` generates artifacts/sbom.cdx.json
+#    and enforces the licence allowlist) and the licence evidence.
+# 7. Attach the benchmark report, capability matrix, migration notes and known limitations.
+# 8. Signing is not configured (no secrets assumed). To add it:
+#    - macOS: Developer ID Application certificate, `codesign`, then notarization with
+#      `notarytool` and stapling. Secrets: APPLE_CERTIFICATE_P12, APPLE_CERTIFICATE_PASSWORD,
+#      APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD.
+#    - Windows: Authenticode certificate and `signtool sign`. Secrets:
+#      WINDOWS_CERTIFICATE_PFX, WINDOWS_CERTIFICATE_PASSWORD.
+#    - Linux: GPG-sign the archives and SHA256SUMS. Secrets: RELEASE_GPG_PRIVATE_KEY,
+#      RELEASE_GPG_PASSPHRASE.
+# 9. Publish the GitHub release from the tag with this run's artifacts.
 
 on:
   workflow_dispatch:
@@ -9,9 +34,14 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  # Release tag name (vX.Y.Z), or a development version for manual runs.
+  ICSTUDIO_VERSION: "${{ github.ref_type == 'tag' && github.ref_name || format('0.0.0-dev.{0}', github.sha) }}"
+
 jobs:
-  build-reactor:
-    name: Reactor artifacts (${{ matrix.os }})
+  release-binaries:
+    name: Release binaries (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -28,34 +58,245 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Temurin JDK 25
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-        with:
-          distribution: temurin
-          java-version: '25.0.4+7.0.LTS'
-          cache: maven
-
-      - name: Install Skia runtime libraries (Linux)
+      - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libegl1 libgl1
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers pkg-config libfontconfig1-dev libxkbcommon-x11-dev libfontconfig1-dev libxkbcommon-x11-dev
 
-      - name: Build and verify reactor (Unix)
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build release binaries
+        working-directory: rust
+        run: cargo build --release --locked -p icstudio-cli -p icstudio-mcp -p icstudio-worker -p icstudio-ui
+
+      # SHA256SUMS: sha256sum-compatible "<sha256>  <file>" lines.
+      # manifest.tsv: a header plus "name<TAB>target<TAB>sha256" rows.
+      - name: Stage binaries, checksums and manifest (Unix)
         if: runner.os != 'Windows'
-        run: ./mvnw -B -ntp verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          binaries=(icstudio-cli icstudio-mcp icstudio-worker icstudio-ui)
+          for binary in "${binaries[@]}"; do
+            cp "rust/target/release/$binary" dist/
+          done
+          target=$(rustc -vV | sed -n 's/^host: //p')
+          : > dist/SHA256SUMS
+          printf 'name\ttarget\tsha256\n' > dist/manifest.tsv
+          for binary in "${binaries[@]}"; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              digest=$(sha256sum "dist/$binary" | awk '{ print $1 }')
+            else
+              digest=$(shasum -a 256 "dist/$binary" | awk '{ print $1 }')
+            fi
+            printf '%s  %s\n' "$digest" "$binary" >> dist/SHA256SUMS
+            printf '%s\t%s\t%s\n' "$binary" "$target" "$digest" >> dist/manifest.tsv
+          done
+          cat dist/SHA256SUMS dist/manifest.tsv
 
-      - name: Build and verify reactor (Windows)
+      - name: Stage binaries, checksums and manifest (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .\mvnw.cmd -B -ntp verify
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $binaries = 'icstudio-cli', 'icstudio-mcp', 'icstudio-worker', 'icstudio-ui'
+          foreach ($binary in $binaries) {
+            Copy-Item "rust/target/release/$binary.exe" dist/
+          }
+          $target = (rustc -vV | Select-String '^host:').Line -replace '^host: ', ''
+          $sums = @()
+          $manifest = @()
+          foreach ($binary in $binaries) {
+            $digest = (Get-FileHash -Algorithm SHA256 -Path "dist/$binary.exe").Hash.ToLowerInvariant()
+            $sums += "$digest  $binary.exe"
+            $manifest += "$binary.exe`t$target`t$digest"
+          }
+          [System.IO.File]::WriteAllText("$PWD/dist/SHA256SUMS", ($sums -join "`n") + "`n")
+          [System.IO.File]::WriteAllText("$PWD/dist/manifest.tsv", "name`ttarget`tsha256`n" + ($manifest -join "`n") + "`n")
+          Get-Content dist/SHA256SUMS, dist/manifest.tsv
 
-      - name: Upload module jars and SBOM
+      - name: Upload release binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: icstudio-reactor-${{ matrix.os }}
+          name: icstudio-binaries-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  headless-container:
+    name: Headless CLI container
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Build the headless CLI image
+        run: docker build --target headless --file Dockerfile.build --tag icstudio-headless:release .
+
+      - name: Smoke-test the headless CLI
+        run: docker run --rm icstudio-headless:release truth
+
+  desktop-package:
+    name: Desktop package (${{ matrix.os }})
+    needs: release-binaries
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Download release binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: icstudio-binaries-${{ matrix.os }}
+          path: dist/binaries
+
+      - name: Bundle the macOS installer (.app)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${ICSTUDIO_VERSION//\//-}"
+          bundle_version="${version#v}"
+          target=$(awk -F'\t' 'NR == 2 { print $2; exit }' dist/binaries/manifest.tsv)
+          staging="dist/icstudio-${version}-${target}"
+          app="$staging/ICStudio.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp dist/binaries/icstudio-cli dist/binaries/icstudio-mcp \
+             dist/binaries/icstudio-worker dist/binaries/icstudio-ui \
+             "$app/Contents/MacOS/"
+          cp README.md LICENSE "$app/Contents/Resources/"
+          cp assets/brand/icon.icns "$app/Contents/Resources/icon.icns"
+          cp dist/binaries/SHA256SUMS dist/binaries/manifest.tsv "$staging/"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDisplayName</key><string>ICStudio</string>
+            <key>CFBundleExecutable</key><string>icstudio-ui</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>CFBundleIdentifier</key><string>org.icstudio.ICStudio</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>ICStudio</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${bundle_version}</string>
+            <key>CFBundleVersion</key><string>${bundle_version}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          tar -czf "${staging}.tar.gz" -C dist "$(basename "$staging")"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$(basename "${staging}.tar.gz")" > SHA256SUMS
+          else
+            shasum -a 256 "$(basename "${staging}.tar.gz")" > SHA256SUMS
+          fi
+
+      - name: Bundle the Linux installer (tar.gz, .desktop, install.sh)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${ICSTUDIO_VERSION//\//-}"
+          target=$(awk -F'\t' 'NR == 2 { print $2; exit }' dist/binaries/manifest.tsv)
+          staging="dist/icstudio-${version}-${target}"
+          mkdir -p "$staging"
+          cp dist/binaries/* "$staging/"
+          cp README.md LICENSE assets/brand/icon-256.png "$staging/"
+          cat > "$staging/icstudio.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=ICStudio
+          Comment=Local-first custom IC design and signoff environment
+          Exec=icstudio-ui
+          Icon=icstudio
+          Terminal=false
+          Categories=Development;Electronics;
+          DESKTOP
+          cat > "$staging/install.sh" <<'INSTALL'
+          #!/bin/sh
+          # Install ICStudio for the current user into ${PREFIX:-$HOME/.local}.
+          set -eu
+          here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          prefix="${PREFIX:-$HOME/.local}"
+          install -d "$prefix/bin" "$prefix/share/applications" \
+                     "$prefix/share/icons/hicolor/256x256/apps"
+          for binary in icstudio-cli icstudio-mcp icstudio-worker icstudio-ui; do
+            install -m 0755 "$here/$binary" "$prefix/bin/$binary"
+          done
+          install -m 0644 "$here/icstudio.desktop" "$prefix/share/applications/icstudio.desktop"
+          install -m 0644 "$here/icon-256.png" "$prefix/share/icons/hicolor/256x256/apps/icstudio.png"
+          echo "installed ICStudio into $prefix"
+          INSTALL
+          chmod +x "$staging/install.sh"
+          tar -czf "${staging}.tar.gz" -C dist "$(basename "$staging")"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$(basename "${staging}.tar.gz")" > SHA256SUMS
+          else
+            shasum -a 256 "$(basename "${staging}.tar.gz")" > SHA256SUMS
+          fi
+
+      - name: Bundle the Windows installer (zip + icstudio.cmd)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:ICSTUDIO_VERSION -replace '/', '-'
+          $target = (Get-Content dist/binaries/manifest.tsv | Select-Object -Skip 1 -First 1).Split("`t")[1]
+          $staging = "dist/icstudio-$version-$target"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item dist/binaries/* $staging
+          Copy-Item README.md, LICENSE, assets/brand/icon.ico $staging
+          $launcher = @(
+            '@echo off',
+            'rem ICStudio launcher: arguments run the CLI, no arguments start the workbench.',
+            'if "%~1"=="" (',
+            '  start "" "%~dp0icstudio-ui.exe"',
+            ') else (',
+            '  "%~dp0icstudio-cli.exe" %*',
+            ')'
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText("$PWD/$staging/icstudio.cmd", $launcher + "`r`n", [System.Text.Encoding]::ASCII)
+          Compress-Archive -Path $staging -DestinationPath "$staging.zip"
+          $digest = (Get-FileHash -Algorithm SHA256 -Path "$staging.zip").Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD/dist/SHA256SUMS", "$digest  icstudio-$version-$target.zip`n")
+
+      - name: Upload desktop package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: icstudio-package-${{ matrix.os }}
           path: |
-            java/*/target/*.jar
-            target/icstudio.cdx.json
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 30

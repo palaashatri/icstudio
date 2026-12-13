@@ -1,0 +1,19 @@
+[package]
+name = "icstudio-drc"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "ICStudio native design-rule checking: text rule decks and a bounded geometric engine over the layout model"
+publish = false
+
+[dependencies]
+icstudio-geometry = { path = "../icstudio-geometry" }
+icstudio-platform = { path = "../icstudio-platform" }
+icstudio-project = { path = "../icstudio-project" }
+
+[dev-dependencies]
+icstudio-pdk = { path = "../icstudio-pdk" }
+
+[lints.rust]
+unsafe_code = "forbid"

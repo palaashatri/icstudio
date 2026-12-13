@@ -1,0 +1,572 @@
+# ICStudio M6/M7 acceptance review (M8 work item).
+#
+# Every mandatory gate of docs/CONSTITUTION.md section 17 for M6 (all solver
+# classes represented) and M7 (convergence, acceleration, and parity audit) is
+# listed with an honest status, the evidence paths that exist in this working
+# tree now, and either the remaining blocker or a short justification.
+#
+# Status vocabulary:
+#
+#   evidenced          -- a record in this repository directly demonstrates
+#                         the gate's requirement within the stated scope;
+#   partially-evidenced -- a record demonstrates part of the gate; the rest is
+#                         either a documented deviation accepted in an ADR or
+#                         remains open;
+#   blocked            -- the gate cannot be completed without something
+#                         external (a user-supplied key, an independent party,
+#                         a second host, real open-PDK data, runner access).
+#
+# Scope and honesty notes:
+# - macOS-only review. Linux/Windows CI jobs are cited only as recorded, not
+#   re-verified here.
+# - This is a review record. It does not change .project/truth.json or
+#   .project/capabilities.json, and no such change is claimed.
+# - Every evidence path below was checked to exist in the working tree on
+#   2026-12-08. Numeric results are quoted from the records named, not
+#   re-measured in this review; the Rust test suite was not re-run (only TOML
+#   parsing was executed).
+# - truth_state_at_review is what .project/truth.json currently records. It
+#   says M7 is not-started even though M7 validation records exist; the
+#   reconciliation of that discrepancy is explicitly out of scope here.
+
+schema_version = 1
+review = "M6/M7 acceptance review"
+milestones = ["M6", "M7"]
+constitution = "docs/CONSTITUTION.md section 17"
+scope = "macOS-only review of the recorded evidence in this working tree"
+truth_json_edited_by_this_review = false
+truth_state_at_review = "M0-M6 accepted, M7 and M8 not-started, reported score 82.0 (.project/truth.json)"
+truth_reflects_m7_evidence = false
+capability_matrix_state = "M6 accepted, M7 not-started (.project/validation/capability-matrix.toml, generated from truth)"
+evidence_cross_check = "all evidence paths listed in this file exist in the working tree"
+
+[summary]
+mandatory_gates = 11
+evidenced = 3
+partially_evidenced = 6
+blocked = 2
+m6_gates = 5
+m6_evidenced = 1
+m6_partially_evidenced = 3
+m6_blocked = 1
+m7_gates = 6
+m7_evidenced = 2
+m7_partially_evidenced = 3
+m7_blocked = 1
+objectives = 4
+objectives_evidenced = 4
+objectives_partially_evidenced = 0
+objectives_blocked = 0
+remaining_internal_work = [
+  "M6-tier1-benchmarks: Tier-1 benchmarks for reliability/aging and optimization/sensitivity/yield",
+  "M6-mcp-solver-lifecycle: a per-solver plan/launch/observe/cancel/summarize MCP corpus",
+]
+note = "Of the two blocked and six partially-evidenced gates, two remain open to internal work (listed in remaining_internal_work); the other six end in an external dependency or the accepted ADR-0004 deviation. The exact external list is in [user_only_blockers]."
+
+[user_only_blockers]
+note = "Everything the repository cannot supply by itself. Items 1-4 are the gates' direct blockers; 5-8 are external validation or release inputs."
+count = 8
+
+[[user_only_blockers.item]]
+id = "baseline-signing-key"
+what = "the user-provided HMAC key ICSTUDIO_BASELINE_KEY"
+blocks = ["M7-signed-baselines"]
+detail = ".project/benchmarks/baseline.toml is archived with manifest_sha256 022893324e150667114e437e8a6ef233b1e9dad0a26382201eef5036a616f531 but signature = \"unsigned\"; the key is never stored in the repository."
+
+[[user_only_blockers.item]]
+id = "independent-domain-expert"
+what = "an independent domain expert to review the public parity matrix"
+blocks = ["M7-parity-matrix-domain-review"]
+detail = "No external reviewer has signed .project/validation/parity-audit.json or accuracy-envelopes.toml; the current evidence is harness self-review."
+
+[[user_only_blockers.item]]
+id = "second-independent-mcp-host"
+what = "a second independent MCP host binary"
+blocks = ["M7-mcp-two-hosts"]
+detail = ".project/validation/mcp-audit.toml records second_host_installed = false; the driver is host-agnostic raw JSON-RPC over stdio."
+
+[[user_only_blockers.item]]
+id = "independent-qa"
+what = "an independent QA party to reproduce the coupled demonstrations from a clean clone"
+blocks = ["M6-independent-qa"]
+detail = "The CI matrix and the packaged clean-install run are automated reproduction by the same project, not independent QA."
+
+[[user_only_blockers.item]]
+id = "openstack-runner-access"
+what = "OpenStack runner access for the resource-scaling and cancellation venue"
+blocks = ["M6-openstack-runners"]
+detail = "M6 is accepted on the documented deviation ADR-0004; the gate remains partially-evidenced and the ADR's revisit trigger is runner access."
+
+[[user_only_blockers.item]]
+id = "real-open-pdk-data"
+what = "real open-PDK data (sky130 / open_pdks layers, devices, models and decks)"
+blocks = ["M7-open-pdk-blockers", "P0 ranks 3, 8 and 10"]
+detail = "Only the structural sky130_style scaffold and generic decks are present; no real PDK data ships in the repository."
+
+[[user_only_blockers.item]]
+id = "external-cross-check-tools"
+what = "KLayout (and Magic/Netgen; ngspice/Xyce where not installed) for cross-validation"
+blocks = ["P0 ranks 1, 7 and 10"]
+detail = "PCell GDS comparison, OASIS round trip and PDK-correct extraction have no external reference in this environment."
+
+[[user_only_blockers.item]]
+id = "release-signing-identity"
+what = "a Developer ID signing identity and notarization for a signed release"
+blocks = ["CAP-RELEASE (planned, not an M6/M7 mandatory gate)"]
+detail = "The recorded binaries are ad-hoc linker-signed; the M7 installer objective is evidenced only as unsigned CI builds."
+
+# ---------------------------------------------------------------------------
+# M6 mandatory gates (docs/CONSTITUTION.md section 17)
+# ---------------------------------------------------------------------------
+
+[[gate]]
+milestone = "M6"
+id = "M6-tier1-benchmarks"
+requirement = "canonical Tier-1 benchmark for every in-scope solver class"
+status = "partially-evidenced"
+evidence = [
+  ".project/validation/parity-audit.json",
+  ".project/validation/accuracy-envelopes.toml",
+  ".project/benchmarks/baseline.toml",
+  "rust/icstudio-parity/src/checks/coupled.rs",
+]
+remaining = "no canonical Tier-1 benchmark is recorded for reliability/aging or optimization/sensitivity/yield; FastSPICE scaling and RF PAC/PNoise/envelope/QPSS are covered by crate tests (rust/icstudio-spice/tests/fastspice.rs, rust/icstudio-spice/tests/rf.rs), not by registry checks"
+note = "parity-audit.json records 32/32 checks across 11 engine families (spice, drc, lvs, pex, emir, thermal, photonics, em3d, models, experiment, mcp) plus 6/6 convergence studies; baseline.toml freezes the same 32 values with tolerances"
+
+[[gate]]
+milestone = "M6"
+id = "M6-coupled-demonstrations"
+requirement = "coupled demonstrations: electrothermal, AMS, post-layout RF, EM-extracted passive"
+status = "evidenced"
+evidence = [
+  ".project/validation/parity-audit.json",
+  "rust/icstudio-parity/src/checks/coupled.rs",
+]
+justification = "all four demonstrations in coupled.rs are recorded as passing parity checks: electrothermal_fixed_point (thermal), ams_a2d_d2a (spice), post_layout_rf_bandwidth (pex) and em_extracted_passive_pole (pex)"
+note = "This evidences the demonstrations themselves. It is not an independent sign-off; that is the separate M6-independent-qa gate."
+
+[[gate]]
+milestone = "M6"
+id = "M6-independent-qa"
+requirement = "independent QA reproduces each demonstration from a clean clone"
+status = "blocked"
+evidence = [
+  ".github/workflows/ci.yml",
+  ".project/validation/ci-evidence.toml",
+  ".project/validation/clean-install-equivalence.toml",
+]
+blocker = "independent QA is not engaged"
+note = "ci-evidence.toml records green macOS, Ubuntu and Windows workspace runs from a clean checkout, and clean-install-equivalence.toml records a packaged macOS install driven end to end; both are automated reproduction by the project itself, not independent QA"
+
+[[gate]]
+milestone = "M6"
+id = "M6-mcp-solver-lifecycle"
+requirement = "every in-scope solver can be planned, launched, observed, cancelled, and summarized through MCP without exposing unbounded result data"
+status = "partially-evidenced"
+evidence = [
+  ".project/validation/mcp-audit.toml",
+  ".project/validation/accuracy-envelopes.toml",
+]
+remaining = "no per-solver lifecycle corpus (plan, launch, observe, cancel, summarize for each in-scope solver)"
+note = "mcp-audit.toml records 44/44 cases covering the locked revision, authorization, hostile names, injection resistance, transcript replay and bounded result data (64 list entries, 16 frequency samples, 16 digital nets, 32 job records); accuracy-envelopes.toml documents the bounds"
+
+[[gate]]
+milestone = "M6"
+id = "M6-openstack-runners"
+requirement = "resource scaling and cancellation verified on OpenStack runners"
+status = "partially-evidenced"
+evidence = [
+  ".project/validation/resource-evidence.toml",
+  ".project/decisions/ADR-0004-m6-resource-evidence-deviation.toml",
+]
+deviation = "ADR-0004 (accepted by user direction, 2026-12-08)"
+remaining = "OpenStack runner access; multi-node/remote-runner behaviour (scheduler queueing, network filesystems, distributed cancellation) has not been observed"
+note = "resource-evidence.toml records 8/8 local cases: SIGTERM and SIGKILL cancellation with a byte-identical .icstudio tree and no journal/tmp residue, SIGXCPU under a one-second CPU limit, and monotone mesh-node/wall-time/peak-RSS growth across four mesh sizes"
+
+# ---------------------------------------------------------------------------
+# M7 mandatory gates (docs/CONSTITUTION.md section 17)
+# ---------------------------------------------------------------------------
+
+[[gate]]
+milestone = "M7"
+id = "M7-open-pdk-blockers"
+requirement = "no open blocker in core open-PDK flow"
+status = "blocked"
+evidence = [
+  ".project/truth.json",
+  "rust/icstudio-pdk/src/qualification.rs",
+  "rust/icstudio-pdk/tests/qualification.rs",
+  "rust/icstudio-pdk/tests/oracle.rs",
+  ".project/validation/cadence-exercise-replication.toml",
+]
+blocker = "real open-PDK data (sky130/open_pdks) is not present, so the core open-PDK flow cannot be qualified end to end"
+note = "The local qualification corpus is deterministic and exercises DRC, LVS and PEX on the structural sky130_style scaffold with generic decks; truth.json still records that no qualified full design flow or tapeout evidence exists"
+
+[[gate]]
+milestone = "M7"
+id = "M7-capability-reports-from-ci"
+requirement = "all capability reports generated from CI evidence"
+status = "evidenced"
+evidence = [
+  ".github/workflows/ci.yml",
+  ".project/validation/ci-evidence.toml",
+  ".project/validation/capability-matrix.toml",
+]
+justification = "The CI 'Capability evidence' step runs `icstudio-cli capabilities`, the parity audit and baseline verification, then uploads capability-report.md and parity-audit.json with if-no-files-found: error; ci-evidence.toml records green macOS workspace runs (commits 1805a8d and 1e3bfc4, and tag v1.0.0-rc.1 run 48031622178)"
+note = "The uploaded artifacts live in CI storage (30-day retention) and are not copied into the repository; capability-matrix.toml is the deterministic local generation from .project/capabilities.json and .project/truth.json"
+
+[[gate]]
+milestone = "M7"
+id = "M7-signed-baselines"
+requirement = "benchmark baselines signed and archived"
+status = "partially-evidenced"
+evidence = [
+  ".project/benchmarks/baseline.toml",
+  "rust/icstudio-parity/src/baseline.rs",
+  ".github/workflows/ci.yml",
+]
+remaining = "the baseline is unsigned: signature = \"unsigned\"; signing requires the user-provided ICSTUDIO_BASELINE_KEY"
+note = "The baseline is archived in the repository (32 checks with tolerances, manifest_sha256 022893324e150667114e437e8a6ef233b1e9dad0a26382201eef5036a616f531) and CI verifies it on every run (--verify-baseline); the verifier fails on drift"
+
+[[gate]]
+milestone = "M7"
+id = "M7-parity-matrix-domain-review"
+requirement = "public parity matrix reviewed by independent domain experts where available"
+status = "partially-evidenced"
+evidence = [
+  ".project/validation/parity-audit.json",
+  ".project/validation/accuracy-envelopes.toml",
+]
+remaining = "independent domain-expert review; no external reviewer has signed the matrix"
+note = "The matrix is harness-generated (32 parity checks, 6 convergence studies) and every accuracy-envelope claim cites a module, public item or test, but that is self-review, not independent review"
+
+[[gate]]
+milestone = "M7"
+id = "M7-mcp-two-hosts"
+requirement = "MCP conformance corpus passes against the locked protocol revision and at least two independent compatible hosts"
+status = "partially-evidenced"
+evidence = [
+  ".project/validation/mcp-audit.toml",
+  "rust/oracle/mcp/requests.jsonl",
+  "toolchains/mcp.lock",
+]
+remaining = "second independent MCP host; mcp-audit.toml records second_host_installed = false"
+note = "44/44 cases pass against the locked revision 2025-11-25 through the in-tree gateway, replayed by a host-agnostic raw JSON-RPC over stdio driver"
+
+[[gate]]
+milestone = "M7"
+id = "M7-no-unexplained-disagreement"
+requirement = "no unexplained numerical disagreement in release corpus"
+status = "evidenced"
+evidence = [
+  ".project/validation/parity-audit.json",
+  ".project/validation/accuracy-envelopes.toml",
+  ".project/benchmarks/baseline.toml",
+]
+justification = "32/32 parity checks pass and 6/6 convergence studies pass; every documented limit and unsupported construct is stated in accuracy-envelopes.toml rather than hidden"
+note = "The remaining limits are stated limits (for example the first-order finite-volume stencil and no inter-layer vias in EMIR), not unexplained disagreements"
+
+# ---------------------------------------------------------------------------
+# M7 objectives with a recorded validation artifact
+# ---------------------------------------------------------------------------
+
+[[objective]]
+milestone = "M7"
+id = "M7-installers"
+requirement = "complete cross-platform installers (M7 objective)"
+status = "evidenced"
+scope = "macOS"
+evidence = [
+  ".github/workflows/release-builds.yml",
+  ".github/workflows/ci.yml",
+  ".project/validation/ci-evidence.toml",
+  ".project/validation/artifact-reproducibility.toml",
+  "justfile",
+]
+justification = "macOS installer verification is green in CI (run 47992682890) and the macOS desktop package is green in the tag run 48031622178; two clean 1.0.0-rc.1 macOS builds reproduce 12/12 artifacts by SHA-256"
+note = "Linux and Windows jobs are recorded as green in ci-evidence.toml but are outside this macOS-only review; the binaries are ad-hoc linker-signed, so signing/notarization is not configured"
+
+[[objective]]
+milestone = "M7"
+id = "M7-security-recovery-audits"
+requirement = "perform security and recovery audits (M7 objective)"
+status = "evidenced"
+evidence = [
+  ".project/validation/security-audit.toml",
+]
+justification = "31/31 cases pass: hostile names across every store, injected write failures with no partial files, journal replay and recovery, oversized/deep input, and 10 seeded codec fuzz campaigns with 0 panics"
+note = "Known limits are recorded, not hidden: the strict JSON reader has no explicit depth cap and the MCP gateway has no line-length cap"
+
+[[objective]]
+milestone = "M7"
+id = "M7-schema-freeze"
+requirement = "freeze release schemas (M7 objective)"
+status = "evidenced"
+evidence = [
+  ".project/validation/schema-freeze.toml",
+  "schemas/FROZEN",
+]
+justification = "10/10 schema files match the frozen FNV-1a hashes and 3/3 freeze cases pass"
+
+[[objective]]
+milestone = "M7"
+id = "M7-accuracy-envelopes"
+requirement = "publish unsupported constructs and accuracy envelopes (M7 objective)"
+status = "evidenced"
+evidence = [
+  ".project/validation/accuracy-envelopes.toml",
+]
+justification = "11 engine entries document supported analyses, accuracy limits and unsupported constructs, each with a module-doc, public-item or test source"
+
+# ---------------------------------------------------------------------------
+# Recorded-state conflicts this review does not resolve
+# ---------------------------------------------------------------------------
+
+[recorded_state_conflicts]
+note = "Resolving these would require editing .project/truth.json or .project/capabilities.json, which is out of scope for this review."
+items = [
+  "truth.json records M7 as not-started with completion 0.0 while M7 validation records (MCP audit, security audit, schema freeze, parity audit, accuracy envelopes, capability matrix) exist.",
+  "capability-matrix.toml reproduces that truth state (M7 not-started), so it does not reflect the M7 evidence either.",
+  "truth.json's M6 evidence claims thermal, photonics and 3D EM parity checks, while capabilities.json marks CAP-THERMAL, CAP-PHOTONICS and CAP-EM-3D 'planned'. The solver modules and their tests exist (icstudio-pex thermal/photonics/em3d); known_risks was corrected to call them unqualified reference implementations instead of 'not implemented', but the capability statuses remain unresolved.",
+]
+
+# ---------------------------------------------------------------------------
+# P0 backlog
+# ---------------------------------------------------------------------------
+
+[p0_backlog]
+source = ".project/design/open-source-eda-capability-map.md"
+source_section = "section 4, Priority ladder toward the P1 bar (ranks 1-10)"
+scope = "working tree; no git commands were used, so 'commit-level evidence' is recorded as file paths and test names"
+status_vocabulary = ["implemented", "partially-implemented", "external-validation-pending", "not-implemented"]
+status_note = "The requested vocabulary was implemented | partially-implemented | external-validation-pending. Rank 8 has none of its specific work implemented (only the separate digital event simulator exists), so it is recorded as not-implemented rather than mislabelled."
+test_evidence_note = "Test names are cited as coverage of the claim; this review did not re-run the Rust test suite."
+external_validation_note = "Real open-PDK data (sky130/open_pdks) and KLayout cross-validation were not performed: neither the data nor the tool is present in this environment. They are external-validation-pending, not done."
+
+[p0_backlog.summary]
+items = 10
+implemented = 2
+partially_implemented = 5
+external_validation_pending = 2
+not_implemented = 1
+p0_priority_rows_in_section_3 = 10
+external_remainders = [
+  "real open-PDK data (ranks 3 and 10)",
+  "KLayout cross-validation (ranks 1 and 10)",
+  "gdstk/KLayout OASIS round trip (rank 7)",
+]
+
+[[p0_backlog.item]]
+rank = 1
+id = "pcell-execution"
+priority = "P0"
+gap = "Define a deterministic PCell ABI on top of the CAP-MODELS cache; implement sky130 nmos/pmos/resistor and compare GDS against KLayout"
+status = "partially-implemented"
+evidence = [
+  "rust/icstudio-models/src/pcell.rs (deterministic PcellKey cache)",
+  "rust/icstudio-models/src/device_pcell.rs (nmos, pmos, resistor, capacitor)",
+  "rust/icstudio-models/tests/pcell_execution.rs::built_in_registry_lists_the_four_device_cells",
+  "rust/icstudio-models/tests/pcell_execution.rs::golden_geometry_digests",
+  "rust/icstudio-models/tests/pcell_execution.rs::every_builtin_validates_and_round_trips_through_gds",
+  "rust/icstudio-models/tests/pcell.rs::same_key_returns_cached_without_regenerating",
+]
+remaining = "sky130-specific PCells beyond the four built-in device cells; GDS comparison against KLayout"
+external_validation = "KLayout GDS comparison: pending (KLayout not installed)"
+
+[[p0_backlog.item]]
+rank = 2
+id = "symbol-editor-pdk-symbols"
+priority = "P0"
+gap = "Add a Symbol IR and editor to icstudio-schematic; netlist the same inverter as Xschem"
+status = "partially-implemented"
+evidence = [
+  "rust/icstudio-schematic/src/symbol/ir.rs",
+  "rust/icstudio-schematic/src/symbol/store.rs",
+  "rust/icstudio-schematic/src/symbol/patch.rs",
+  "rust/icstudio-schematic/src/symbol/binding.rs",
+  "rust/icstudio-schematic/tests/symbol.rs::codec_round_trips_every_field_and_escape",
+  "rust/icstudio-schematic/tests/symbol.rs::store_round_trips_and_rejects_stale_revisions",
+  "rust/icstudio-schematic/tests/symbol.rs::patch_applies_in_order_without_advancing_the_revision",
+  "rust/icstudio-schematic/tests/symbol.rs::binding_maps_pin_order_to_terminals",
+]
+remaining = "PDK symbol libraries and the interactive symbol-editor UX (no symbol surface was found in rust/icstudio-ui); Xschem netlist comparison not run"
+
+[[p0_backlog.item]]
+rank = 3
+id = "pdk-pack-integration"
+priority = "P0"
+gap = "Load open_pdks/sky130 layers, devices, models, decks into icstudio-pdk; run one cell through DRC/LVS/PEX"
+status = "partially-implemented"
+evidence = [
+  "rust/icstudio-pdk/src/pack.rs::pack_round_trips_through_disk",
+  "rust/icstudio-pdk/src/pack.rs::identical_packs_produce_identical_bytes",
+  "rust/icstudio-pdk/src/pack.rs::tampered_pack_file_is_rejected",
+  "rust/icstudio-pdk/src/qualification.rs (structural corpus through DRC/LVS/PEX)",
+  "rust/icstudio-pdk/tests/qualification.rs::corpus_is_deterministic_and_every_case_has_an_expected_record",
+  "rust/icstudio-pdk/tests/oracle.rs::recorded_open_demo_file_round_trips",
+]
+remaining = "real open_pdks/sky130 layer, device, model and deck data; the corpus uses placeholder sky130_style layer mappings and generic ICStudio decks"
+external_validation = "real open-PDK data: pending"
+
+[[p0_backlog.item]]
+rank = 4
+id = "bsim4-cmg-veriloga"
+priority = "P0"
+gap = "Port BSD-licensed UC Berkeley model code; validate OSDI models against OpenVAF externally"
+status = "partially-implemented"
+evidence = [
+  "rust/icstudio-models/src/lib.rs::Bsim4Subset",
+  "rust/icstudio-spice/tests/bsim4.rs::bsim4_diode_connected_operating_point_converges",
+  "rust/icstudio-spice/tests/bsim4.rs::bsim4_inverter_dc_sweep_converges_and_switches",
+  "rust/icstudio-spice/src/veriloga.rs (bounded Verilog-A front end)",
+  "rust/icstudio-spice/tests/veriloga.rs::verilog_a_resistor_matches_the_analytic_divider",
+]
+remaining = "full BSIM4/CMG (the subset is explicitly non-conformant) and the full Verilog-A/OSDI surface (no ddt/idt, events, loops or voltage contributions)"
+external_validation = "OSDI model validation against OpenVAF: pending"
+
+[[p0_backlog.item]]
+rank = 5
+id = "sparse-solver-adaptive-transient"
+priority = "P0"
+gap = "Replace dense LU with sparse LU and LTE step control; diff-test against ngspice/Xyce"
+status = "implemented"
+evidence = [
+  "rust/icstudio-spice/src/linalg.rs::solve_sparse (BiCGStab with ILU(0))",
+  "rust/icstudio-spice/tests/sparse.rs::resistive_ladder_matches_dense",
+  "rust/icstudio-spice/tests/sparse.rs::seventy_two_node_chain_matches_dense",
+  "rust/icstudio-spice/tests/sparse.rs::long_rc_ladder_scaling",
+  "rust/icstudio-spice/src/adaptive.rs::transient_adaptive (LTE step control)",
+  "rust/icstudio-spice/tests/adaptive.rs::rc_step_tracks_the_analytic_exponential_with_fewer_points_than_a_fine_fixed_run",
+  "rust/icstudio-spice/tests/adaptive.rs::stiff_rc_stays_bounded_and_matches_the_analytic_solution",
+  "rust/icstudio-spice/tests/oracle_adapters.rs::operating_point_matches_ngspice_when_available",
+  "rust/icstudio-spice/tests/oracle_adapters.rs::operating_point_matches_xyce_when_available",
+]
+note = "The sparse path is iterative BiCGStab/ILU(0) with a dense fallback, not a sparse LU. The oracle comparisons are skipped when the external binary is absent; truth.json records a passed Docker ngspice differential for M2."
+
+[[p0_backlog.item]]
+rank = 6
+id = "erc-antenna"
+priority = "P0"
+gap = "Add floating-pin, multi-driver, port-mismatch and antenna-ratio rules to CAP-CONNECT/CAP-DRC"
+status = "implemented"
+evidence = [
+  "rust/icstudio-connectivity/src/erc.rs (ErcRules, antenna ratio, report)",
+  "rust/icstudio-connectivity/tests/erc.rs::floating_pin_fires_on_a_lone_pin_without_a_port",
+  "rust/icstudio-connectivity/tests/erc.rs::multiple_drivers_fire_on_two_outputs",
+  "rust/icstudio-connectivity/tests/erc.rs::port_mismatch_fires_between_conflicting_ports",
+  "rust/icstudio-connectivity/tests/erc.rs::antenna_ratio_fires_above_the_default_threshold",
+  "rust/icstudio-connectivity/tests/erc.rs::a_clean_inverter_netlist_reports_nothing",
+]
+note = "The rule set is library-level and tested (16 integration tests). No CLI or MCP surface for ERC was found, and CAP-ERC remains 'planned' in .project/capabilities.json."
+
+[[p0_backlog.item]]
+rank = 7
+id = "oasis-io"
+priority = "P1"
+gap = "OASIS read/write in icstudio-project, round-tripped against gdstk and KLayout"
+status = "external-validation-pending"
+evidence = [
+  "rust/icstudio-project/src/oasis.rs::write_oasis",
+  "rust/icstudio-project/src/oasis.rs::read_oasis",
+  "rust/icstudio-project/src/oasis.rs::oasis_round_trip_preserves_hierarchy_geometry_and_transforms",
+  "rust/icstudio-project/src/oasis.rs::every_truncation_is_rejected_without_panicking",
+  "rust/icstudio-project/src/oasis.rs::fuzz_arbitrary_bytes_never_panics",
+]
+remaining = "round trip against gdstk and KLayout has not been run; the reader deliberately rejects CBLOCK, repetition and some name tables"
+external_validation = "gdstk/KLayout round trip: pending"
+
+[[p0_backlog.item]]
+rank = 8
+id = "digital-hdl-vcd"
+priority = "P1"
+gap = "Drive Icarus/Verilator as external co-simulators; import VCD/FST into CAP-WAVE"
+status = "not-implemented"
+evidence = [
+  ".project/validation/cadence-exercise-replication.toml (repeatedly records 'ICStudio has no Verilog front end')",
+  "rust/icstudio-spice/src/digital.rs (four-state event simulator exists, but takes an inline gate netlist)",
+]
+remaining = "no Verilog/SystemVerilog front end, no Icarus/Verilator integration, and no VCD/FST reader in the Rust sources; the waveform view covers ICStudio result sets only"
+
+[[p0_backlog.item]]
+rank = 9
+id = "analog-layout-automation-router"
+priority = "P1"
+gap = "Prototype path routing and device generation; study ALIGN/BAG/Laygo2/MAGICAL/Magic"
+status = "partially-implemented"
+evidence = [
+  "rust/icstudio-project/src/router.rs (single-layer Manhattan A* maze router prototype)",
+  "rust/icstudio-project/src/router.rs::straight_two_pin_route_on_empty_space",
+  "rust/icstudio-project/src/router.rs::routes_around_a_rectangular_obstacle",
+  "rust/icstudio-project/src/router.rs::multi_terminal_net_connects_every_terminal",
+  "rust/icstudio-project/src/router.rs::identical_runs_produce_identical_routes",
+]
+remaining = "no placement or analog layout automation; the router is single-layer with a greedy Steiner heuristic for multi-terminal nets"
+
+[[p0_backlog.item]]
+rank = 10
+id = "qualified-open-pdk-flow"
+priority = "P1"
+gap = "Wire schematic -> layout -> DRC/LVS/PEX -> back-annotated sim -> waveform on sky130 in CI"
+status = "external-validation-pending"
+evidence = [
+  ".project/validation/end-to-end-flow.toml",
+  "rust/icstudio-parity/tests/end_to_end.rs::schematic_to_gds_flow_is_reproducible",
+  "rust/icstudio-pdk/src/qualification.rs",
+  ".project/validation/cadence-exercise-replication.toml",
+]
+remaining = "the flow has not been run on a real open PDK; no sky130/open_pdks data, foundry-style decks or KLayout/Netgen cross-check is present. The recorded end-to-end flow also has no post-PEX back-annotated simulation step."
+external_validation = "real open-PDK data and cross-tool (KLayout/Magic/Netgen) validation: pending"
+
+[p0_backlog.coverage]
+note = "The ten section-3 rows marked Pri=P0, and where each is represented in the ladder above."
+
+[[p0_backlog.coverage.row]]
+project = "Xschem"
+gap = "symbol editor, PDK symbol libraries, parameterized instances"
+ladder_ranks = [2]
+
+[[p0_backlog.coverage.row]]
+project = "KLayout"
+gap = "PCell API, full rule decks, OASIS, hierarchy index"
+ladder_ranks = [1, 7]
+
+[[p0_backlog.coverage.row]]
+project = "Magic"
+gap = "interactive router, ext2spice, full tech decks"
+ladder_ranks = [9]
+
+[[p0_backlog.coverage.row]]
+project = "ngspice"
+gap = "model breadth, convergence, sparse solver, Verilog-A"
+ladder_ranks = [5]
+
+[[p0_backlog.coverage.row]]
+project = "Xyce"
+gap = "large-circuit scaling, PSS/HB, model breadth"
+ladder_ranks = []
+note = "Not represented in the ladder: PSS/HB is not implemented (no source match). The Xyce oracle adapter exists at rust/icstudio-spice/src/oracle.rs."
+
+[[p0_backlog.coverage.row]]
+project = "OpenVAF"
+gap = "Verilog-A front-end"
+ladder_ranks = [4]
+
+[[p0_backlog.coverage.row]]
+project = "BSIM4 / BSIM-CMG"
+gap = "full BSIM4/CMG implementation"
+ladder_ranks = [4]
+
+[[p0_backlog.coverage.row]]
+project = "sky130 PDK"
+gap = "full PDK data: PCells, models, decks"
+ladder_ranks = [3, 10]
+
+[[p0_backlog.coverage.row]]
+project = "open_pdks"
+gap = "PDK packaging/versioning model"
+ladder_ranks = [3]
+
+[[p0_backlog.coverage.row]]
+project = "Magic/Netgen tech files"
+gap = "PDK-correct extraction oracle"
+ladder_ranks = [10]

@@ -1,0 +1,12 @@
+$timescale 1ns $end
+$scope module top $end
+$var string 0 A label $end
+$var wire 1 B flag $end
+$upscope $end
+$enddefinitions $end
+#0
+salpha A
+0B
+#10
+sbeta A
+1B

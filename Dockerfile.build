@@ -1,21 +1,94 @@
-# Reproducible Java factory: Eclipse Temurin 25.0.4+7, the Maven Wrapper, and a non-root runtime user.
-FROM eclipse-temurin:25.0.4_7-jdk-noble
+# syntax=docker/dockerfile:1
+# Reproducible Rust factory for the ICStudio workspace (ADR-0002).
+# Base images are pinned by version; the workspace builds against the committed rust/Cargo.lock.
 
-# Skia (via Skija) links against EGL and GL at load time; the factory runs the Swing/Skia tests.
+FROM rust:1.100.1-slim-bookworm AS builder
+
+# Linux build dependencies for gpui/wgpu: pkg-config plus the X11, Wayland,
+# xkbcommon, EGL/GL and Vulkan headers and loaders. No OpenSSL headers are
+# needed: the locked dependency graph contains no openssl-sys.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libegl1 libgl1 \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        pkg-config \
+        libxkbcommon-dev \
+        libwayland-dev \
+        libx11-xcb-dev \
+        libxcb1-dev \
+        libxcb-render0-dev \
+        libxcb-shape0-dev \
+        libxcb-xfixes0-dev \
+        libegl1-mesa-dev \
+        libgl1-mesa-dev \
+        libvulkan-dev \
+        mesa-vulkan-drivers \
+        libfontconfig1-dev \
+        libxkbcommon-x11-dev \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /workspace
-COPY . .
+WORKDIR /workspace/rust
 
-RUN ./mvnw -B -ntp verify \
-    && ./mvnw -B -ntp -pl java/icstudio-conformance -am test -Dtest=SbomLicencePolicyTest -Dsurefire.failIfNoSpecifiedTests=false \
-    && useradd --create-home --uid 10001 icstudio \
-    && chown -R icstudio:icstudio /workspace
+# rust/target is excluded by .dockerignore; the workspace is copied with the
+# committed Cargo.lock so fetch and build are locked.
+COPY rust/ ./
+
+RUN cargo fetch --locked
+RUN cargo build --workspace --locked --release
+
+FROM debian:bookworm-slim AS runtime
+
+# Runtime shared libraries for the gpui workbench; the CLI, MCP gateway and
+# worker need only libc. The user is unprivileged and owns the workspace.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libxkbcommon0 \
+        libwayland-client0 \
+        libx11-xcb1 \
+        libxcb1 \
+        libxcb-render0 \
+        libxcb-shape0 \
+        libxcb-xfixes0 \
+        libegl1 \
+        libgl1 \
+        libvulkan1 \
+        mesa-vulkan-drivers \
+        libfontconfig1 \
+        libxkbcommon-x11-0 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 icstudio
+
+WORKDIR /workspace
+
+COPY --from=builder /workspace/rust/target/release/icstudio-cli \
+    /workspace/rust/target/release/icstudio-mcp \
+    /workspace/rust/target/release/icstudio-worker \
+    /workspace/rust/target/release/icstudio-ui \
+    /usr/local/bin/
+
+# Programme evidence so `icstudio-cli truth` and `validate` run inside the image.
+COPY .project ./.project
+COPY toolchains ./toolchains
+COPY AGENTS.md LICENSE ./
+COPY rust/Cargo.toml rust/Cargo.lock ./rust/
 
 USER icstudio
 
-# The CLI has no third-party runtime dependencies; it runs from the reactor's compiled classes.
-ENTRYPOINT ["java", "-cp", "/workspace/java/icstudio-core/target/classes:/workspace/java/icstudio-project/target/classes:/workspace/java/icstudio-command/target/classes:/workspace/java/icstudio-platform/target/classes:/workspace/java/icstudio-cli/target/classes", "dev.icstudio.cli.IcStudioCli"]
+ENTRYPOINT ["icstudio-cli"]
 CMD ["truth"]
+
+# Headless CLI target. The CLI, MCP gateway and worker need no display server,
+# and the runtime image already carries the programme evidence, so this stage
+# names the headless entrypoint for tooling and release jobs:
+#   docker build --target headless --file Dockerfile.build --tag icstudio-headless .
+#   docker run --rm icstudio-headless truth
+FROM runtime AS headless
+ENTRYPOINT ["icstudio-cli"]
+CMD ["truth"]
+
+# Build-time smoke test for the headless CLI:
+#   docker build --target headless-smoke --file Dockerfile.build .
+# This is the last stage, so a plain `docker build` also proves that `truth`
+# runs inside the image before it is published.
+FROM headless AS headless-smoke
+RUN icstudio-cli truth

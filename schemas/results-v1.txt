@@ -1,20 +1,84 @@
 ICStudio result database format, version 1
+==========================================
 
 Scope: deterministic run provenance and bounded scalar signal vectors.
-Non-scope: streaming, compression, complex vectors, multidimensional sweeps, plotting, solver execution, and long-term archival compatibility.
-Encoding: UTF-8 text with LF line endings and tab-separated escaped fields.
-Floating-point encoding: exact IEEE-754 binary64 bit patterns as 16 lowercase hexadecimal digits.
-Ordering: run record, signals ordered by name, samples in axis order.
+Non-scope: streaming, compression, complex vectors, multidimensional sweeps,
+plotting, solver execution, and long-term archival compatibility.
 
-Grammar:
+Encoding
+--------
+UTF-8 text with LF line endings, TAB-separated fields. Inside a text field,
+backslash, TAB, LF, and CR are escaped as `\\`, `\t`, `\n`, and `\r`.
+Floating-point samples are stored as exact IEEE-754 binary64 bit patterns:
+16 hexadecimal digits (lowercase on write, case-insensitive on read), so
+signed zeros, subnormals, infinities, and NaN payloads round-trip exactly.
+
+Grammar
+-------
 ICSTUDIO_RESULTS<TAB>1
 run<TAB>RUN_ID<TAB>PROJECT_ID<TAB>PROJECT_REVISION<TAB>ANALYSIS<TAB>INPUT_HASH<TAB>SOLVER<TAB>SOLVER_VERSION
 signal<TAB>NAME<TAB>UNIT<TAB>SAMPLE_COUNT
 sample<TAB>AXIS_BITS<TAB>VALUE_BITS
 
-Invariants:
-- signal names are unique;
-- axis and value lengths match;
-- axes are monotonically nondecreasing;
-- each signal contains at most 10,000,000 samples in the M1 implementation;
-- provenance fields are mandatory.
+- Header is line 1 and must be exactly `ICSTUDIO_RESULTS` + TAB + `1`.
+- The run record is line 2 and has exactly 8 fields.
+- Each signal record has exactly 4 fields and is followed by exactly
+  SAMPLE_COUNT sample records of 3 fields each.
+- PROJECT_REVISION is a decimal u64; SAMPLE_COUNT is a decimal u32.
+- Text tokens (run id, project id, analysis, input hash, solver, solver
+  version, signal name, unit): 1..=256 bytes, no control characters (the
+  error message says "characters" but the check is bytes).
+- Blank lines are not skipped. A final LF is fine because line splitting does
+  not produce a trailing empty line; CRLF line endings are also tolerated
+  (the CR of each CRLF is stripped).
+
+Ordering
+--------
+Canonical writer order: header, run record, then signals ordered by name
+(BTreeMap), each signal's samples in axis order (axis and value on one line).
+
+Invariants
+----------
+- Signal names are unique.
+- Axis and value vectors of a signal have equal length.
+- Axes are monotonically nondecreasing (a simple consecutive `>` comparison;
+  NaN compares false and is therefore not rejected).
+- Each signal contains at most 10,000,000 samples in the M1 implementation.
+- Provenance fields are mandatory.
+- Signal map keys equal their signal names.
+
+Documented errors
+-----------------
+- `result database is empty`
+- `unsupported result header '{header}'`
+- `result run record is missing`
+- `invalid result run record`
+- `invalid project revision '{value}'`
+- `invalid signal record at line {1-based line}`
+- `invalid signal sample count '{value}'`
+- `invalid sample record at line {1-based line}`
+- `signal '{name}' is truncated`
+- `invalid IEEE-754 bit pattern '{value}'`
+- `duplicate signal '{name}'`
+- `signal map key '{key}' is inconsistent`
+- `signal '{name}' axis/value length mismatch: {n} versus {m}`
+- `signal '{name}' axis is not monotonic`
+- `signal '{name}' exceeds the M1 sample limit`
+- `{kind} must be 1 to 256 printable characters`
+- `unsupported result field escape '\{char}'`
+- `unterminated result field escape`
+
+Store
+-----
+Runs live at `<root>/.icstudio/results/<runId>/manifest.icres`. Saving writes
+`manifest.icres.tmp` and renames it over the manifest; listing returns the
+sorted run directory names that contain a manifest (a missing root is empty).
+
+Derived summary JSON (one line, stable key order):
+{"runId":"...","projectId":"...","projectRevision":N,"analysis":"...","solver":"...","signalCount":N,"sampleCount":N}
+projectRevision is printed as a signed 64-bit integer; the other text is JSON
+escaped.
+
+History: v1, 2026-12-08 - refreshed against
+rust/icstudio-results/src/lib.rs: exact field counts, numeric widths, token
+limits, monotonic-check semantics, store path, and error messages.

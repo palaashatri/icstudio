@@ -1,0 +1,8 @@
+ICSTUDIO_SCHEMATIC	1
+schematic	inverter_layout	0
+port	in
+port	out
+port	vdd
+port	vss
+instance	MN	primitive:mosfet	out,in,vss,vss	nmos	w=100n;l=10n
+instance	MP	primitive:mosfet	out,in,vdd,vdd	pmos	w=100n;l=10n

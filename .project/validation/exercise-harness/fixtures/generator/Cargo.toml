@@ -1,0 +1,11 @@
+[package]
+name = "exercise-harness-layout-generator"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+icstudio-project = { path = "../../../../../rust/icstudio-project" }
+
+[workspace]

@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "CP-RUST-M6",
+  "created_unix": 1796713112,
+  "git_commit": "41e302eb17fcdc51f0efedcf1df1ccf6d4ccb30f",
+  "capabilities_hash": "db8275b2ff09703b",
+  "truth_hash": "5fb8e42fe3e28d5a",
+  "truth_score": 82.00
+}

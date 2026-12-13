@@ -1,0 +1,11 @@
+[package]
+name = "icstudio-platform"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "ICStudio platform services: strict JSON, programme evidence, licence policy (Rust port of icstudio-platform, ADR-0002)"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"

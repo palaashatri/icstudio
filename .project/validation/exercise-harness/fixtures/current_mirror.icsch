@@ -1,0 +1,7 @@
+ICSTUDIO_SCHEMATIC	1
+schematic	current_mirror	0
+instance	MOUT	primitive:mosfet	out,n1,0,0	nmos	w=2u;l=0.15u
+instance	MREF	primitive:mosfet	n1,n1,0,0	nmos	w=2u;l=0.15u
+instance	RLOAD	primitive:resistor	vdd,out	10k	
+instance	RREF	primitive:resistor	vdd,n1	10k	
+instance	VDD	primitive:voltage_source	vdd,0	1.8	

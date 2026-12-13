@@ -1,0 +1,36 @@
+[package]
+name = "icstudio-parity"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "ICStudio parity and convergence audit harness: analytic cross-checks of every solver, convergence studies, published accuracy envelopes, and a recorded deterministic audit"
+publish = false
+
+[lib]
+name = "icstudio_parity"
+path = "src/lib.rs"
+
+[[bin]]
+name = "icstudio-parity"
+path = "src/main.rs"
+
+[dependencies]
+icstudio-command = { path = "../icstudio-command" }
+icstudio-drc = { path = "../icstudio-drc" }
+icstudio-experiment = { path = "../icstudio-experiment" }
+icstudio-lvs = { path = "../icstudio-lvs" }
+icstudio-mcp = { path = "../icstudio-mcp" }
+icstudio-models = { path = "../icstudio-models" }
+icstudio-netlist = { path = "../icstudio-netlist" }
+icstudio-pdk = { path = "../icstudio-pdk" }
+icstudio-pex = { path = "../icstudio-pex" }
+icstudio-platform = { path = "../icstudio-platform" }
+icstudio-project = { path = "../icstudio-project" }
+icstudio-results = { path = "../icstudio-results" }
+icstudio-schematic = { path = "../icstudio-schematic" }
+icstudio-spice = { path = "../icstudio-spice" }
+icstudio-worker = { path = "../icstudio-worker" }
+
+[lints.rust]
+unsafe_code = "forbid"

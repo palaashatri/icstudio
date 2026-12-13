@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "CP-RUST-M5-RECONCILED",
+  "created_unix": 1796710922,
+  "git_commit": "84aeafe57d4cdc53e7c5058e4f5c10076eacb6c1",
+  "capabilities_hash": "db8275b2ff09703b",
+  "truth_hash": "55806d59fbde51a8",
+  "truth_score": 68.00
+}

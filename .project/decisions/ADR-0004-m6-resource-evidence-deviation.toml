@@ -1,0 +1,64 @@
+id = "ADR-0004"
+title = "Accept M6 with local resource-scaling and cancellation evidence instead of OpenStack runners"
+status = "accepted"   # accepted by user direction (Option 2)
+date = "2026-12-08"
+approved_by = "user"
+request = "The M6 gate 'resource scaling and cancellation verified on OpenStack runners' cannot be executed here (no OpenStack runner access). Choose how to proceed: (1) block M6, or (2) accept a documented deviation backed by local resource-limit and cancellation evidence."
+decision_rationale = """
+The gate's purpose is to prove that the solver stack scales with resources and that a running
+solve can be cancelled without corrupting state. OpenStack runners are the constitution's chosen
+venue, not the property being tested, and they are unreachable from this environment. The user
+chose Option 2: keep the venue gap visible in an accepted ADR, prove the property locally with
+real processes and real limits, and accept M6 on that basis. Nothing here claims a remote runner
+was used or that multi-node behaviour was observed.
+"""
+
+[context]
+milestone = "M6"
+gate_id = "M6-openstack-runners"
+gate = "resource scaling and cancellation verified on OpenStack runners (docs/CONSTITUTION.md section 17; .project/validation/acceptance-review.toml)"
+openstack_access = "not available in this environment"
+review_before = "the gate was recorded as 'blocked' with the note that the GitHub-hosted CI matrix is not an OpenStack runner"
+alternative_rejected = "Option 1 (leave M6 blocked) was available; the user decided the local evidence is sufficient to accept the milestone with a documented deviation"
+
+[decision]
+chosen = "Option 2: accept M6 with a documented deviation backed by local resource-limit and cancellation evidence"
+evidence = ".project/validation/resource-evidence.toml"
+harness = "rust/icstudio-parity/tests/resource.rs"
+hidden_modes = "rust/icstudio-parity/src/resource.rs: --stress (bounded heavy solver workload) and --field-bench SPACING (one 3D electrostatic field extraction); both are documented in the module and absent from the public usage text"
+what_is_evidenced = """
+  - Cancellation: the stress child is spawned, then killed mid-solve with SIGTERM and SIGKILL; the
+    parent survives, the project snapshot written before the spawn is byte-identical afterwards
+    (the whole .icstudio tree is compared), and no journal or temporary residue remains.
+  - CPU/time limit: the same child under `sh -c 'ulimit -t 1; exec <binary> --stress'` terminates on
+    SIGXCPU before finishing its workload, while the parent and project state survive.
+  - Scaling: the 3D electrostatic field PEX solver at four increasing mesh sizes shows monotone
+    growth of mesh nodes, wall time, and peak RSS (captured with /usr/bin/time -l).
+"""
+not_evidenced = "multi-node or remote-runner behaviour: scheduler queueing, network filesystems, distributed job cancellation, and runner-specific resource limits"
+platform = "macOS (Darwin) on the local developer host; the recorded table is a local observation, not a cross-platform claim"
+
+[residual_risk]
+items = [
+  "No OpenStack (or any remote) runner was used, so the constitution's stated venue remains unverified for M6.",
+  "The local evidence is single-host macOS: it does not prove scaling or cancellation across nodes, under a scheduler, or on a network filesystem.",
+  "Timing and peak-RSS numbers are host-specific observations, not benchmark baselines; only their monotone ordering is claimed.",
+  "The cancellation cases prove containment for a read-only project session; a kill during a journaled write is covered by the separate crash-recovery tests, not by this evidence.",
+]
+
+[revisit_triggers]
+items = [
+  "OpenStack runner access becomes available: run the scaling and cancellation corpus there and replace this deviation with direct evidence.",
+  "The stress workload or field-solver mesh cap changes enough that the recorded observations no longer describe the stack.",
+  "A cancellation or resource-limit incident suggests the containment claim is wrong.",
+]
+
+[acceptance]
+requires_user_review = false
+note = "The user explicitly chose Option 2. M6 is accepted in .project/truth.json on this evidence (weight 14, completion 1.0), with the OpenStack gate recorded as 'partially-evidenced' in .project/validation/acceptance-review.toml."
+
+[verification]
+test = "cargo test -p icstudio-parity --test resource -- --nocapture"
+observed = "SIGTERM -> signal 15, SIGKILL -> signal 9, CPU limit -> SIGXCPU (24) after 1.167 s; scaling wall time 0.060/0.220/1.080/2.190 s and peak RSS 3522560/4014080/5095424/6553600 bytes at mesh nodes 1521/5200/18259/29808; every project-state comparison byte-identical"
+bounded_workload = "/usr/bin/time -l icstudio-parity --stress: exit 0, 12.99 s wall (12.92 s user CPU), 9256960 bytes peak RSS"
+evidence_toml = "parsed with python3 tomllib"
