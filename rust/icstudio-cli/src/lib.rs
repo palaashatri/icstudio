@@ -48,7 +48,7 @@ Commands:\n\
 \x20 resume-check --checkpoint CP-...\n\
 \x20 license-check [--sbom PATH]\n\
 \x20 sbom [--output PATH]\n\
-\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac|pxf [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
+\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac|pxf|pnoise [options] [--param NAME=VALUE]... [--verilog-a PATH]... [--persist]\n\
 \x20   dc: --source NAME --start V --stop V --step V [--output-node NODE]\n\
 \x20   tran: --stop-time S --time-step S\n\
 \x20   pss: --period S --time-step S\n\
@@ -56,6 +56,7 @@ Commands:\n\
 \x20   hb: --period S --harmonics N\n\
 \x20   pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME] [--pac-steps N]\n\
 \x20   pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K [--pxf-steps N]\n\
+\x20   pnoise: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--output-node NAME] [--pnoise-steps N]\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
@@ -1042,7 +1043,7 @@ fn commit_manager_mutation(
     Ok(())
 }
 
-/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac|pxf ...`
+/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac|pxf|pnoise ...`
 ///
 /// Exactly one of `--schematic` (a stored schematic) and `--netlist` (a SPICE
 /// netlist file, for example the PEX back-annotated `backannotated.spice`) is
@@ -1129,6 +1130,9 @@ fn commit_manager_mutation(
 /// `--period/--harmonics` plus the repeatable `--input-source` and
 /// `--start-frequency/--stop-frequency/--points` (pxf; `--pxf-steps`
 /// optional, see the PXF paragraph below),
+/// `--period/--harmonics/--start-frequency/--stop-frequency/--points`
+/// (pnoise; `--output-node` optional and `--pnoise-steps` optional,
+/// see the PNOISE paragraph below),
 /// `--start-frequency/--stop-frequency/
 /// --points` (ac and noise), and `--output-node/--input-source` (noise; the
 /// defaults are the first non-ground node and the first independent source).
@@ -1435,6 +1439,91 @@ fn commit_manager_mutation(
 /// multi-probe column), and no experiment arm gains trajectory
 /// flags either (experiment pac measures stay HB-trajectory only,
 /// documented deferred above).
+///
+/// PNOISE (`--analysis pnoise`) is bounded periodic noise: the
+/// one-sided output noise power density (V^2/Hz) at the named
+/// output node about the single-tone trajectory at `--period`
+/// (exactly as `hb`/`pac`, retaining `--harmonics` harmonics `H`
+/// in `1..=10`; `--pnoise-steps N > 0` instead selects the PSS
+/// shooting trajectory, see below), for the output frequencies
+/// log-spaced over `--start-frequency`..`--stop-frequency` at
+/// `--points` points. The core is the adjoint formulation: one
+/// adjoint block solve per output frequency yields every noise
+/// source's transfer to the output at once. Full cross-term mode
+/// is enabled by the WG transient-Welch evidence recorded with
+/// the core spike (`icstudio-spice` `pnoise` module docs): the
+/// density the summary sweep and the persisted result set carry
+/// is the full density (all cyclostationary cross terms), while
+/// the diagonal density and the per-frequency cross-term
+/// fraction remain in the core solution and this surface's
+/// summary block carries the maximum cross-term fraction.
+/// Thermal (white) noise only: the included source classes are
+/// resistors and MOSFETs (Level-1 and BSIM4-subset thermal);
+/// flicker noise is excluded, and the Shockley diode,
+/// capacitors, inductors, and Verilog-A instances are excluded
+/// by name (noiseless here, exactly as in OP noise -- their
+/// names and classes are reported in the summary block's
+/// included/excluded counts and class lists, never silently
+/// counted as noise sources). The `4 k T` prefactors use the
+/// circuit's effective (HB-context) temperature, so a
+/// `--temperature-celsius` corner applies through the core.
+/// Cost is PAC per point with NO source multiplier (one adjoint
+/// LU per output frequency, independent of the noise-source
+/// count), plus one shared trajectory. `--period` and
+/// `--start-frequency`/`--stop-frequency` take
+/// `required_positive_number` validation, `--harmonics` takes
+/// the shared HB `required_harmonics`, and `--points` takes the
+/// shared `required_usize` parser the `ac`/`pac` arms use --
+/// literally the pac arm's flag shapes, before any schematic is
+/// loaded or run starts. `--pnoise-steps` takes that parser's
+/// optional form exactly as `--pac-steps`/`--pxf-steps` do (see
+/// the PAC paragraph): absent or `0` selects the HB trajectory
+/// byte-identically, and `N > 0` selects the PSS shooting
+/// trajectory at `N` steps per period; the `[4*H+1, 20000]`
+/// range and the trajectory-cost caveat are the PAC paragraph's,
+/// verbatim. `--output-node` names the node whose density is
+/// reported; when it is omitted the empty name is passed to the
+/// core builder and the core resolves it to the first
+/// non-ground node (mirroring the noise output-node default in
+/// `String` form, as PAC's empty `--input-source` selects the
+/// first source), so omission and explicitly naming that first
+/// non-ground node produce the same analysis and run. An unknown
+/// output node is the core's named `unknown output node '<name>'`
+/// runtime refusal, exactly as the noise arm surfaces its own
+/// unknown output node (this surface does not pre-check the name
+/// against a loaded circuit). Ordering (`start <= stop`), the
+/// points cap (at most 64), the graded work cap, and DC-crossing
+/// rejections are likewise core validation, surfaced as named
+/// runtime errors: this surface pre-validates only the flag
+/// shapes above, exactly as the `pac` arm does. Passing
+/// `--period`, `--harmonics`, `--start-frequency`,
+/// `--stop-frequency`, `--points`, or `--pnoise-steps` with
+/// another analysis that does not consume the flag leaves it
+/// unconsumed, so `require_empty` rejects it as an unexpected
+/// argument; the shared `--output-node` flag is consumed here
+/// exactly as by `dc`/`noise`. A stored-schematic PNOISE run is
+/// built through `SimulationRequest::pnoise(...)` chained with
+/// the same setters as driven `pss`; the `--param` flattened and
+/// `--netlist` paths thread `Analysis::Pnoise` through the
+/// unified netlist entry at the same hardcoded `Moderate`
+/// accuracy every CLI branch uses. `--adaptive` with `pnoise` is
+/// rejected by the existing tran-only guard (`adaptive is only
+/// supported for tran analysis`) before any run. There is no
+/// accuracy knob on this surface: the core defaults apply, its
+/// `pnoise` summary block rides the shared summary JSON exactly
+/// like `pac` (summary-only readout, no extra line), and a
+/// persisted PNOISE run's manifest is `analysis == "pnoise"`,
+/// with the full-mode density persisted as the single
+/// `outputDensity` signal (unit `V^2/Hz`, the OP-noise precedent)
+/// over the output-frequency axis. Bounded scope is inherited
+/// from HB/PAC unchanged, per trajectory (sine-only LO on the
+/// HB trajectory, the driven-PSS source rules on the PSS
+/// trajectory), plus the core block cap, the DC-crossing
+/// rejection, and the sideband tail ratios reported, not gated.
+/// The `experiment` arms gain NO pnoise flags in this slice:
+/// periodic-noise measure experiments are deferred (no measure
+/// surface reads an output density), and no experiment arm gains
+/// trajectory flags either.
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -1750,6 +1839,43 @@ fn simulate_command(
                 trajectory_steps,
             }
         }
+        "pnoise" => {
+            // PNOISE: the `pac` flag shapes literally (`--period` /
+            // `--harmonics` via the shared hb helpers, positive
+            // start/stop frequencies, `--points` via the shared
+            // `required_usize`), with `--output-node` in place of
+            // pac's `--input-source`. Trajectory selection mirrors
+            // `--pac-steps`/`--pxf-steps` (absent/0 = HB,
+            // byte-identical legacy; the `[4*H+1, 20000]` range is
+            // the core trajectory validation at run time). The
+            // landed core `resolve()` defaults an empty
+            // `output_node` to the first non-ground node
+            // (mirroring the noise output-node default in `String`
+            // form), so an omitted `--output-node` passes `""` to
+            // the builder exactly as pac's omitted `--input-source`
+            // does; an unknown name surfaces as the core's named
+            // `unknown output node '<name>'` runtime refusal,
+            // exactly as the noise arm surfaces its own (this
+            // surface does not pre-check the name). Ordering, the
+            // points/work caps, and DC-crossing checks stay in
+            // core validation.
+            let period = required_positive_number(args, "--period")?;
+            let harmonics = required_harmonics(args, "--harmonics")?;
+            let start_frequency = required_positive_number(args, "--start-frequency")?;
+            let stop_frequency = required_positive_number(args, "--stop-frequency")?;
+            let points = required_usize(args, "--points")?;
+            let trajectory_steps = optional_usize(args, "--pnoise-steps")?;
+            let output_node = take_option(args, "--output-node")?.unwrap_or_default();
+            icstudio_spice::Analysis::Pnoise {
+                period,
+                harmonics,
+                output_node,
+                start_frequency,
+                stop_frequency,
+                points,
+                trajectory_steps,
+            }
+        }
         "ac" => icstudio_spice::Analysis::Ac {
             start_frequency: required_number(args, "--start-frequency")?,
             stop_frequency: required_number(args, "--stop-frequency")?,
@@ -1784,7 +1910,7 @@ fn simulate_command(
         }
         other => {
             return Err(usage(format!(
-                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', 'hb', 'pac', or 'pxf'"
+                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', 'hb', 'pac', 'pxf', or 'pnoise'"
             )));
         }
     };
@@ -1838,8 +1964,9 @@ fn simulate_command(
             // PSS goes through the `SimulationRequest::pss` builder,
             // PSS-AUTO through `SimulationRequest::pss_autonomous`,
             // HB through `SimulationRequest::hb`, PAC through
-            // `SimulationRequest::pac`, and PXF through
-            // `SimulationRequest::pxf`, each
+            // `SimulationRequest::pac`, PXF through
+            // `SimulationRequest::pxf`, and PNOISE through
+            // `SimulationRequest::pnoise`, each
             // with the same chaining setters applied afterwards (the
             // builders' defaults are overwritten by every field the
             // struct-literal arm sets, so the request -- and its run id
@@ -1918,6 +2045,30 @@ fn simulate_command(
                     period,
                     harmonics,
                     input_sources,
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                    trajectory_steps,
+                )
+                .with_device_package(device_package_binding.clone())
+                .with_model_package(package)
+                .with_persist(persist)
+                .with_solver(solver)
+                .with_adaptive(adaptive)
+                .with_temperature_k(temperature_k),
+                icstudio_spice::Analysis::Pnoise {
+                    period,
+                    harmonics,
+                    output_node,
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                    trajectory_steps,
+                } => icstudio_spice::SimulationRequest::pnoise(
+                    name.clone(),
+                    period,
+                    harmonics,
+                    output_node,
                     start_frequency,
                     stop_frequency,
                     points,
@@ -20009,13 +20160,14 @@ fn required_usize(args: &mut Vec<String>, name: &str) -> Result<usize, CliError>
 }
 
 /// An optional non-negative integer option value (`--pac-steps` /
-/// `--pxf-steps`): the [`required_usize`] shape validation for a
-/// flag that may be absent. Absent is `0` (the HB-trajectory
-/// selection, byte-identical to the legacy behaviour); a present
-/// value must be non-negative integer text (the `required_usize`
-/// wording, echoing the input), and a valueless occurrence never
-/// reaches here ([`take_option`] already reports `--pac-steps
-/// requires a value` / `--pxf-steps requires a value`). The
+/// `--pxf-steps` / `--pnoise-steps`): the [`required_usize`] shape
+/// validation for a flag that may be absent. Absent is `0` (the
+/// HB-trajectory selection, byte-identical to the legacy
+/// behaviour); a present value must be non-negative integer text
+/// (the `required_usize` wording, echoing the input), and a
+/// valueless occurrence never reaches here ([`take_option`]
+/// already reports `--pac-steps requires a value` / `--pxf-steps
+/// requires a value` / `--pnoise-steps requires a value`). The
 /// semantic range is deliberately NOT pre-validated here -- on the
 /// PSS trajectory the core's trajectory validation
 /// (`[4*H+1, 20000]`) refuses out-of-range counts by name at run
@@ -20221,12 +20373,13 @@ mod tests {
         }
         // The simulate entry documents its analyses, DC source and transfer curve.
         for text in [
-            "--analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac|pxf",
+            "--analysis op|dc|tran|ac|noise|pss|pss-auto|hb|pac|pxf|pnoise",
             "pss: --period S --time-step S",
             "pss-auto: --period S --time-step S",
             "hb: --period S --harmonics N",
             "pac: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--input-source NAME] [--pac-steps N]",
             "pxf: --period S --harmonics N --input-source NAME... --start-frequency HZ --stop-frequency HZ --points K [--pxf-steps N]",
+            "pnoise: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--output-node NAME] [--pnoise-steps N]",
             "--source NAME",
             "--output-node NODE",
             "--netlist PATH",
@@ -25789,6 +25942,860 @@ mod tests {
         let pxf_root = pxf_rc_project();
         expect_usage_steps(&pxf_root, "pxf", "rcpxf", "--pxf-steps");
         let _ = std::fs::remove_dir_all(&pxf_root);
+    }
+
+    /// The MOSFET PNoise fixture deck: a saturation common-source
+    /// stage on a 1 kHz sine LO (gate `1.0 + 0.3 sin`, 3.3 V rail,
+    /// 1 k drain resistor, built-in `nmos` at `w=1u l=1u` so
+    /// `beta = kp * W/L` matches the `icstudio-spice` pnoise
+    /// spike's saturation stage, 1 pF load capacitor). At the
+    /// bias point the overdrive is 0.6 V and `Vds` stays above it
+    /// at every phase (saturation, smooth `gm(t)`), which keeps
+    /// the HB trajectory well conditioned. The capacitor is
+    /// present so the excluded-by-name metadata carries a class
+    /// beside the resistor/MOSFET thermal sources. A deck (not a
+    /// stored schematic) keeps the fixture on the same
+    /// netlist-arm threading the pac diode test exercises.
+    fn pnoise_mosfet_deck(root: &Path) -> PathBuf {
+        let file = root.join("mosfet_pnoise.spice");
+        std::fs::write(
+            &file,
+            "pnoise mosfet stage\n\
+             .subckt top in out vdd 0\n\
+             VDD vdd 0 3.3\n\
+             VIN in 0 0 waveform=sine:1.0,0.3,1k,0,0\n\
+             RD vdd out 1k\n\
+             M1 out in 0 0 nmos w=1u l=1u\n\
+             CL out 0 1p\n\
+             .ends top\n",
+        )
+        .expect("write mosfet pnoise deck");
+        file
+    }
+
+    #[test]
+    fn simulate_pnoise_rc_resistor_matches_analytic_and_defaults() {
+        // LTI RC fixture (the `pac_rc_project` network: 1 kHz sine
+        // LO `V1` at `in`, `R1` 1 k `in`->`out`, `C1` 1 uF
+        // `out`->0, zero probe `IPROBE`): PNoise at `out` must
+        // reproduce the OP thermal density. The only included
+        // noise source is `R1`; `C1` is excluded by name and the
+        // current source is a drive, in neither list. Small
+        // signal: `in` is AC ground through the ideal LO source,
+        // so `R1`'s Thevenin noise (`4 k T R1`) drives the
+        // `R1`/`C1` divider and
+        // `S_out(f) = 4 k T R1 / (1 + (2 pi f R1 C1)^2)` at the
+        // nominal `T = 300.15 K` (no temperature flag).
+        //
+        // Band derivation (as in the pac RC test): persisted
+        // values are exact f64 from a direct adjoint LU solve of
+        // a linear block system (constant intensities, constant
+        // `J`: the trajectory cannot enter), so the only error
+        // sources are the engine `GMIN` shunt (~1e-12 S against
+        // |Y| ~ 1e-2 S here, ~1e-10 relative on a transfer,
+        // ~2e-10 on a density) and LU rounding: a 1e-7 relative
+        // persisted band has orders of margin. The summary
+        // preview rounds to six significant digits (worst-case
+        // relative rounding 5e-6), so the summary surface takes
+        // a 1e-5 band. Constant intensities also force every
+        // cross term to vanish: the max cross-term fraction is
+        // zero to DFT rounding.
+        let root = pac_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpac",
+            "--analysis",
+            "pnoise",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--output-node",
+            "out",
+        ];
+        let mut persist_args: Vec<&str> = base.to_vec();
+        persist_args.push("--persist");
+        let (status, out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pnoise")
+        );
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        assert!(run_id.starts_with("rcpac-pnoise-"), "{run_id}");
+        assert_eq!(
+            parsed
+                .get("accuracy")
+                .and_then(|value| value.get("mode"))
+                .and_then(|value| value.as_str()),
+            Some("moderate")
+        );
+        // The PNoise-only summary block. Trajectory keys are
+        // PSS-only (pac precedent), so the HB block omits them.
+        let pnoise = parsed.get("pnoise").expect("pnoise block");
+        assert_eq!(
+            pnoise.get("harmonics").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            pnoise
+                .get("samplesPerPeriod")
+                .and_then(|value| value.as_i64()),
+            Some(15)
+        );
+        assert_eq!(
+            pnoise.get("outputNode").and_then(|value| value.as_str()),
+            Some("out")
+        );
+        assert_eq!(
+            pnoise.get("points").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let period = pnoise
+            .get("period")
+            .and_then(|value| value.as_f64())
+            .expect("pnoise period");
+        assert!((period - 1e-3).abs() <= 1e-9, "period {period}");
+        for field in ["residualRatio", "hbResidualRatio"] {
+            let ratio = pnoise
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("{field}"));
+            assert!((0.0..=1.0 + 1e-6).contains(&ratio), "{field} {ratio}");
+        }
+        for field in ["tailRatio", "hbTailRatio", "crossTermMaxFraction"] {
+            let ratio = pnoise
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("{field}"));
+            assert!(
+                ratio.is_finite() && ratio >= 0.0,
+                "{field} {ratio} (reported, not gated)"
+            );
+        }
+        assert!(
+            pnoise
+                .get("crossTermMaxFraction")
+                .and_then(|value| value.as_f64())
+                .expect("crossTermMaxFraction")
+                <= 1.0e-9,
+            "constant intensities: cross terms must vanish: {pnoise:?}"
+        );
+        assert_eq!(
+            pnoise
+                .get("includedSourceCount")
+                .and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            pnoise
+                .get("excludedSourceCount")
+                .and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let classes = |field: &str| {
+            pnoise
+                .get(field)
+                .and_then(|value| value.as_array())
+                .unwrap_or_else(|| panic!("{field}"))
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(classes("includedSourceClasses"), ["resistor thermal"]);
+        assert_eq!(classes("excludedSourceClasses"), ["capacitor"]);
+        for key in [
+            "trajectory",
+            "trajectorySteps",
+            "trajectoryPhaseTime",
+            "pssPeriodEvaluations",
+        ] {
+            assert!(
+                pnoise.get(key).is_none(),
+                "HB pnoise block must not carry '{key}': {pnoise:?}"
+            );
+        }
+        assert_eq!(
+            parsed.get("points").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let integrated = pnoise
+            .get("integratedOutputVariance")
+            .and_then(|value| value.as_f64())
+            .expect("integratedOutputVariance");
+        assert!(
+            integrated.is_finite() && integrated > 0.0,
+            "integrated {integrated:e}"
+        );
+
+        const KB: f64 = 1.380649e-23;
+        let analytic = |frequency: f64| {
+            let wc = 2.0 * std::f64::consts::PI * frequency * 1.0e3 * 1.0e-6;
+            4.0 * KB * 300.15 * 1.0e3 / (1.0 + wc * wc)
+        };
+        let check_densities = |values: &[f64], surface: &str, band_rel: f64| {
+            assert_eq!(values.len(), 2, "{surface} values {values:?}");
+            for (frequency, value) in [1200.0, 1800.0].into_iter().zip(values.iter()) {
+                let expected = analytic(frequency);
+                let relative = (value - expected).abs() / expected;
+                println!(
+                    "pnoise rc {surface} f={frequency}: S={value:e} analytic={expected:e} rel={relative:e}"
+                );
+                assert!(
+                    relative <= band_rel,
+                    "{surface} f={frequency}: {value:e} vs analytic {expected:e} (rel {relative:e})"
+                );
+            }
+        };
+        // The integrated variance is the log-trapezoidal integral
+        // of the analytic densities (summary rounding band).
+        let (s1, s2) = (analytic(1200.0), analytic(1800.0));
+        let expected_integrated = 0.5 * (s1 * 1200.0 + s2 * 1800.0) * (1800.0_f64 / 1200.0).ln();
+        let rel = (integrated - expected_integrated).abs() / expected_integrated;
+        assert!(
+            rel <= 1.0e-5,
+            "integrated {integrated:e} vs analytic trapezoid {expected_integrated:e} (rel {rel:e})"
+        );
+
+        // Summary surface: the single `outputDensity` signal.
+        let summary_signal = parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals")
+            .iter()
+            .find(|signal| {
+                signal.get("name").and_then(|value| value.as_str()) == Some("outputDensity")
+            })
+            .expect("summary outputDensity signal");
+        assert_eq!(
+            summary_signal.get("unit").and_then(|value| value.as_str()),
+            Some("V^2/Hz")
+        );
+        let preview: Vec<f64> = summary_signal
+            .get("preview")
+            .and_then(|value| value.as_array())
+            .expect("outputDensity preview")
+            .iter()
+            .map(|point| {
+                point.as_array().expect("preview point")[1]
+                    .as_f64()
+                    .expect("value")
+            })
+            .collect();
+        check_densities(&preview, "summary", 1.0e-5);
+
+        // Persisted surface: manifest `pnoise`, the single
+        // `outputDensity` signal over the output-frequency axis.
+        assert_eq!(
+            parsed.get("persistedRun").and_then(|value| value.as_str()),
+            Some(run_id.as_str())
+        );
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted pnoise manifest");
+        assert_eq!(stored.manifest().analysis, "pnoise");
+        assert_eq!(stored.manifest().run_id, run_id);
+        let density = stored
+            .signals()
+            .get("outputDensity")
+            .expect("persisted outputDensity signal");
+        assert_eq!(density.unit, "V^2/Hz");
+        assert_eq!(density.axis, [1200.0, 1800.0]);
+        check_densities(&density.values, "persisted", 1.0e-7);
+
+        // Output-node defaulting (the landed core contract: an
+        // empty `output_node` resolves in `resolve()` to the
+        // first non-ground node): omitting `--output-node` must
+        // be byte-identical to naming the node the summary
+        // reports as resolved.
+        let omitted_args: Vec<&str> = base
+            .iter()
+            .copied()
+            .filter(|token| *token != "--output-node" && *token != "out")
+            .collect();
+        let (status, omitted_out, err) = run_capture(&omitted_args);
+        assert_eq!(status, 0, "{err}");
+        let resolved = summary(&omitted_out)
+            .get("pnoise")
+            .and_then(|block| block.get("outputNode"))
+            .and_then(|value| value.as_str())
+            .expect("resolved default outputNode")
+            .to_string();
+        let mut explicit_args: Vec<&str> = omitted_args.clone();
+        explicit_args.push("--output-node");
+        explicit_args.push(resolved.as_str());
+        let (status, explicit_out, err) = run_capture(&explicit_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            explicit_out, omitted_out,
+            "omitted --output-node (resolved to '{resolved}') must equal naming it"
+        );
+
+        // The netlist path threads the same `Analysis::Pnoise`:
+        // the identical RC network as a deck reproduces the
+        // analytic density with a `pnoise` manifest.
+        let file = root.join("rc_pnoise.spice");
+        std::fs::write(
+            &file,
+            "pnoise rc\n\
+             .subckt top in out 0\n\
+             V1 in 0 0 waveform=sine:0,1,1k,0,0\n\
+             R1 in out 1k\n\
+             C1 out 0 1u\n\
+             .ends top\n",
+        )
+        .expect("write pnoise deck");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &file.to_string_lossy(),
+            "--analysis",
+            "pnoise",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--output-node",
+            "out",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pnoise")
+        );
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted netlist pnoise manifest");
+        assert_eq!(stored.manifest().analysis, "pnoise");
+        let density = stored
+            .signals()
+            .get("outputDensity")
+            .expect("persisted netlist outputDensity signal");
+        assert_eq!(density.axis, [1200.0, 1800.0]);
+        check_densities(&density.values, "netlist persisted", 1.0e-7);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pnoise_pss_trajectory_steps_selection() {
+        // Trajectory selection on the LTI RC fixture (the pac
+        // PSS-trajectory shape): `--pnoise-steps 100` linearizes
+        // about the driven-PSS shooting trajectory at 100
+        // steps/period instead of the HB trajectory. A linear
+        // circuit's density is trajectory-independent (constant
+        // `J` and intensities on either trajectory), so the
+        // analytic `4 k T R / (1 + (w R C)^2)` density of the
+        // resistor test must reproduce at the persisted band.
+        let root = pac_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let base: Vec<&str> = vec![
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpac",
+            "--analysis",
+            "pnoise",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--output-node",
+            "out",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+        ];
+        let run_id_of = |out: &str| {
+            summary(out)
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .expect("run id")
+                .to_string()
+        };
+        // Omitted steps: the legacy HB run (no trajectory keys).
+        let (status, omitted_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let hb_run_id = run_id_of(&omitted_out);
+        let hb = summary(&omitted_out);
+        let hb_block = hb.get("pnoise").expect("pnoise block");
+        for key in [
+            "trajectory",
+            "trajectorySteps",
+            "trajectoryPhaseTime",
+            "pssPeriodEvaluations",
+        ] {
+            assert!(
+                hb_block.get(key).is_none(),
+                "HB pnoise block must not carry '{key}': {hb_block:?}"
+            );
+        }
+        // Explicit `--pnoise-steps 0` is the documented HB
+        // selection: byte-identical output to omitting it.
+        let mut zero_args = base.clone();
+        zero_args.extend(["--pnoise-steps", "0"]);
+        let (status, zero_out, err) = run_capture(&zero_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(run_id_of(&zero_out), hb_run_id, "steps=0 run id");
+        assert_eq!(zero_out, omitted_out, "steps=0 output byte-identical");
+        // PSS trajectory: a distinct run id, the PSS-only summary
+        // keys, `samplesPerPeriod` the step count, finite analytic
+        // densities on the persisted surface.
+        let mut pss_args = base.clone();
+        pss_args.extend(["--pnoise-steps", "100", "--persist"]);
+        let (status, pss_out, err) = run_capture(&pss_args);
+        assert_eq!(status, 0, "{err}");
+        let pss_run_id = run_id_of(&pss_out);
+        assert_ne!(pss_run_id, hb_run_id, "PSS trajectory folds into run id");
+        let pss = summary(&pss_out);
+        let pss_block = pss.get("pnoise").expect("pnoise block");
+        assert_eq!(
+            pss_block.get("trajectory").and_then(|value| value.as_str()),
+            Some("pss")
+        );
+        assert_eq!(
+            pss_block
+                .get("trajectorySteps")
+                .and_then(|value| value.as_i64()),
+            Some(100)
+        );
+        assert_eq!(
+            pss_block
+                .get("samplesPerPeriod")
+                .and_then(|value| value.as_i64()),
+            Some(100)
+        );
+        assert!(
+            pss_block.get("trajectoryPhaseTime").is_some()
+                && pss_block.get("pssPeriodEvaluations").is_some(),
+            "PSS pnoise block trajectory keys: {pss_block:?}"
+        );
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&pss_run_id))
+                .expect("persisted pnoise PSS manifest");
+        assert_eq!(stored.manifest().analysis, "pnoise");
+        let density = stored
+            .signals()
+            .get("outputDensity")
+            .expect("persisted PSS outputDensity signal");
+        assert_eq!(density.axis, [1200.0, 1800.0]);
+        const KB: f64 = 1.380649e-23;
+        for (frequency, value) in [1200.0, 1800.0].into_iter().zip(density.values.iter()) {
+            assert!(value.is_finite(), "PSS density finite");
+            let wc = 2.0 * std::f64::consts::PI * frequency * 1.0e3 * 1.0e-6;
+            let expected = 4.0 * KB * 300.15 * 1.0e3 / (1.0 + wc * wc);
+            let relative = (value - expected).abs() / expected;
+            println!("pnoise PSS persisted f={frequency}: rel={relative:e}");
+            assert!(
+                relative <= 1.0e-7,
+                "PSS persisted f={frequency}: {value:e} vs analytic {expected:e} (rel {relative:e})"
+            );
+        }
+        // The `--param` flattened path threads the same
+        // `Analysis::Pnoise` selection (pac precedent).
+        let mut param_args = base.clone();
+        param_args.extend(["--pnoise-steps", "100", "--param", "UNUSED=1"]);
+        let (status, param_out, err) = run_capture(&param_args);
+        assert_eq!(status, 0, "{err}");
+        let param_block = summary(&param_out);
+        assert_eq!(
+            param_block
+                .get("pnoise")
+                .and_then(|block| block.get("trajectorySteps"))
+                .and_then(|value| value.as_i64()),
+            Some(100),
+            "--param path must thread trajectory_steps: {param_out}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pnoise_mosfet_stage_density_exceeds_resistor_only_bound() {
+        // MOSFET spot check on the saturation common-source
+        // fixture: the density at `out` is finite and exceeds
+        // the resistor-only upper bound. The only resistor is
+        // `RD` (1 k); its contribution is
+        // `(4 k T / RD) * |Z_out(f)|^2` with
+        // `|Z_out(f)| <= RD` (the drain node sees `RD` in
+        // parallel with the MOSFET output resistance and `CL`),
+        // so the resistor-only contribution is at most
+        // `4 k T RD`. A measured density above that bound can
+        // only come from the MOSFET thermal term
+        // (`4 k T gamma gm(t)`), which the summary metadata
+        // confirms is included by class.
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let file = pnoise_mosfet_deck(&root);
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &file.to_string_lossy(),
+            "--analysis",
+            "pnoise",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "5",
+            "--output-node",
+            "out",
+            // 1300/1700 Hz: clear of the DC crossings at
+            // multiples of f0 = 1000 Hz for |k| <= 5.
+            "--start-frequency",
+            "1300",
+            "--stop-frequency",
+            "1700",
+            "--points",
+            "2",
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pnoise")
+        );
+        let block = parsed.get("pnoise").expect("pnoise block");
+        let classes = |field: &str| {
+            block
+                .get(field)
+                .and_then(|value| value.as_array())
+                .unwrap_or_else(|| panic!("{field}"))
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        let included = classes("includedSourceClasses");
+        assert!(
+            included.contains(&"Level-1 MOSFET thermal".to_string()),
+            "included classes {included:?}"
+        );
+        assert!(
+            included.contains(&"resistor thermal".to_string()),
+            "included classes {included:?}"
+        );
+        assert!(
+            classes("excludedSourceClasses").contains(&"capacitor".to_string()),
+            "excluded classes must name the capacitor"
+        );
+        assert!(
+            block
+                .get("includedSourceCount")
+                .and_then(|value| value.as_i64())
+                .expect("includedSourceCount")
+                >= 2,
+            "{block:?}"
+        );
+        let cross = block
+            .get("crossTermMaxFraction")
+            .and_then(|value| value.as_f64())
+            .expect("crossTermMaxFraction");
+        assert!(cross.is_finite(), "crossTermMaxFraction {cross:e}");
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted mosfet pnoise manifest");
+        assert_eq!(stored.manifest().analysis, "pnoise");
+        let density = stored
+            .signals()
+            .get("outputDensity")
+            .expect("persisted mosfet outputDensity signal");
+        assert_eq!(density.axis, [1300.0, 1700.0]);
+        const KB: f64 = 1.380649e-23;
+        let resistor_only_bound = 4.0 * KB * 300.15 * 1.0e3;
+        for (frequency, value) in [1300.0, 1700.0].into_iter().zip(density.values.iter()) {
+            println!(
+                "pnoise mosfet f={frequency}: S={value:e} resistor-only bound={resistor_only_bound:e} ratio={:e}",
+                value / resistor_only_bound
+            );
+            assert!(
+                value.is_finite() && *value > resistor_only_bound,
+                "f={frequency}: density {value:e} must exceed the resistor-only bound {resistor_only_bound:e} (MOSFET thermal contribution)"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pnoise_rejects_missing_invalid_and_core_refusals_before_any_run() {
+        let root = pac_rc_project();
+        let path = root.to_string_lossy().to_string();
+        let valid: Vec<&str> = vec![
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpac",
+            "--analysis",
+            "pnoise",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "2",
+            "--output-node",
+            "out",
+            "--start-frequency",
+            "1200",
+            "--stop-frequency",
+            "1800",
+            "--points",
+            "2",
+            "--persist",
+        ];
+        // `arguments` with one flag (and its value) removed, or with
+        // one flag's value replaced (the pac validation shapes).
+        let without = |flag: &str| -> Vec<&str> {
+            let mut out: Vec<&str> = Vec::new();
+            let mut skip_next = false;
+            for token in &valid {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if *token == flag {
+                    skip_next = true;
+                    continue;
+                }
+                out.push(token);
+            }
+            out
+        };
+        let replaced = |flag: &str, value: &'static str| -> Vec<&str> {
+            valid
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, token)| {
+                    if index > 0 && valid[index - 1] == flag {
+                        value
+                    } else {
+                        token
+                    }
+                })
+                .collect()
+        };
+        fn set_value<'a>(
+            mut arguments: Vec<&'a str>,
+            flag: &str,
+            value: &'static str,
+        ) -> Vec<&'a str> {
+            let at = arguments
+                .iter()
+                .position(|token| *token == flag)
+                .unwrap_or_else(|| panic!("flag {flag}"));
+            arguments[at + 1] = value;
+            arguments
+        }
+        let expect_usage = |arguments: &[&str], needle: &str, label: &str| {
+            let (status, out, err) = run_capture(arguments);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+        };
+        let expect_runtime = |arguments: &[&str], needle: &str, label: &str| {
+            let (status, out, err) = run_capture(arguments);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}");
+            assert!(err.contains(needle), "{label}: {err}");
+            // A core refusal surfaces as a named runtime failure,
+            // not a CLI usage error (no usage text is printed).
+            assert!(!err.contains("Usage: icstudio"), "{label}: {err}");
+        };
+
+        // Missing flags name the missing flag (period first, as pac).
+        for flag in [
+            "--period",
+            "--harmonics",
+            "--start-frequency",
+            "--stop-frequency",
+            "--points",
+        ] {
+            expect_usage(
+                &without(flag),
+                &format!("simulate requires {flag}"),
+                &format!("missing {flag}"),
+            );
+        }
+        // Present-but-invalid positive numbers echo flag and input.
+        for (flag, values) in [
+            ("--period", ["0", "-1", "abc", "inf"]),
+            ("--start-frequency", ["0", "-100", "abc", "inf"]),
+            ("--stop-frequency", ["0", "-100", "abc", "inf"]),
+        ] {
+            for value in values {
+                let (status, out, err) = run_capture(&replaced(flag, value));
+                assert_eq!(status, 1, "{flag}={value}");
+                assert!(out.is_empty(), "{flag}={value}");
+                assert!(err.contains(flag), "{flag}={value}: {err}");
+                assert!(err.contains(&format!("'{value}'")), "{flag}={value}: {err}");
+                assert!(err.contains("Usage: icstudio"), "{flag}={value}: {err}");
+            }
+        }
+        // Harmonics: the shared hb bounded-integer wording.
+        for value in ["0", "11", "abc", "1.5"] {
+            expect_usage(
+                &replaced("--harmonics", value),
+                &format!("--harmonics requires an integer between 1 and 10, found '{value}'"),
+                &format!("harmonics={value}"),
+            );
+        }
+        // Points: the shared ac-arm parser wording.
+        for value in ["abc", "-1", "1.5"] {
+            expect_usage(
+                &replaced("--points", value),
+                &format!("--points requires a non-negative integer, found '{value}'"),
+                &format!("points={value}"),
+            );
+        }
+        // A valueless `--period` is the shared take_option error.
+        let mut arguments = without("--period");
+        arguments.push("--period");
+        expect_usage(
+            &arguments,
+            "--period requires a value",
+            "valueless --period",
+        );
+
+        // Trajectory steps: shape is a CLI usage error (shared
+        // wording; a valueless occurrence is `requires a value`),
+        // while the `[4*H+1, 20000]` range (`H = 2`, minimum 9)
+        // is core validation at run time (pac/pxf precedent).
+        for value in ["abc", "-1", "1.5"] {
+            let mut arguments = valid.clone();
+            arguments.extend(["--pnoise-steps", value]);
+            expect_usage(
+                &arguments,
+                &format!("--pnoise-steps requires a non-negative integer, found '{value}'"),
+                &format!("pnoise-steps={value}"),
+            );
+        }
+        let mut arguments = valid.clone();
+        arguments.push("--pnoise-steps");
+        expect_usage(
+            &arguments,
+            "--pnoise-steps requires a value",
+            "valueless --pnoise-steps",
+        );
+        for (value, needle) in [
+            (
+                "8",
+                "steps_per_period 8 is below the minimum 9 (= 4*harmonics + 1)",
+            ),
+            ("20001", "steps_per_period 20001 exceeds the cap 20000"),
+        ] {
+            let mut arguments = valid.clone();
+            arguments.extend(["--pnoise-steps", value]);
+            expect_runtime(&arguments, needle, &format!("pnoise-steps={value}"));
+        }
+
+        // Unknown output node: the core resolve's named runtime
+        // refusal (the noise-arm voice), not a usage error.
+        expect_runtime(
+            &replaced("--output-node", "NOPE"),
+            "unknown output node 'NOPE'",
+            "unknown output-node",
+        );
+
+        // `--adaptive` keeps its tran-only rejection for `pnoise`.
+        let mut arguments = valid.clone();
+        arguments.push("--adaptive");
+        expect_usage(
+            &arguments,
+            "adaptive is only supported for tran",
+            "adaptive+pnoise",
+        );
+
+        // `--pnoise-steps` with an analysis that does not consume
+        // it is an unexpected argument (the tran-only-flag shape).
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rcpac",
+            "--analysis",
+            "op",
+            "--pnoise-steps",
+            "100",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unexpected arguments"), "{err}");
+        assert!(err.contains("--pnoise-steps"), "{err}");
+
+        // Core refusals surface named at run time: the points cap
+        // (65 > 64), a DC-crossing output frequency (`f = f0`
+        // puts the `k = -1` sideband exactly at DC), a reversed
+        // sweep, and zero points.
+        expect_runtime(
+            &replaced("--points", "65"),
+            "PNoise output point count 65 exceeds the cap 64",
+            "points cap",
+        );
+        let arguments = set_value(
+            set_value(
+                replaced("--start-frequency", "1000"),
+                "--stop-frequency",
+                "1000",
+            ),
+            "--points",
+            "1",
+        );
+        expect_runtime(&arguments, "crosses DC at sideband k = -1", "dc crossing");
+        let arguments = set_value(
+            replaced("--start-frequency", "1800"),
+            "--stop-frequency",
+            "1200",
+        );
+        expect_runtime(&arguments, "0 < start <= stop", "reversed sweep");
+        expect_runtime(
+            &replaced("--points", "0"),
+            "at least one point",
+            "zero points",
+        );
+
+        // No rejected invocation started a run: nothing persisted.
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
