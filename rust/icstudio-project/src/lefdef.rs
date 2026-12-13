@@ -25,6 +25,15 @@
 //!   macro. `END MACRO` is also accepted as a terminator alias. `SYMMETRY ... ;`
 //!   inside a macro is skipped: it constrains placement flipping, not the
 //!   extracted OBS geometry.
+//! - `FOREIGN name [ pt [ orient ] ] ;` inside a macro is accepted only in
+//!   its default form (no point/orientation, or point `(0, 0)` with
+//!   orientation `N` — the LEF defaults) and is then skipped and recorded
+//!   in [`LefLibrary::skipped`]. In that form it carries only the foreign
+//!   (abstract-view) cell name, which this subset never resolves: macro
+//!   OBS geometry is stored exactly as written in macro coordinates, so
+//!   dropping a default FOREIGN cannot change the geometry or connectivity
+//!   of the parsed subset. A non-default point or orientation is a named
+//!   refusal (see below), never a silent drop.
 //! - Layer references in `VIA` rects and macro `OBS` rects are validated
 //!   after the whole file is read, so forward references are accepted;
 //!   unknown layers are line-numbered errors naming the layer and section.
@@ -62,15 +71,23 @@
 //! `MANUFACTURINGGRID`, `USEMINSPACING`, `CLEARANCEMEASURE`,
 //! `NAMESCASESENSITIVE`, `NOWIREEXTENSIONATPIN`, `DIELECTRIC`, `MINFEATURE`
 //! in LEF; `NAMESCASESENSITIVE` in DEF; non-`DATABASE` `UNITS` categories;
-//! macro `SYMMETRY`; and skipped `+` metadata attributes in DEF entries) are
-//! ignored.
+//! macro `SYMMETRY`; default-form macro `FOREIGN`; and skipped `+` metadata
+//! attributes in DEF entries) are ignored. Every skipped LEF statement kind
+//! is recorded (uppercased, one entry per occurrence, in file order) in
+//! [`LefLibrary::skipped`]; see that field for why the census is excluded
+//! from equality and is not re-emitted by [`write_lef`].
 //!
 //! Rejected LEF constructs therefore include (among others): `SITE` and
 //! `VIARULE`/`GENERATE`/`NONDEFAULTRULE` top-level sections,
-//! `PROPERTYDEFINITIONS`, extension blocks, `PIN`/`POLYGON`/`VIA` inside a
-//! macro `OBS`, `PROPERTY` statements in `LAYER`/`VIA`/`MACRO`, layer types
-//! other than `ROUTING`/`CUT`/`MASTERSLICE`, and any other unknown statement
-//! in a `LAYER`/`VIA`/`MACRO` body.
+//! `PROPERTYDEFINITIONS`, extension blocks, `PIN` anywhere in a macro
+//! ([`LefMacro`] has no pin/port model, so pin geometry and connectivity
+//! would be lost), `POLYGON`/`VIA` inside a macro `OBS` or pin `PORT`,
+//! non-default macro `FOREIGN` (a non-zero point or non-`N` orientation is
+//! the macro-to-foreign-cell placement correspondence — geometry-affecting
+//! for any consumer that resolves the foreign cell — and this subset does
+//! not model it), `PROPERTY` statements in `LAYER`/`VIA`/`MACRO`, layer
+//! types other than `ROUTING`/`CUT`/`MASTERSLICE`, and any other unknown
+//! statement in a `LAYER`/`VIA`/`MACRO` body.
 //!
 //! Rejected DEF constructs therefore include (among others): `TRACKS`,
 //! `GCELLGRID`, `ROWS`, `PINS`, `SPECIALNETS`, `VIAS`, `GROUPS`, `REGIONS`,
@@ -132,6 +149,12 @@
 //! tokens equal (case-insensitively) to `NEW`, `TAPER`, `STYLE`, `RECT`,
 //! `VIRTUAL` or `PROPERTY`, or equal to `*`, `+` or `;`, are rejected because
 //! the parser would not read them back as layer/via tokens.
+//!
+//! Skipped statements are a documented transform loss on canonicalize:
+//! [`write_lef`] never emits a skipped statement (in particular a skipped
+//! default-form macro `FOREIGN` is dropped), so a re-parsed canonical
+//! library has an empty [`LefLibrary::skipped`] census and still compares
+//! equal to the original model (the census is excluded from equality).
 //!
 //! Both writers render collections in stored order (no sorting), so output
 //! is deterministic for a given model. Floating-point values use Rust's
@@ -409,7 +432,7 @@ pub struct LefMacro {
 }
 
 /// A parsed LEF library (bounded subset; see module documentation).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct LefLibrary {
     /// `VERSION` value, when declared.
     pub version: Option<String>,
@@ -422,6 +445,31 @@ pub struct LefLibrary {
     pub layers: Vec<LefLayer>,
     pub vias: Vec<LefVia>,
     pub macros: Vec<LefMacro>,
+    /// Census of statement kinds the parser consumed without retaining in
+    /// the model: one uppercased entry per skipped occurrence, in file
+    /// order (for example `"FOREIGN"` for a default-form macro `FOREIGN`,
+    /// `"SYMMETRY"`, or a top-level ignored singleton such as
+    /// `"NOWIREEXTENSIONATPIN"`). This is parse provenance, not model
+    /// content: it is excluded from [`PartialEq`] (a canonical re-emission
+    /// re-parses with an empty census yet remains the equal model, since
+    /// [`write_lef`] never emits skipped statements), and hand-built
+    /// libraries may leave it empty without affecting equality.
+    pub skipped: Vec<String>,
+}
+
+/// Two libraries are equal when every retained field is equal; the
+/// [`LefLibrary::skipped`] census is parse provenance and is excluded (see
+/// the field documentation).
+impl PartialEq for LefLibrary {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.busbitchars == other.busbitchars
+            && self.dividerchar == other.dividerchar
+            && self.dbu_per_micron == other.dbu_per_micron
+            && self.layers == other.layers
+            && self.vias == other.vias
+            && self.macros == other.macros
+    }
 }
 
 /// One layer of the local [`Technology`] view produced from a [`LefLibrary`].
@@ -861,7 +909,9 @@ const LAYER_STOPS: &[&str] = &[
     "END",
 ];
 const VIA_STOPS: &[&str] = &["LAYER", "RECT", "RESISTANCE", "END"];
-const MACRO_STOPS: &[&str] = &["CLASS", "SIZE", "ORIGIN", "SITE", "OBS", "SYMMETRY", "END"];
+const MACRO_STOPS: &[&str] = &[
+    "CLASS", "FOREIGN", "SIZE", "ORIGIN", "SITE", "OBS", "SYMMETRY", "END",
+];
 const OBS_STOPS: &[&str] = &["LAYER", "RECT", "END"];
 
 /// Header statements that carry no geometry this subset needs; skipped to
@@ -1120,11 +1170,121 @@ fn parse_lef_via(
     }
 }
 
+/// Consume the value part of a macro `FOREIGN` statement (the keyword is
+/// already consumed), accepting only its default form: a foreign cell name
+/// with no point/orientation, or point `(0, 0)` with orientation `N` (the
+/// LEF defaults; see the module documentation). The point may be written
+/// bare (`0 0`, the LEF grammar form) or parenthesized (`( 0 0 )`, as some
+/// writers emit). Any non-default point or orientation — the
+/// macro-to-foreign-cell placement correspondence, which this subset does
+/// not model — is a named refusal carrying the offending values, never a
+/// silent drop. The terminating `;` is left for the caller's
+/// `skip_to_statement_end`.
+fn accept_default_foreign(parser: &mut Parser, context: &str) -> Result<(), LefDefError> {
+    let name_token = parser.value_token("FOREIGN statement")?;
+    if name_token.text == ";" || is_kw(&name_token, "END") {
+        return Err(err_line(
+            name_token.line,
+            format!("expected foreign cell name after FOREIGN in {context}"),
+        ));
+    }
+    let refusal = |line: usize, point: (f64, f64), orient: &str| {
+        err_line(
+            line,
+            format!(
+                "unsupported FOREIGN statement in {context}: non-default point ({}, {}) \
+                 with orientation '{orient}' is the macro-to-foreign-cell placement \
+                 correspondence and is not retained by this subset; only the default \
+                 FOREIGN form (no point/orientation, or (0 0) N) is accepted and skipped",
+                point.0, point.1
+            ),
+        )
+    };
+    // Optional point: absent when the next token ends the statement.
+    let is_statement_end = |parser: &Parser| {
+        parser.peek().is_none_or(|token| {
+            (!token.quoted && token.text == ";")
+                || (!token.quoted
+                    && (is_kw(token, "END")
+                        || MACRO_STOPS.iter().any(|keyword| is_kw(token, keyword))))
+        })
+    };
+    if is_statement_end(parser) {
+        return Ok(());
+    }
+    let point_context = format!("FOREIGN point in {context}");
+    let (x, y) = if parser.peek_is("(") {
+        parser.next_token();
+        let (x, _) = parser.value_f64(&point_context)?;
+        let (y, _) = parser.value_f64(&point_context)?;
+        let close = parser.value_token(&point_context)?;
+        if close.text != ")" || close.quoted {
+            return Err(err_line(
+                close.line,
+                format!(
+                    "expected ')' after FOREIGN point in {context}, found '{}'",
+                    close.text
+                ),
+            ));
+        }
+        (x, y)
+    } else if parser
+        .peek()
+        .is_some_and(|token| !token.quoted && token.text.parse::<f64>().is_ok())
+    {
+        let (x, _) = parser.value_f64(&point_context)?;
+        let (y, _) = parser.value_f64(&point_context)?;
+        (x, y)
+    } else {
+        let token = parser.peek().cloned().expect("statement-end checked above");
+        return Err(err_line(
+            token.line,
+            format!(
+                "unsupported FOREIGN statement in {context}: expected a point or ';' \
+                 after the foreign cell name, found '{}'",
+                token.text
+            ),
+        ));
+    };
+    // Optional orientation, defaulting to N. LEF grammar allows it only
+    // after a point.
+    let orient = if is_statement_end(parser) {
+        "N".to_string()
+    } else {
+        let token = parser.value_token("FOREIGN orientation")?;
+        if token.quoted {
+            return Err(err_line(
+                token.line,
+                format!(
+                    "unsupported FOREIGN orientation '{}' in {context}",
+                    token.text
+                ),
+            ));
+        }
+        token.text.to_ascii_uppercase()
+    };
+    const ORIENTATIONS: &[&str] = &["N", "W", "S", "E", "FN", "FS", "FW", "FE"];
+    if !ORIENTATIONS.contains(&orient.as_str()) {
+        return Err(err_line(
+            parser.peek().map_or(name_token.line, |token| token.line),
+            format!(
+                "unsupported FOREIGN orientation '{orient}' in {context}: expected one of {}",
+                ORIENTATIONS.join(", ")
+            ),
+        ));
+    }
+    if x != 0.0 || y != 0.0 || orient != "N" {
+        return Err(refusal(name_token.line, (x, y), &orient));
+    }
+    Ok(())
+}
+
 fn parse_lef_macro(
     parser: &mut Parser,
     start_line: usize,
     existing: &[LefMacro],
     refs: &mut Vec<LayerRef>,
+    skipped: &mut Vec<String>,
 ) -> Result<LefMacro, LefDefError> {
     let name_token = parser.value_token(&format!("MACRO statement at line {start_line}"))?;
     if name_token.text == ";" || is_kw(&name_token, "END") {
@@ -1187,6 +1347,14 @@ fn parse_lef_macro(
                 class = Some(value.text.clone());
                 parser.skip_to_statement_end(MACRO_STOPS);
             }
+            "FOREIGN" if !token.quoted => {
+                // `FOREIGN` may repeat (one per foreign cell); only the
+                // default offset/orientation form is accepted and recorded
+                // as skipped — see `accept_default_foreign`.
+                accept_default_foreign(parser, &context)?;
+                skipped.push("FOREIGN".to_string());
+                parser.skip_to_statement_end(MACRO_STOPS);
+            }
             "SIZE" if !token.quoted => {
                 ensure_not_duplicate(&size, &token, "SIZE")?;
                 let (w, _) = parser.value_f64(&format!("SIZE in {context}"))?;
@@ -1222,6 +1390,7 @@ fn parse_lef_macro(
             }
             "SYMMETRY" if !token.quoted => {
                 // Documented as ignored: placement symmetry, not geometry.
+                skipped.push("SYMMETRY".to_string());
                 parser.skip_to_statement_end(MACRO_STOPS);
             }
             "OBS" if !token.quoted => {
@@ -1321,6 +1490,7 @@ impl LefLibrary {
             layers: Vec::new(),
             vias: Vec::new(),
             macros: Vec::new(),
+            skipped: Vec::new(),
         };
         let mut refs: Vec<LayerRef> = Vec::new();
         'top: while let Some(token) = parser.next_token() {
@@ -1384,6 +1554,7 @@ impl LefLibrary {
                             parser.skip_to_statement_end(&["DATABASE", "END"]);
                         } else {
                             // Other unit categories are documented as ignored.
+                            library.skipped.push(inner.text.to_ascii_uppercase());
                             parser.skip_to_statement_end(&["DATABASE", "END"]);
                         }
                     }
@@ -1397,7 +1568,13 @@ impl LefLibrary {
                     library.vias.push(via);
                 }
                 "MACRO" if !token.quoted => {
-                    let mac = parse_lef_macro(&mut parser, token.line, &library.macros, &mut refs)?;
+                    let mac = parse_lef_macro(
+                        &mut parser,
+                        token.line,
+                        &library.macros,
+                        &mut refs,
+                        &mut library.skipped,
+                    )?;
                     library.macros.push(mac);
                 }
                 "END" if !token.quoted => {
@@ -1411,6 +1588,7 @@ impl LefLibrary {
                     ));
                 }
                 other if !token.quoted && LEF_IGNORED_SINGLETONS.contains(&other) => {
+                    library.skipped.push(other.to_string());
                     parser.skip_until_semicolon();
                 }
                 _ => {
@@ -4839,6 +5017,7 @@ END metal2
                     obs: Vec::new(),
                 },
             ],
+            skipped: Vec::new(),
         };
         let text = write_lef(&library).unwrap();
         assert_eq!(parse_lef(&text).unwrap(), library);
@@ -4977,6 +5156,7 @@ END metal2
                     site: None,
                     obs: Vec::new(),
                 }],
+                skipped: Vec::new(),
             };
             let parsed = parse_lef(&write_lef(&library).unwrap()).unwrap();
             assert_eq!(parsed.macros[0].origin.0.to_bits(), value.to_bits());
