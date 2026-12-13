@@ -210,11 +210,12 @@ impl McpServer {
     /// deck; both errors are named `-32001`s carrying their
     /// store/generator wording verbatim. The generated deck is a
     /// partial base deck only (see the `lefdef` module documentation,
-    /// which is authoritative): `ROUTING` layers only, LEF
-    /// `WIDTH`/`SPACING` treated as minima for these generated base
-    /// rules only (`<layer>.WIDTH` / `<layer>.SPACE`), CUT layers
-    /// counted in the numbering but emitting nothing, and no enclosure,
-    /// cross-layer, spacing-table or contextual rules. The generated
+    /// which is authoritative): `ROUTING` and `CUT` layers emit
+    /// width/spacing base rules only (`<layer>.WIDTH` /
+    /// `<layer>.SPACE`, LEF `WIDTH`/`SPACING` treated as minima;
+    /// `SPACINGTABLE` layers without scalar `SPACING` emit the
+    /// table minimum cell), and no enclosure, cross-layer or
+    /// contextual rules. The generated
     /// text then flows through the existing compile/run/run-identity
     /// path untouched, so `--persist` hashes it exactly as an explicit
     /// deck. The `lvs.run` and `pex.run` tools are unchanged: there is

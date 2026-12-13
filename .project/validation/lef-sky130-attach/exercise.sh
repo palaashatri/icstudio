@@ -28,6 +28,17 @@
 #      merged import -> canonicalize -> export -> single-file re-import of
 #      the export (equal counts) -> revision-checked merged update ->
 #      attach. Expected merged counts: layers=14, vias=25, macros=437.
+#   5. T2: CLI `drc run --rules-from-attached` against the section-4 merged
+#      sky130-merged technology on a scratch layout (`layout create` +
+#      `layout patch` add_rectangle flow): three met1 rects (gaps 139 and
+#      140 DBU) plus one small mcon CUT rect. Expected: checkedRules=22
+#      (11 emitting layers x WIDTH+SPACE; 10 of the rules are CUT), with
+#      exactly the met1.SPACE (139 < 140 base cell) and mcon.WIDTH
+#      (100 < 170) violations -- proving the generated deck's CUT rules
+#      and the met1 spacing-table base cell (140 DBU) flow through the
+#      unchanged CLI compile/run path. No CLI surface prints the
+#      generated deck text itself; the deck lines are recorded in
+#      README.md (T2 section).
 set -u
 
 export PATH="/opt/homebrew/bin:$PATH"
@@ -128,6 +139,27 @@ run "$CLI" technology update --path "$PROJECT" --name sky130-merged --input "$FD
 run "$CLI" technology attach --path "$PROJECT" --name sky130-merged
 run "$CLI" technology attached --path "$PROJECT"
 run "$CLI" technology list --path "$PROJECT"
+
+echo "== 5. T2 generated deck via CLI: drc run --rules-from-attached (merged hd tech) =="
+# Scratch layout at 1e-9 m/DBU (= 1000 DBU/um), top cell TOP, revision 1.
+# Merged-technology included order (deck pairs): li1 (2,1), mcon CUT (3,2),
+# met1 (4,3), via CUT (5,4), met2 (6,5), via2 CUT (7,6), met3 (8,7),
+# via3 CUT (9,8), met4 (10,9), via4 CUT (11,10), met5 (12,11);
+# licon CUT (1,0) declares no WIDTH/SPACING and emits nothing.
+run "$CLI" layout create --path "$PROJECT" --name t2probe --top TOP --dbu 1e-9
+cat > "$SCRATCH/t2probe_ops.json" <<'JSON'
+[{"op":"add_rectangle","cell":"TOP","layer":4,"datatype":3,"x":0,"y":0,"w":1000,"h":1000},
+ {"op":"add_rectangle","cell":"TOP","layer":4,"datatype":3,"x":1139,"y":0,"w":1000,"h":1000},
+ {"op":"add_rectangle","cell":"TOP","layer":4,"datatype":3,"x":2279,"y":0,"w":1000,"h":1000},
+ {"op":"add_rectangle","cell":"TOP","layer":3,"datatype":2,"x":5000,"y":0,"w":100,"h":100}]
+JSON
+run "$CLI" layout patch --path "$PROJECT" --name t2probe --expected-revision 1 --ops "$SCRATCH/t2probe_ops.json"
+echo "-- met1 rects are 1000 DBU wide with edge gaps 139 (0->1139) and 140 (1139->2279):"
+echo "   exactly one met1.SPACE violation (139 < 140 base cell; the 140 gap is clean)"
+echo "   proves the met1 SPACE threshold is 140 DBU (0.14 um, the table minimum cell)."
+echo "-- the 100x100 mcon CUT rect violates mcon.WIDTH (170), proving CUT rules compile+run."
+echo "-- expected summary: checkedRules=22, violationCount=2 (met1.SPACE, mcon.WIDTH)."
+run "$CLI" drc run --path "$PROJECT" --layout t2probe --rules-from-attached
 
 echo "== stored + canonical sizes =="
 find "$PROJECT/.icstudio/technology" -type f -exec wc -c {} + | sort

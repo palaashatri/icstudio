@@ -359,22 +359,35 @@
 //! # Generated DRC deck (partial, opt-in)
 //!
 //! [`LefLibrary::drc_deck_text`] is a pure generator for a *partial* base
-//! deck, recorded here as an integrator decision: LEF `WIDTH` and `SPACING`
-//! are treated as minima (public LEF semantics) for GENERATED BASE rules
-//! only — `ROUTING` layers only, `min_width` from `WIDTH` and same-layer
-//! `min_spacing` from `SPACING`, named `<layer>.WIDTH` / `<layer>.SPACE`.
-//! Layer numbers reuse the [`LefLibrary::to_technology`] included order
-//! (MASTERSLICE and OVERLAP layers excluded before indexing; CUT layers
-//! counted in the index but emitting nothing): a routing layer at included
-//! index `i` is
-//! emitted as `(i + 1, i)` and only when at least one of its rules survives.
+//! deck, recorded here as an integrator decision: LEF `WIDTH`/`MINWIDTH`
+//! and `SPACING` are treated as minima (public LEF semantics) for
+//! GENERATED BASE rules only — `ROUTING` and `CUT` layers, `min_width`
+//! from `MINWIDTH` when present else `WIDTH` (one `min_width` per layer;
+//! see the generator documentation) and same-layer `min_spacing` from
+//! `SPACING`, named `<layer>.WIDTH` / `<layer>.SPACE`. CUT layers emit
+//! width/spacing rules only: enclosure evidence on them (`ENCLOSURE
+//! BELOW`/`ABOVE`, `MINENCLOSEDAREA`) is still not generated into any
+//! rule. Layer numbers reuse the [`LefLibrary::to_technology`] included
+//! order (MASTERSLICE and OVERLAP layers excluded before indexing; CUT
+//! layers counted in the index and emitting like routing layers): a
+//! routing or cut layer at included index `i` is emitted as `(i + 1, i)`
+//! and only when at least one of its rules survives.
 //!
 //! This deck is partial by construction and is never complete signoff:
-//! there are no enclosure rules, no cross-layer spacing, no spacing-table
-//! rules (the table is retained in the model but the generator does not
-//! emit it) or conditional/contextual spacing (for example end-of-line or
-//! parallel-run conditions), and CUT layers are excluded entirely rather
-//! than given width/spacing rules. Modifiers that this parser already
+//! there are no enclosure rules, no cross-layer spacing, and no
+//! conditional/contextual spacing (for example end-of-line or
+//! parallel-run conditions). A `ROUTING` layer with a `SPACINGTABLE` but
+//! no plain `SPACING` emits one interim base-cell rule — same-layer
+//! `min_spacing` equal to the minimum spacing cell over all table rows
+//! and columns — which is a sound lower bound only if the table means
+//! spacing >= cell for the corresponding width, and is explicitly
+//! partial: it misses the width-dependent widening beyond the threshold
+//! width (a full `spacing_table` engine rule kind is a later slice). A
+//! layer with a plain `SPACING` keeps the scalar and the generator
+//! ignores its table (scalar precedence). An empty table (no rows, or
+//! rows with no `WIDTH` pair — the parser and writer refuse both, so
+//! only hand-built models can carry one) is treated by the generator as
+//! no spacing rule. Modifiers that this parser already
 //! discards are lost before generation — extra tokens on a known
 //! `WIDTH`/`SPACING` statement are skipped to the `;` (see above) — so a
 //! generated rule is only the base minimum the model retained, never the
@@ -392,7 +405,9 @@
 //!
 //! Scaling: the caller supplies `dbu_per_micron` explicitly (for a
 //! [`Layout`], [`layout_dbu_per_micron`] derives the exact integer or
-//! errors), and `WIDTH`/`SPACING` micrometres scale with the same rounding
+//! errors), and `WIDTH`/`MINWIDTH`/`SPACING` micrometres (and a
+//! spacing-table base cell, scaled as one `SPACINGTABLE` field) scale
+//! with the same rounding
 //! as the rest of this module (nearest DBU). A positive value below half a
 //! DBU therefore rounds to `0` and its rule is omitted as vacuous (the
 //! layer is omitted too when no rule survives); other values may shift by
@@ -2949,18 +2964,27 @@ impl LefLibrary {
     }
 
     /// Generate a partial ICStudio DRC deck text from this library's
-    /// `ROUTING`-layer `WIDTH`/`SPACING` minima; see the module
+    /// `ROUTING`- and `CUT`-layer width/spacing minima; see the module
     /// documentation for the integrator decision, the exact-pair
     /// provenance caveat, and why this is never complete signoff.
     ///
     /// Emits the `ICSTUDIO_DRC\t1` header and, in LEF file order, one
-    /// `layer` line `(i + 1, i)` per routing layer with at least one
-    /// surviving rule (included index `i` counts CUT layers and excludes
-    /// MASTERSLICE and OVERLAP layers, exactly as
-    /// [`Self::to_technology`]), followed by
-    /// its `min_width` rule when `WIDTH` is present and scales to a
-    /// positive DBU value and its same-layer `min_spacing` rule when
-    /// `SPACING` does. CUT layers are counted but emit nothing.
+    /// `layer` line `(i + 1, i)` per routing or cut layer with at least
+    /// one surviving rule (included index `i` counts CUT layers and
+    /// excludes MASTERSLICE and OVERLAP layers, exactly as
+    /// [`Self::to_technology`]), followed by its `min_width` rule
+    /// (`<layer>.WIDTH`) when a width source is present and scales to a
+    /// positive DBU value — `MINWIDTH` when present, else `WIDTH` (one
+    /// `min_width` per layer, never both; the named field in a scaling
+    /// error is the source actually scaled) — and its same-layer
+    /// `min_spacing` rule (`<layer>.SPACE`) when `SPACING` is present
+    /// and scales likewise. A `ROUTING` layer with no `SPACING` but a
+    /// `SPACINGTABLE` instead emits the interim base-cell rule: the
+    /// minimum spacing cell over all rows and columns, scaled as a
+    /// `SPACINGTABLE` field (an empty table yields no rule — see the
+    /// module documentation); a present `SPACING` takes precedence and
+    /// the table is then ignored. CUT layers emit width/spacing only:
+    /// no enclosure rule is generated from `ENCLOSURE`/`MINENCLOSEDAREA`.
     ///
     /// Named [`LefDefError`]s (never a header-only deck) for:
     /// non-positive `dbu_per_micron`; a layer that would emit a rule whose
@@ -2993,21 +3017,49 @@ impl LefLibrary {
             }
             let index = included_index;
             included_index += 1;
-            if layer.layer_type != LefLayerType::Routing {
+            // ROUTING and CUT layers emit; MASTERSLICE/OVERLAP were
+            // excluded before indexing above.
+            if !matches!(layer.layer_type, LefLayerType::Routing | LefLayerType::Cut) {
                 continue;
             }
-            let width_rule = match layer.width {
+            // One min_width per layer: MINWIDTH when present, else WIDTH.
+            let (width_source, width_field) = match (layer.min_width, layer.width) {
+                (Some(value), _) => (Some(value), "MINWIDTH"),
+                (None, Some(value)) => (Some(value), "WIDTH"),
+                (None, None) => (None, "WIDTH"),
+            };
+            let width_rule = match width_source {
                 Some(value) => {
                     let scaled =
-                        scale_generated_drc_field(value, dbu_per_micron, &layer.name, "WIDTH")?;
+                        scale_generated_drc_field(value, dbu_per_micron, &layer.name, width_field)?;
                     (scaled > 0).then_some(scaled)
                 }
                 None => None,
             };
-            let spacing_rule = match layer.spacing {
-                Some(value) => {
+            // Same-layer spacing: the plain SPACING scalar wins; a
+            // ROUTING layer with only a SPACINGTABLE falls back to the
+            // interim base cell (minimum cell over all rows/columns).
+            let spacing_source: Option<(f64, &'static str)> = match layer.spacing {
+                Some(value) => Some((value, "SPACING")),
+                None if layer.layer_type == LefLayerType::Routing => layer
+                    .spacing_table
+                    .as_ref()
+                    .and_then(|table| {
+                        table
+                            .rows
+                            .iter()
+                            .flat_map(|(_, pairs)| pairs.iter().map(|(_, spacing)| *spacing))
+                            .fold(None::<f64>, |best, spacing| {
+                                Some(best.map_or(spacing, |current| current.min(spacing)))
+                            })
+                    })
+                    .map(|value| (value, "SPACINGTABLE")),
+                None => None,
+            };
+            let spacing_rule = match spacing_source {
+                Some((value, field)) => {
                     let scaled =
-                        scale_generated_drc_field(value, dbu_per_micron, &layer.name, "SPACING")?;
+                        scale_generated_drc_field(value, dbu_per_micron, &layer.name, field)?;
                     (scaled > 0).then_some(scaled)
                 }
                 None => None,
@@ -3052,7 +3104,7 @@ impl LefLibrary {
         }
         if rule_count == 0 {
             return Err(LefDefError::new(
-                "generated DRC deck would contain no rules: no ROUTING layer has a WIDTH or SPACING scaling to a positive DBU value",
+                "generated DRC deck would contain no rules: no ROUTING or CUT layer has a WIDTH/MINWIDTH/SPACING (or, for ROUTING, a SPACINGTABLE base cell) scaling to a positive DBU value",
             ));
         }
         Ok(out)
@@ -4413,7 +4465,8 @@ fn scaled_positive_dbu(value: Option<f64>, dbu_per_micron: i64, context: &str) -
     (scaled > 0).then_some(scaled)
 }
 
-/// Scale one `WIDTH`/`SPACING` field for [`LefLibrary::drc_deck_text`].
+/// Scale one `WIDTH`/`MINWIDTH`/`SPACING`/`SPACINGTABLE` field for
+/// [`LefLibrary::drc_deck_text`].
 /// Negative fields are named errors (as the writers reject them); the
 /// `scale_microns` rounding then applies, so a positive sub-half-DBU value
 /// scales to `0` (the caller omits that rule as vacuous) while a
@@ -5204,17 +5257,21 @@ END metal2
     }
 
     #[test]
-    fn lef_drc_deck_text_exact_routing_only_included_order() {
+    fn lef_drc_deck_text_exact_routing_and_cut_included_order() {
         let lef = lef_drc_sample();
         // OVERLAP (MASTERSLICE) is excluded before indexing; via1 (CUT)
-        // counts as included index 1 but emits nothing, so metal2 is
-        // index 2 -> (3, 2). metal2 has no SPACING, so no metal2.SPACE.
+        // is included index 1 and emits width/spacing like a routing
+        // layer, so metal2 is index 2 -> (3, 2). metal2 has no SPACING,
+        // so no metal2.SPACE.
         assert_eq!(
             lef.drc_deck_text(1000).unwrap(),
             "ICSTUDIO_DRC\t1\n\
              layer\tmetal1\t1\t0\n\
              rule\tmetal1.WIDTH\tmin_width\tmetal1\t200\n\
              rule\tmetal1.SPACE\tmin_spacing\tmetal1\tmetal1\t100\n\
+             layer\tvia1\t2\t1\n\
+             rule\tvia1.WIDTH\tmin_width\tvia1\t200\n\
+             rule\tvia1.SPACE\tmin_spacing\tvia1\tvia1\t200\n\
              layer\tmetal2\t3\t2\n\
              rule\tmetal2.WIDTH\tmin_width\tmetal2\t100\n"
         );
@@ -5224,6 +5281,9 @@ END metal2
              layer\tmetal1\t1\t0\n\
              rule\tmetal1.WIDTH\tmin_width\tmetal1\t400\n\
              rule\tmetal1.SPACE\tmin_spacing\tmetal1\tmetal1\t200\n\
+             layer\tvia1\t2\t1\n\
+             rule\tvia1.WIDTH\tmin_width\tvia1\t400\n\
+             rule\tvia1.SPACE\tmin_spacing\tvia1\tvia1\t400\n\
              layer\tmetal2\t3\t2\n\
              rule\tmetal2.WIDTH\tmin_width\tmetal2\t200\n"
         );
@@ -5268,12 +5328,17 @@ END metal2
             "ICSTUDIO_DRC\t1\n\
              layer\tmetal1\t1\t0\n\
              rule\tmetal1.SPACE\tmin_spacing\tmetal1\tmetal1\t100\n\
+             layer\tvia1\t2\t1\n\
+             rule\tvia1.WIDTH\tmin_width\tvia1\t200\n\
+             rule\tvia1.SPACE\tmin_spacing\tvia1\tvia1\t200\n\
              layer\tmetal2\t3\t2\n\
              rule\tmetal2.WIDTH\tmin_width\tmetal2\t100\n"
         );
 
         // When every field is sub-half-DBU, omission reaches zero rules.
         lef.layers[1].spacing = Some(0.0004);
+        lef.layers[2].width = Some(0.0004);
+        lef.layers[2].spacing = Some(0.0004);
         lef.layers[3].width = Some(0.0001);
         let error = lef.drc_deck_text(1000).unwrap_err().to_string();
         assert!(error.contains("no rules"), "{error}");
@@ -5281,13 +5346,18 @@ END metal2
 
     #[test]
     fn lef_drc_deck_text_rejects_scale_overflow_and_negative_fields() {
-        // CUT fields are excluded before scaling, so even huge CUT values
-        // neither emit nor error.
+        // CUT fields now emit, so a huge CUT value errors like a routing
+        // one (before the routing layer is even reached in file order
+        // only when the CUT layer precedes it; here metal1 is first and
+        // clean, via1 then fails scaling).
         let mut lef = lef_drc_sample();
         lef.layers[2].width = Some(1e19);
-        lef.layers[2].spacing = Some(1e19);
-        assert!(lef.drc_deck_text(1000).is_ok());
+        let error = lef.drc_deck_text(1000).unwrap_err().to_string();
+        assert!(error.contains("out of range"), "{error}");
+        assert!(error.contains("WIDTH"), "{error}");
+        assert!(error.contains("via1"), "{error}");
 
+        let mut lef = lef_drc_sample();
         lef.layers[1].width = Some(1e19);
         let error = lef.drc_deck_text(1000).unwrap_err().to_string();
         assert!(error.contains("out of range"), "{error}");

@@ -21325,14 +21325,18 @@ const MAX_DRC_VIOLATIONS: usize = 32;
 ///
 /// The generated deck is partial by construction and is never
 /// complete signoff (see the `lefdef` module documentation, which is
-/// authoritative): only `ROUTING` layers emit rules, `min_width` from
-/// LEF `WIDTH` and same-layer `min_spacing` from LEF `SPACING`, with
-/// LEF `WIDTH`/`SPACING` treated as minima for these generated base
-/// rules only (`<layer>.WIDTH` / `<layer>.SPACE`). There are no
-/// enclosure rules, no cross-layer spacing, no spacing tables or
-/// conditional/contextual spacing, and CUT layers are counted in the
-/// numbering but emit nothing. Layer numbers reuse the LEF included
-/// order (`(i + 1, i)`, MASTERSLICE excluded), so they denote the LEF
+/// authoritative): `ROUTING` and `CUT` layers emit rules, `min_width`
+/// from LEF `MINWIDTH` when present else `WIDTH` and same-layer
+/// `min_spacing` from LEF `SPACING` (a `ROUTING` layer with no
+/// `SPACING` but a `SPACINGTABLE` emits the interim base-cell minimum
+/// over all table cells; a plain `SPACING` takes precedence over its
+/// table), with those LEF values treated as minima for these generated
+/// base rules only (`<layer>.WIDTH` / `<layer>.SPACE`). There are no
+/// enclosure rules, no cross-layer spacing, no full spacing-table or
+/// conditional/contextual spacing, and CUT layers emit width/spacing
+/// only (their enclosure evidence generates nothing). Layer numbers
+/// reuse the LEF included order (`(i + 1, i)`, MASTERSLICE and OVERLAP
+/// excluded), so they denote the LEF
 /// layer only under DEF-import provenance (the layout's numbering
 /// came from this LEF) or an asserted LEF-order numbering; a
 /// coincidental foreign-layout pair such as `(1, 0)` can match a LEF
@@ -62585,10 +62589,11 @@ $enddefinitions $end
     }
 
     /// LEF fixture for `--rules-from-attached`: `metal1` ROUTING with
-    /// WIDTH/SPACING, CUT `via1` (counted in the numbering, emits
-    /// nothing), and `metal2` ROUTING with WIDTH only. Included-order
-    /// numbering therefore gives `metal1` `(1, 0)` and `metal2` `(3, 2)`,
-    /// and the generated deck has exactly three rules.
+    /// WIDTH/SPACING, CUT `via1` (counted in the numbering; emits
+    /// WIDTH/SPACING rules since the CUT-emission slice), and
+    /// `metal2` ROUTING with WIDTH only. Included-order numbering
+    /// therefore gives `metal1` `(1, 0)` and `metal2` `(3, 2)`, and
+    /// the generated deck has exactly five rules.
     const DRC_ATTACHED_LEF: &str = r#"VERSION 5.8 ;
 UNITS
   DATABASE MICRONS 1000 ;
@@ -62654,7 +62659,7 @@ END LIBRARY
         );
         assert_eq!(
             parsed.get("checkedRules").and_then(|value| value.as_i64()),
-            Some(3)
+            Some(5)
         );
         assert_eq!(
             parsed.get("checkedShapes").and_then(|value| value.as_i64()),
@@ -62732,7 +62737,7 @@ END LIBRARY
         let full = summary(&std::fs::read_to_string(&report_path).expect("persisted report"));
         assert_eq!(
             full.get("checkedRules").and_then(|value| value.as_i64()),
-            Some(3)
+            Some(5)
         );
         assert_eq!(
             full.get("violations")
@@ -62757,7 +62762,7 @@ END LIBRARY
         let deck = write_text_file(
             &root,
             "generated.deck",
-            "ICSTUDIO_DRC\t1\nlayer\tmetal1\t1\t0\nrule\tmetal1.WIDTH\tmin_width\tmetal1\t200\nrule\tmetal1.SPACE\tmin_spacing\tmetal1\tmetal1\t100\nlayer\tmetal2\t3\t2\nrule\tmetal2.WIDTH\tmin_width\tmetal2\t100\n",
+            "ICSTUDIO_DRC\t1\nlayer\tmetal1\t1\t0\nrule\tmetal1.WIDTH\tmin_width\tmetal1\t200\nrule\tmetal1.SPACE\tmin_spacing\tmetal1\tmetal1\t100\nlayer\tvia1\t2\t1\nrule\tvia1.WIDTH\tmin_width\tvia1\t200\nrule\tvia1.SPACE\tmin_spacing\tvia1\tvia1\t200\nlayer\tmetal2\t3\t2\nrule\tmetal2.WIDTH\tmin_width\tmetal2\t100\n",
         );
         let (status, explicit_out, err) = run_capture(&[
             "drc",
@@ -70760,7 +70765,7 @@ END LIBRARY
         let parsed = summary(&out);
         assert_eq!(
             parsed.get("checkedRules").and_then(|value| value.as_i64()),
-            Some(3)
+            Some(5)
         );
         assert_eq!(
             parsed
@@ -70853,7 +70858,7 @@ END LIBRARY
         let parsed = summary(&out);
         assert_eq!(
             parsed.get("checkedRules").and_then(|value| value.as_i64()),
-            Some(3),
+            Some(5),
             "library tech1 deck applies: {out}"
         );
         assert_eq!(

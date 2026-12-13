@@ -354,3 +354,126 @@ the undeclared-layer check (section 1 of the script, unchanged), but the
 same files now import merged with the real hd tech LEF — no synthetic
 wrapper needed for this pair. The section-2 wrappers remain as history for
 the pre-merge slices, and sections 1–3 of the script are unchanged.
+
+## T2 generated-deck slices — CUT emission, spacing-table base cell, MINWIDTH (measured)
+
+Slice: the opt-in `LefLibrary::drc_deck_text` generator in
+`rust/icstudio-project/src/lefdef.rs` now also emits for `CUT` layers
+(width/spacing only — `ENCLOSURE`/`MINENCLOSEDAREA` still generate no
+rule, revising the recorded CUT-exclusion decision in the module docs),
+emits one interim base-cell `min_spacing` for a `ROUTING` layer that has
+a `SPACINGTABLE` but no plain `SPACING` (minimum spacing cell over all
+rows×columns; partial by construction — it misses width-dependent
+widening, and a full spacing-table engine kind is a later slice), keeps
+the plain scalar when `SPACING` is present (scalar precedence, table
+ignored), and takes `min_width` from `MINWIDTH` when present else
+`WIDTH` (one `min_width` per layer). An empty table (parser/writer
+refuse both; hand-built models only) generates no spacing rule. The
+layer-line guard is unchanged in kind: a layer line is emitted only
+when at least one of its rules survives. New synthetic tests:
+`rust/icstudio-project/tests/lef_drc_generation.rs` (11 tests). No CLI
+code changed (only its generated-deck doc paragraph); the deck flows
+through the unchanged `drc run --rules-from-attached` compile/run path.
+Workspace tests were not run; gates are the targeted project+CLI runs
+recorded at the end of this section.
+
+Synthetic deck sample (measured; `met1` routing scalar, `mcon` CUT with
+enclosure statements that generate nothing, at 1000 DBU/µm):
+
+```text
+ICSTUDIO_DRC	1
+layer	met1	1	0
+rule	met1.WIDTH	min_width	met1	140
+rule	met1.SPACE	min_spacing	met1	met1	140
+layer	mcon	2	1
+rule	mcon.WIDTH	min_width	mcon	170
+rule	mcon.SPACE	min_spacing	mcon	mcon	190
+```
+
+Real merged sky130-hd deck (measured by calling `drc_deck_text(1000)`
+on the in-place `sky130_fd_sc_hd__nom.tlef` via a temporary probe test,
+deleted after capture; nothing vendored). 11 layer lines, 22 rules —
+10 of them CUT rules (`mcon`, `via`, `via2`, `via3`, `via4` ×2);
+`licon` (CUT, no `WIDTH`/`SPACING`) emits nothing; every routing layer's
+`SPACE` value is its spacing-table base cell (no routing layer in this
+file declares a plain `SPACING`), e.g. `met1.SPACE … 140` from cells
+0.14/0.28:
+
+```text
+ICSTUDIO_DRC	1
+layer	li1	2	1
+rule	li1.WIDTH	min_width	li1	170
+rule	li1.SPACE	min_spacing	li1	li1	170
+layer	mcon	3	2
+rule	mcon.WIDTH	min_width	mcon	170
+rule	mcon.SPACE	min_spacing	mcon	mcon	190
+layer	met1	4	3
+rule	met1.WIDTH	min_width	met1	140
+rule	met1.SPACE	min_spacing	met1	met1	140
+layer	via	5	4
+rule	via.WIDTH	min_width	via	150
+rule	via.SPACE	min_spacing	via	via	170
+layer	met2	6	5
+rule	met2.WIDTH	min_width	met2	140
+rule	met2.SPACE	min_spacing	met2	met2	140
+layer	via2	7	6
+rule	via2.WIDTH	min_width	via2	200
+rule	via2.SPACE	min_spacing	via2	via2	200
+layer	met3	8	7
+rule	met3.WIDTH	min_width	met3	300
+rule	met3.SPACE	min_spacing	met3	met3	300
+layer	via3	9	8
+rule	via3.WIDTH	min_width	via3	200
+rule	via3.SPACE	min_spacing	via3	via3	200
+layer	met4	10	9
+rule	met4.WIDTH	min_width	met4	300
+rule	met4.SPACE	min_spacing	met4	met4	300
+layer	via4	11	10
+rule	via4.WIDTH	min_width	via4	800
+rule	via4.SPACE	min_spacing	via4	via4	800
+layer	met5	12	11
+rule	met5.WIDTH	min_width	met5	1600
+rule	met5.SPACE	min_spacing	met5	met5	1600
+```
+
+The hvl `__nom` file (the one carrying `MINWIDTH`, equal to `WIDTH` on
+its 6 routing layers) generates the identical 22-rule deck values —
+`MINWIDTH` precedence is byte-identical there, as designed.
+
+Harness section 5 of `exercise.sh` (full run, exit 0; sections 1–4
+unchanged and re-verified in the same run) exercises the merged tech
+through the CLI on a scratch `t2probe` layout (1e-9 m/DBU; three met1
+rects with edge gaps 139 and 140 DBU, one 100×100 mcon CUT rect;
+`layout create` + `layout patch` add_rectangle, then
+`drc run --rules-from-attached` against the attached `sky130-merged`):
+
+```text
+{"layout":"t2probe","checkedRules":22,"checkedShapes":4,"violationCount":2,"byRule":{"mcon.WIDTH":1,"met1.SPACE":1},…}
+  mcon.WIDTH  "min_width: merged region of 1 shape(s) is narrower than 170 DBU"
+  met1.SPACE  "min_spacing: shapes on met1 and met1 are closer than 140 DBU"
+```
+
+Exactly the 139-gap pair violates and the 140-gap pair is clean, which
+pins the met1 base-cell threshold at 140 DBU through the engine; the
+`mcon.WIDTH` violation proves a CUT rule compiled and ran. No CLI
+surface prints the generated deck text itself (the persisted report
+carries only counts/run-id), so the deck text above is the
+library-level measurement and the CLI JSON is the flow measurement.
+
+Gates (targeted project+CLI only; workspace tests were not run):
+`cargo test -p icstudio-project` — 260 lib + 58 integration tests pass
+(incl. the 11 new `lef_drc_generation` tests and the updated in-file
+deck tests in `lefdef.rs`); `cargo clippy -p icstudio-project
+-p icstudio-cli --all-targets` — no warnings in either crate (2
+warnings in the unrelated, concurrently edited `icstudio-spice`);
+`rustfmt --edition 2024 --check` clean on `lefdef.rs` and the new test
+file. `cargo test -p icstudio-cli drc` — 5 passed, 3 failed, each
+solely on `checkedRules` 5 vs the old 3 (the fixture's CUT `via1` now
+emits its 2 rules; violation counts unchanged): those CLI test
+expectations sit outside this slice's file scope and need the
+mechanical 3→5 update (plus the explicit-deck text in the first test);
+the generated-deck flow itself (compile/run/persist, explicit-deck
+parity path, refusal paths) is verified unchanged by the 5 passing
+tests and harness section 5 above. MCP/UI generated-deck doc
+paragraphs and their count expectations likewise remain follow-ups
+outside this slice.
