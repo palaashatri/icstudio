@@ -19,11 +19,11 @@
 
 use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::{
-    EXPERIMENT_SETUP_KINDS, ExperimentStore, StoredExperiment, experiment_array_value,
-    experiment_canonical_json, experiment_integer_value, experiment_number_value,
-    experiment_optional_bool, experiment_ordered_json, experiment_required, experiment_spec_array,
-    experiment_spec_integer, experiment_spec_number, experiment_spec_string,
-    experiment_string_value, experiment_validate_spec,
+    EXPERIMENT_SETUP_KINDS, ExperimentStore, ExperimentStoreError, StoredExperiment,
+    experiment_array_value, experiment_canonical_json, experiment_integer_value,
+    experiment_number_value, experiment_optional_bool, experiment_ordered_json,
+    experiment_required, experiment_spec_array, experiment_spec_integer, experiment_spec_number,
+    experiment_spec_string, experiment_string_value, experiment_validate_spec,
 };
 
 use crate::tools::{
@@ -551,21 +551,31 @@ impl McpServer {
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
-    /// and a corrupt or oversized stored file are named `-32001` errors
-    /// from the store. The stored spec is then cleaned into the target
-    /// tool's arguments exactly as the CLI argv synthesis cleans it (known
-    /// fields only, numbers in their stored source text, integer fields
-    /// canonicalized through `u64` so spellings like `42.0` run as `42`)
+    /// and a corrupt (unparseable, not UTF-8, missing/unknown `kind`,
+    /// missing `spec`) or oversized stored file are named `-32001` errors
+    /// from the store, while a stored spec failing the store's shallow
+    /// validation at open -- and likewise a synthesis-detected invalid
+    /// spec -- is an invalid user spec (`-32602`, classification parity
+    /// with `experiment.save` and the direct `experiment.*` tools, which
+    /// refuse the same spec as `-32602`). The stored spec is then cleaned
+    /// into the target tool's arguments exactly as the CLI argv synthesis
+    /// cleans it (known fields only, numbers in their stored source text,
+    /// and every integer field canonicalized through `u64`/`i64` so
+    /// spellings like `42.0` run as `42`: `seed`/`samples`/`maxIterations`
+    /// as before, and now likewise every harmonics, points, trajectory
+    /// steps, and conversion-sideband fragment -- a deliberate leniency
+    /// for stored files, whose direct JSON-RPC spellings stay strict)
     /// and dispatched to that tool's handler, inheriting its semantic
     /// validation, error codes, and CLI-identical output JSON per kind.
     /// A spec's boolean `persist` is threaded through unchanged for every
     /// kind (absent stays absent, `false` stays `false`, so the
     /// dispatched result gains `persistedRun`/`persistedRuns` and stores
     /// runs exactly as a direct `persist:true` call); a wrong-typed
-    /// `persist` at synthesis
+    /// `persist`
     /// is `-32602` naming `'persist'`, mirroring the direct handlers (in
     /// practice the store's open-time shallow validation reports a
-    /// wrong-typed stored `persist` first, as a corrupt file). The
+    /// wrong-typed stored `persist` first, likewise as an invalid spec).
+    /// The
     /// dispatched handler appends its one run-history line with
     /// `setup` set to this setup's name (a direct one-shot call records
     /// `setup: null`); it never modifies the stored setup or schematic
@@ -580,7 +590,27 @@ impl McpServer {
         };
         let stored = match ExperimentStore::open(active, &name) {
             Ok(stored) => stored,
-            Err(error) => return error_response(id, -32001, &error.to_string()),
+            Err(error) => {
+                // An invalid stored spec (the store's shallow validation
+                // refusing with its `invalid spec for kind '<kind>': ...`
+                // reason -- the same validator `experiment.save` reports
+                // as `-32602`) is an invalid user spec here too
+                // (`-32602`); every other store-open failure (missing
+                // file, unreadable/unparseable/non-UTF-8/oversized file,
+                // missing or unknown `kind`, missing `spec`) stays the
+                // corrupt-file `-32001`. This reaches the invalid specs
+                // the open-time validation pre-empts synthesis for
+                // (e.g. a `pacSteps` count below its floor).
+                let code = match &error {
+                    ExperimentStoreError::Invalid { reason, .. }
+                        if reason.starts_with("invalid spec for kind '") =>
+                    {
+                        -32602
+                    }
+                    _ => -32001,
+                };
+                return error_response(id, code, &error.to_string());
+            }
         };
         let run_arguments = match experiment_run_arguments(&stored) {
             Ok(arguments) => arguments,
@@ -590,7 +620,7 @@ impl McpServer {
             Err(ExperimentRunArgumentsError::InvalidSpec(reason)) => {
                 return error_response(
                     id,
-                    -32001,
+                    -32602,
                     &format!(
                         "invalid experiment '{}': invalid spec for kind '{}': {reason}",
                         stored.name, stored.kind
@@ -629,12 +659,26 @@ impl McpServer {
 /// One montecarlo/yield variation entry in cleaned tool-argument JSON:
 /// `{parameter, uniform:{low,high}}` or `{parameter, normal:{mean,stddev}}`
 /// with numbers in their exact stored source text, mirroring the CLI's
-/// `--variation` argv synthesis.
-fn experiment_variation_json(entry: &JsonValue) -> Result<String, String> {
+/// `--variation` argv synthesis. Unknown entry or distribution fields
+/// are refused in the direct parser's contexts (`variation {index}`,
+/// `variation {index}.uniform`/`.normal`: `unsupported field '<key>'`),
+/// never silently dropped. Both distributions present is the latent
+/// case the store's open-time validation pre-empts (`experiment.run`
+/// never reaches synthesis with it); unknowns in either distribution
+/// are still refused uniformly here, before the selection below.
+fn experiment_variation_json(entry: &JsonValue, index: usize) -> Result<String, String> {
+    let context = format!("variation {index}");
+    reject_unknown_fields(entry, &["parameter", "normal", "uniform"], &context)?;
     let parameter = experiment_string_value(
         experiment_required(entry, "parameter", "variations[].parameter")?,
         "variations[].parameter",
     )?;
+    if let Some(uniform) = entry.get("uniform") {
+        reject_unknown_fields(uniform, &["low", "high"], &format!("{context}.uniform"))?;
+    }
+    if let Some(normal) = entry.get("normal") {
+        reject_unknown_fields(normal, &["mean", "stddev"], &format!("{context}.normal"))?;
+    }
     if let Some(uniform) = entry.get("uniform") {
         let low = experiment_number_value(
             experiment_required(uniform, "low", "uniform.low")?,
@@ -667,10 +711,11 @@ fn experiment_variation_json(entry: &JsonValue) -> Result<String, String> {
 }
 
 /// Why a stored spec could not be cleaned into tool arguments: either the
-/// generic invalid-spec reason (reported `-32001` as a corrupt stored
-/// file, like every neighbouring synthesis failure), or a wrong-typed
-/// `persist` (reported `-32602` naming `'persist'`, mirroring the direct
-/// handlers' boolean discipline).
+/// generic invalid-spec reason (reported `-32602`, classification parity
+/// with the direct `experiment.*` tools), or a wrong-typed `persist`
+/// (also reported `-32602` naming `'persist'`, mirroring the direct
+/// handlers' boolean discipline; the variant is kept so that refusal
+/// keeps its bare `'persist' must be a boolean` wording).
 enum ExperimentRunArgumentsError {
     InvalidSpec(String),
     InvalidPersist,
@@ -804,10 +849,10 @@ fn experiment_optional_device_package(
     }
 }
 
-/// The `,"pacSteps":<exact stored source text>` (or `pxfSteps` /
+/// The `,"pacSteps":<canonical integer>` (or `pxfSteps` /
 /// `pnoiseSteps`) fragment for a stored spec's optional
 /// trajectory-steps key, when present (absent stays absent; an
-/// explicit 0 passes through verbatim): an unsigned integer in
+/// explicit 0 passes through): an unsigned integer in
 /// `0..=20000` through [`experiment_integer_value`] (`'<key>' must
 /// be an unsigned 64-bit integer`), with an integral out-of-range
 /// value refused as `'<key>' must be between 0 and 20000, found
@@ -851,7 +896,7 @@ fn experiment_optional_trajectory_steps_fragment(
                     )));
                 }
             }
-            Ok(format!(",\"{key}\":{steps_text}"))
+            Ok(format!(",\"{key}\":{steps_value}"))
         }
         None => Ok(String::new()),
     }
@@ -1175,8 +1220,9 @@ fn experiment_optional_pss(
             )));
         }
         // `experiment_integer_value` proves the stored value is an
-        // integral number; its exact source text is then available
-        // for the range refusal and the synthesized fragment.
+        // integral number; its exact source text is kept for the
+        // range refusal, while the synthesized fragment carries the
+        // canonical value (`3.0` synthesizes as `3`).
         let harmonics_value = experiment_integer_value(harmonics, "hbHarmonics")?;
         let harmonics_text = match harmonics {
             JsonValue::Number(raw) => raw.as_str(),
@@ -1192,7 +1238,7 @@ fn experiment_optional_pss(
             )));
         }
         fragment.push_str(&format!(
-            ",\"hbPeriod\":{period_text},\"hbHarmonics\":{harmonics_text}"
+            ",\"hbPeriod\":{period_text},\"hbHarmonics\":{harmonics_value}"
         ));
     }
     // The DC-quad mutual exclusions, mirroring the validator (which
@@ -1683,9 +1729,9 @@ fn experiment_optional_pss(
             harmonics_value,
         )?;
         fragment.push_str(&format!(
-            ",\"pacPeriod\":{period_text},\"pacHarmonics\":{harmonics_text}{source_fragment},\
+            ",\"pacPeriod\":{period_text},\"pacHarmonics\":{harmonics_value}{source_fragment},\
              \"pacStartFrequency\":{start_text},\"pacStopFrequency\":{stop_text},\
-             \"pacPoints\":{points_text}{steps_fragment}"
+             \"pacPoints\":{points_value}{steps_fragment}"
         ));
     }
     // The PXF mutual exclusions, mirroring the validator (which
@@ -1978,9 +2024,9 @@ fn experiment_optional_pss(
             harmonics_value,
         )?;
         fragment.push_str(&format!(
-            ",\"pxfPeriod\":{period_text},\"pxfHarmonics\":{harmonics_text},\
+            ",\"pxfPeriod\":{period_text},\"pxfHarmonics\":{harmonics_value},\
              \"pxfInputSources\":[{sources_text}],\"pxfStartFrequency\":{start_text},\
-             \"pxfStopFrequency\":{stop_text},\"pxfPoints\":{points_text}{steps_fragment}"
+             \"pxfStopFrequency\":{stop_text},\"pxfPoints\":{points_value}{steps_fragment}"
         ));
     }
     // The PNoise mutual exclusions, mirroring the validator
@@ -2285,7 +2331,7 @@ fn experiment_optional_pss(
             }
             conversion_sideband = value;
             sideband_text = found.to_string();
-            referral_fragment.push_str(&format!(",\"pnoiseConversionSideband\":{found}"));
+            referral_fragment.push_str(&format!(",\"pnoiseConversionSideband\":{value}"));
         }
         if source_value.is_some() {
             let derived = freq_value - conversion_sideband as f64 * f0;
@@ -2331,7 +2377,7 @@ fn experiment_optional_pss(
             harmonics_value,
         )?;
         fragment.push_str(&format!(
-            ",\"pnoisePeriod\":{period_text},\"pnoiseHarmonics\":{harmonics_text},\
+            ",\"pnoisePeriod\":{period_text},\"pnoiseHarmonics\":{harmonics_value},\
              \"pnoiseFreq\":{freq_text}{referral_fragment}{steps_fragment}"
         ));
     }
@@ -2345,8 +2391,16 @@ fn experiment_optional_pss(
 /// Converts a validated stored spec into the argument object of the
 /// corresponding one-shot experiment tool, mirroring the CLI's
 /// `experiment_setup_argv` cleaning exactly: only known fields are kept
-/// (extra keys are ignored, as at CLI run time), numbers keep their stored
-/// source text, and integer fields are canonicalized through `u64`. A
+/// (extra top-level spec keys are ignored, as at CLI run time, but
+/// unknown nested variation/distribution, yield-`spec`, and optimize
+/// parameter-entry keys are refused by name, mirroring the direct
+/// parsers), numbers keep their stored source text, and every integer
+/// field is canonicalized through `u64`/`i64` (`seed`/`samples`/
+/// `maxIterations`, every harmonics/points/trajectory-steps fragment,
+/// and `pnoiseConversionSideband`) so a stored `3.0` synthesizes as `3`
+/// and is accepted on the saved path although the direct JSON-RPC
+/// spellings stay strict -- the pinned asymmetry of the stored-file
+/// leniency. A
 /// spec's boolean `persist` passes through when present for every kind
 /// (absent stays absent, `false` stays `false`); a wrong-typed `persist`
 /// is the named `-32602` refusal mirroring the direct handlers (in
@@ -2455,7 +2509,7 @@ fn experiment_run_arguments(
             // shape); the dispatched handler re-validates it (`-32602`
             // naming `temperatureCelsius`, e.g. at/below absolute zero).
             // A wrong-typed or non-finite stored value is refused here as
-            // an invalid spec (`-32001`, like every neighbouring synthesis
+            // an invalid spec (`-32602`, like every neighbouring synthesis
             // failure) -- in practice the store's open-time shallow
             // validation reports it first when it knows the field.
             if let Some(temperature) = experiment_optional_temperature(spec)? {
@@ -2496,8 +2550,8 @@ fn experiment_run_arguments(
             let samples = experiment_spec_integer(spec, "samples")?;
             let variations = experiment_spec_array(spec, "variations")?;
             let mut variation_texts = Vec::with_capacity(variations.len());
-            for entry in variations {
-                variation_texts.push(experiment_variation_json(entry)?);
+            for (index, entry) in variations.iter().enumerate() {
+                variation_texts.push(experiment_variation_json(entry, index)?);
             }
             let mut text = format!(
                 "{{\"schematic\":{},\"measure\":{},\"seed\":{seed},\"samples\":{samples},\"variations\":[{}]",
@@ -2507,6 +2561,7 @@ fn experiment_run_arguments(
             );
             if stored.kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
+                reject_unknown_fields(yield_spec, &["low", "high"], "spec")?;
                 let low = experiment_number_value(
                     experiment_required(yield_spec, "low", "spec.low")?,
                     "spec.low",
@@ -2554,6 +2609,11 @@ fn experiment_run_arguments(
             let parameters = experiment_spec_array(spec, "parameters")?;
             let mut parameter_texts = Vec::with_capacity(parameters.len());
             for (index, entry) in parameters.iter().enumerate() {
+                reject_unknown_fields(
+                    entry,
+                    &["name", "low", "high", "start"],
+                    &format!("parameter {index}"),
+                )?;
                 let label = format!("parameters[{index}]");
                 let parameter_name = experiment_string_value(
                     experiment_required(entry, "name", &format!("{label}.name"))?,
@@ -2952,4 +3012,163 @@ fn experiment_check_mean_range(arguments: &JsonValue) -> Result<Option<(f64, f64
         ));
     }
     Ok(Some((low, high)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(kind: &str, spec: &str) -> StoredExperiment {
+        let spec = parse(spec).expect("spec is JSON");
+        StoredExperiment {
+            name: "unit-setup".to_string(),
+            kind: kind.to_string(),
+            spec: spec.clone(),
+            document: spec,
+        }
+    }
+
+    fn synthesized(kind: &str, spec: &str) -> JsonValue {
+        match experiment_run_arguments(&stored(kind, spec)) {
+            Ok(arguments) => arguments,
+            Err(ExperimentRunArgumentsError::InvalidSpec(reason)) => {
+                panic!("unexpected invalid spec: {reason}")
+            }
+            Err(ExperimentRunArgumentsError::InvalidPersist) => {
+                panic!("unexpected invalid persist")
+            }
+        }
+    }
+
+    fn synthesis_error(kind: &str, spec: &str) -> String {
+        match experiment_run_arguments(&stored(kind, spec)) {
+            Ok(arguments) => panic!("unexpected synthesized arguments: {arguments:?}"),
+            Err(ExperimentRunArgumentsError::InvalidSpec(reason)) => reason,
+            Err(ExperimentRunArgumentsError::InvalidPersist) => {
+                "'persist' must be a boolean".to_string()
+            }
+        }
+    }
+
+    fn number(value: Option<&JsonValue>) -> String {
+        match value {
+            Some(JsonValue::Number(raw)) => raw.clone(),
+            other => panic!("expected a JSON number, got {other:?}"),
+        }
+    }
+
+    /// Every integer fragment synthesizes canonically: a stored
+    /// `3.0`/`2.0`/`17.0`/`-2.0` spelling runs as `3`/`2`/`17`/`-2`
+    /// on the saved path (a deliberate stored-file leniency; the
+    /// direct JSON-RPC spellings stay strict -- see
+    /// `direct_integer_spellings_stay_strict` in the integration
+    /// tests). `seed`/`samples` were canonicalized already and are
+    /// pinned here alongside the harmonized fragments.
+    #[test]
+    fn integer_fragments_synthesize_canonically() {
+        let arguments = synthesized(
+            "corners",
+            "{\"schematic\":\"divider\",\"param\":\"rval\",\"values\":[\"1k\"],\
+             \"measure\":\"out\",\"hbPeriod\":0.001,\"hbHarmonics\":3.0}",
+        );
+        assert_eq!(number(arguments.get("hbHarmonics")), "3");
+        assert_eq!(number(arguments.get("hbPeriod")), "0.001");
+
+        let arguments = synthesized(
+            "corners",
+            "{\"schematic\":\"divider\",\"param\":\"rval\",\"values\":[\"1k\"],\
+             \"measure\":\"out\",\"pacPeriod\":0.001,\"pacHarmonics\":3.0,\
+             \"pacStartFrequency\":300,\"pacStopFrequency\":1700,\"pacPoints\":2.0,\
+             \"pacSteps\":17.0}",
+        );
+        assert_eq!(number(arguments.get("pacHarmonics")), "3");
+        assert_eq!(number(arguments.get("pacPoints")), "2");
+        assert_eq!(number(arguments.get("pacSteps")), "17");
+
+        let arguments = synthesized(
+            "corners",
+            "{\"schematic\":\"divider\",\"param\":\"rval\",\"values\":[\"1k\"],\
+             \"measure\":\"out\",\"pxfPeriod\":0.001,\"pxfHarmonics\":3.0,\
+             \"pxfInputSources\":[\"V1\"],\"pxfStartFrequency\":300,\
+             \"pxfStopFrequency\":1700,\"pxfPoints\":2.0,\"pxfSteps\":17.0}",
+        );
+        assert_eq!(number(arguments.get("pxfHarmonics")), "3");
+        assert_eq!(number(arguments.get("pxfPoints")), "2");
+        assert_eq!(number(arguments.get("pxfSteps")), "17");
+
+        let arguments = synthesized(
+            "corners",
+            "{\"schematic\":\"divider\",\"param\":\"rval\",\"values\":[\"1k\"],\
+             \"measure\":\"out\",\"pnoisePeriod\":0.001,\"pnoiseHarmonics\":3.0,\
+             \"pnoiseFreq\":10000,\"pnoiseInputSource\":\"V1\",\
+             \"pnoiseConversionSideband\":-2.0,\"pnoiseSteps\":17.0}",
+        );
+        assert_eq!(number(arguments.get("pnoiseHarmonics")), "3");
+        assert_eq!(number(arguments.get("pnoiseConversionSideband")), "-2");
+        assert_eq!(number(arguments.get("pnoiseSteps")), "17");
+
+        let arguments = synthesized(
+            "montecarlo",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42.0,\
+             \"samples\":2.0,\"variations\":[{\"parameter\":\"rval\",\
+             \"uniform\":{\"low\":1000,\"high\":3000}}]}",
+        );
+        assert_eq!(number(arguments.get("seed")), "42");
+        assert_eq!(number(arguments.get("samples")), "2");
+    }
+
+    /// Unknown nested fields are refused in the direct parsers'
+    /// contexts, never dropped; an unknown field in either
+    /// distribution of a both-distributions entry is refused too
+    /// (the store's open-time validation pre-empts the both case in
+    /// integrated flows, so no new both-selection behavior is added).
+    #[test]
+    fn nested_unknown_fields_refused_in_direct_contexts() {
+        let reason = synthesis_error(
+            "montecarlo",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+             \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\
+             \"high\":3000},\"bogus\":1}]}",
+        );
+        assert_eq!(reason, "variation 0: unsupported field 'bogus'");
+
+        let reason = synthesis_error(
+            "montecarlo",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+             \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\
+             \"high\":3000,\"bogus\":1}}]}",
+        );
+        assert_eq!(reason, "variation 0.uniform: unsupported field 'bogus'");
+
+        let reason = synthesis_error(
+            "montecarlo",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+             \"variations\":[{\"parameter\":\"rval\",\"normal\":{\"mean\":1000,\
+             \"stddev\":100,\"bogus\":1}}]}",
+        );
+        assert_eq!(reason, "variation 0.normal: unsupported field 'bogus'");
+
+        let reason = synthesis_error(
+            "montecarlo",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+             \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000},\
+             \"normal\":{\"mean\":1000,\"stddev\":100,\"bogus\":1}}]}",
+        );
+        assert_eq!(reason, "variation 0.normal: unsupported field 'bogus'");
+
+        let reason = synthesis_error(
+            "yield",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+             \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+             \"spec\":{\"low\":0.25,\"high\":0.5,\"bogus\":1}}",
+        );
+        assert_eq!(reason, "spec: unsupported field 'bogus'");
+
+        let reason = synthesis_error(
+            "optimize",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\
+             \"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":3000,\"bogus\":1}]}",
+        );
+        assert_eq!(reason, "parameter 0: unsupported field 'bogus'");
+    }
 }

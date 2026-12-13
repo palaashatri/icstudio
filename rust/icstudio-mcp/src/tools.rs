@@ -1400,6 +1400,213 @@ impl McpServer {
                  for pnoise analysis",
             );
         }
+        // Every other analysis-specific field is stray-guarded the
+        // same way: the fields each analysis arm below reads are
+        // `dc`'s `source`/`start`/`stop`/`step`, `tran`'s `stopTime`
+        // (plus `timeStep` with `pss`/`pss-auto`), and the shared
+        // `startFrequency`/`stopFrequency`/`points` of `ac`, `pac`,
+        // `pxf`, `pnoise`, and `noise`, `outputNode` of `noise` and
+        // `pnoise`, `inputSource` of `pac`, `pnoise`, and `noise`,
+        // and `pxf`'s `inputSources`. Present with any other known
+        // analysis, each is refused by name here (before the
+        // `-32003`), never silently ignored. An unknown analysis
+        // name falls through to the unsupported-analysis refusal.
+        if analysis.as_str() != "dc"
+            && matches!(
+                analysis.as_str(),
+                "op" | "tran"
+                    | "pss"
+                    | "pss-auto"
+                    | "hb"
+                    | "pac"
+                    | "pxf"
+                    | "pnoise"
+                    | "ac"
+                    | "noise"
+            )
+            && arguments.get("source").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'source': 'source' is only supported for dc analysis",
+            );
+        }
+        if analysis.as_str() != "dc"
+            && matches!(
+                analysis.as_str(),
+                "op" | "tran"
+                    | "pss"
+                    | "pss-auto"
+                    | "hb"
+                    | "pac"
+                    | "pxf"
+                    | "pnoise"
+                    | "ac"
+                    | "noise"
+            )
+            && arguments.get("start").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'start': 'start' is only supported for dc analysis",
+            );
+        }
+        if analysis.as_str() != "dc"
+            && matches!(
+                analysis.as_str(),
+                "op" | "tran"
+                    | "pss"
+                    | "pss-auto"
+                    | "hb"
+                    | "pac"
+                    | "pxf"
+                    | "pnoise"
+                    | "ac"
+                    | "noise"
+            )
+            && arguments.get("stop").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'stop': 'stop' is only supported for dc analysis",
+            );
+        }
+        if analysis.as_str() != "dc"
+            && matches!(
+                analysis.as_str(),
+                "op" | "tran"
+                    | "pss"
+                    | "pss-auto"
+                    | "hb"
+                    | "pac"
+                    | "pxf"
+                    | "pnoise"
+                    | "ac"
+                    | "noise"
+            )
+            && arguments.get("step").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'step': 'step' is only supported for dc analysis",
+            );
+        }
+        if !matches!(analysis.as_str(), "tran" | "pss" | "pss-auto")
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "hb" | "pac" | "pxf" | "pnoise" | "ac" | "noise"
+            )
+            && arguments.get("timeStep").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'timeStep': 'timeStep' is only supported for tran, pss, and pss-auto analysis",
+            );
+        }
+        if analysis.as_str() != "tran"
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "pss" | "pss-auto" | "hb" | "pac" | "pxf" | "pnoise" | "ac" | "noise"
+            )
+            && arguments.get("stopTime").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'stopTime': 'stopTime' is only supported for tran analysis",
+            );
+        }
+        if !matches!(analysis.as_str(), "ac" | "pac" | "pxf" | "pnoise" | "noise")
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb"
+            )
+            && arguments.get("startFrequency").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'startFrequency': 'startFrequency' is only supported for ac, pac, pxf, pnoise, and noise analysis",
+            );
+        }
+        if !matches!(analysis.as_str(), "ac" | "pac" | "pxf" | "pnoise" | "noise")
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb"
+            )
+            && arguments.get("stopFrequency").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'stopFrequency': 'stopFrequency' is only supported for ac, pac, pxf, pnoise, and noise analysis",
+            );
+        }
+        if !matches!(analysis.as_str(), "ac" | "pac" | "pxf" | "pnoise" | "noise")
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb"
+            )
+            && arguments.get("points").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'points': 'points' is only supported for ac, pac, pxf, pnoise, and noise analysis",
+            );
+        }
+        if !matches!(analysis.as_str(), "noise" | "pnoise")
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb" | "pac" | "pxf" | "ac"
+            )
+            && arguments.get("outputNode").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'outputNode': 'outputNode' is only supported for noise and pnoise analysis",
+            );
+        }
+        if !matches!(analysis.as_str(), "pac" | "pnoise" | "noise")
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc" | "tran" | "pss" | "pss-auto" | "hb" | "pxf" | "ac"
+            )
+            && arguments.get("inputSource").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'inputSource': 'inputSource' is only supported for pac, pnoise, and noise analysis",
+            );
+        }
+        if analysis.as_str() != "pxf"
+            && matches!(
+                analysis.as_str(),
+                "op" | "dc"
+                    | "tran"
+                    | "pss"
+                    | "pss-auto"
+                    | "hb"
+                    | "pac"
+                    | "pnoise"
+                    | "ac"
+                    | "noise"
+            )
+            && arguments.get("inputSources").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'inputSources': 'inputSources' is only supported for pxf analysis",
+            );
+        }
         let package_name = match optional_string(arguments, "package") {
             Ok(Some(package)) => package,
             Ok(None) => "sky130_style".to_string(),
@@ -7032,6 +7239,69 @@ pub(crate) fn tool_arguments(params: &Members) -> Result<JsonValue, String> {
         },
         None => Ok(JsonValue::Object(Default::default())),
     }
+}
+
+/// Rejects unknown top-level `arguments` keys for the called tool,
+/// generically from that tool's advertised `inputSchema` in
+/// `tools/list`: the allowed keys are the schema's `properties`
+/// (an empty `properties:{}` schema therefore rejects every key),
+/// unless the schema allows free-form top-level keys
+/// (`additionalProperties:true`, or a schema-valued
+/// `additionalProperties`, neither of which any current tool
+/// declares). The refusal mirrors [`reject_unknown_fields`]
+/// (`{tool}: unsupported field '{key}'`, reported `-32602` by the
+/// caller). A tool absent from `tools/list` is left to the
+/// dispatch's unknown-tool refusal.
+pub(crate) fn reject_unknown_top_level_arguments(
+    tool: &str,
+    arguments: &JsonValue,
+) -> Result<(), String> {
+    let Some((allowed, allow_additional)) = top_level_tool_schemas().get(tool) else {
+        return Ok(());
+    };
+    if *allow_additional {
+        return Ok(());
+    }
+    let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    reject_unknown_fields(arguments, &allowed_refs, tool)
+}
+
+/// The per-tool top-level argument schemas parsed once from the
+/// advertised `tools/list` document: tool name to (its
+/// `inputSchema.properties` keys, whether the schema allows
+/// additional top-level keys).
+fn top_level_tool_schemas() -> &'static BTreeMap<String, (Vec<String>, bool)> {
+    static SCHEMAS: std::sync::OnceLock<BTreeMap<String, (Vec<String>, bool)>> =
+        std::sync::OnceLock::new();
+    SCHEMAS.get_or_init(|| {
+        let mut schemas: BTreeMap<String, (Vec<String>, bool)> = BTreeMap::new();
+        let Ok(parsed) = parse(crate::TOOLS) else {
+            return schemas;
+        };
+        let Some(tools) = parsed.get("tools").and_then(JsonValue::as_array) else {
+            return schemas;
+        };
+        for entry in tools {
+            let Some(name) = entry.get("name").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let Some(schema) = entry.get("inputSchema") else {
+                continue;
+            };
+            let allowed = match schema.get("properties") {
+                Some(JsonValue::Object(properties)) => {
+                    properties.iter().map(|(key, _)| key.to_string()).collect()
+                }
+                _ => Vec::new(),
+            };
+            let allow_additional = matches!(
+                schema.get("additionalProperties"),
+                Some(JsonValue::Bool(true) | JsonValue::Object(_))
+            );
+            schemas.insert(name.to_string(), (allowed, allow_additional));
+        }
+        schemas
+    })
 }
 
 pub(crate) fn required_string(object: &JsonValue, key: &str) -> Result<String, String> {

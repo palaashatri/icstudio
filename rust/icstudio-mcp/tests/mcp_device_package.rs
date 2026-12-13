@@ -597,7 +597,9 @@ fn experiment_run_saved_device_package_synthesis_validates_and_refuses_unpaired(
         &server,
         &[tool_call(1, "experiment.run", "{\"name\":\"unpaired\"}")],
     );
-    assert_eq!(error_code(&responses[0]), -32001, "{:?}", responses[0]);
+    // An unpaired stored spec is an invalid user spec (`-32602`, like
+    // the direct `experiment.corners` refusal of the same pair).
+    assert_eq!(error_code(&responses[0]), -32602, "{:?}", responses[0]);
     let message = error_message(&responses[0]);
     assert!(
         message.contains(

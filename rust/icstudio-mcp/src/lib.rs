@@ -724,6 +724,13 @@ impl McpServer {
             Ok(value) => value,
             Err(message) => return error_response(id, -32602, &message),
         };
+        let arguments = match tools::tool_arguments(params) {
+            Ok(arguments) => arguments,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = tools::reject_unknown_top_level_arguments(&name, &arguments) {
+            return error_response(id, -32602, &message);
+        }
         match name.as_str() {
             "capability.report" => self.capability_tool(id),
             "project.inspect" => self.project_inspect_tool(id),
