@@ -3556,6 +3556,11 @@ fn parse_experiment_pss_measure(
 /// [`ExperimentPssMeasure::Pac`] fields in descriptor order.
 type PacMeasureGroup = (f64, usize, String, f64, f64, usize);
 
+/// The PXF measure group as the descriptor append carries it:
+/// `(period, harmonics, input_sources, start, stop, points)` -- the
+/// [`ExperimentPssMeasure::Pxf`] fields in descriptor order.
+type PxfMeasureGroup = (f64, usize, Vec<String>, f64, f64, usize);
+
 #[derive(Debug, Clone, PartialEq)]
 enum ExperimentPssMeasure {
     /// Driven PSS: the typed pair is the given period and fixed step.
@@ -3707,6 +3712,62 @@ enum ExperimentPssMeasure {
         /// Input-frequency point count (1..=64; `pacPoints`).
         points: usize,
     },
+    /// Periodic transfer-function (PXF) analysis: the FIRST probe's
+    /// `k = 0` sideband magnitude at the measure node at the first
+    /// input frequency (`start`), in the first probe's unit (`V` for
+    /// a voltage-source first probe, `V/A` for a current-source
+    /// first probe) through
+    /// [`icstudio_spice::pxf_first_k0_node_magnitude`] (see
+    /// [`measure_op_with_overrides_persisted`]). The helper's landed
+    /// definition (read from `icstudio-spice` `simulate.rs`): a PXF
+    /// summary's sweep preview is the FIRST probe's (list order)
+    /// `k = 0` sideband magnitudes over the log-spaced
+    /// input-frequency axis, and the helper returns the first
+    /// sample's magnitude (`SignalSummary::first`, provably the
+    /// `start` frequency sample -- the preview always includes
+    /// index 0) -- never an interpolation, never another probe's
+    /// column, never another sideband, and with no multi-point
+    /// refusal (the preview is multi-point by design; the first
+    /// sample is defined at every point count). The run is the
+    /// multi-point [`icstudio_spice::Analysis::Pxf`] sweep over
+    /// `start..=stop` at `points` log-spaced frequencies about the
+    /// HB steady state at `period`, driving EACH typed probe in
+    /// turn (the `Analysis::Pxf` arm of [`Self::analysis`]; the
+    /// measure stage resolves every typed `input_sources` entry to
+    /// its bound element name per evaluation, the PAC/DC measure
+    /// precedent -- there is no default probe, so the list is never
+    /// empty here). The graded TOTAL work cap, the probe-count and
+    /// duplicate-probe refusals, and the DC-crossing rejection are
+    /// core constraints (`PxfOptions::validate`, needing the circuit
+    /// unknown count / probe list / sideband frequencies): the
+    /// duplicate/count/DC-crossing/work-cap refusals are NOT
+    /// pre-checked by the PXF measure parser (the GUI parses the
+    /// list shape only, the chip-parser precedent) and surface at
+    /// run time as named errors through each arm's usual failure
+    /// routing (see [`parse_experiment_pxf_measure`]); on the save
+    /// path the store validator mirrors the pure-value rules
+    /// (duplicates/count/DC-crossing included) and refuses the save
+    /// by name before anything is stored.
+    Pxf {
+        /// LO period in seconds (finite positive; `pxfPeriod`).
+        period: f64,
+        /// Retained sidebands each way (1..=10; `pxfHarmonics`).
+        harmonics: usize,
+        /// Independent input source names (schematic instance or
+        /// bound names; at least one, graded by the core at run
+        /// time; `pxfInputSources`).
+        input_sources: Vec<String>,
+        /// First input frequency in hertz (finite positive;
+        /// `pxfStartFrequency` -- the frequency the first-probe
+        /// `k = 0` value is read at).
+        start: f64,
+        /// Last input frequency in hertz (finite positive, at least
+        /// `start`; `pxfStopFrequency`).
+        stop: f64,
+        /// Input-frequency point count per probe (positive integer;
+        /// the core cap 64 applies at run time; `pxfPoints`).
+        points: usize,
+    },
 }
 
 impl ExperimentPssMeasure {
@@ -3721,7 +3782,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
-            | ExperimentPssMeasure::Pac { .. } => None,
+            | ExperimentPssMeasure::Pac { .. }
+            | ExperimentPssMeasure::Pxf { .. } => None,
         }
     }
 
@@ -3738,7 +3800,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
-            | ExperimentPssMeasure::Pac { .. } => None,
+            | ExperimentPssMeasure::Pac { .. }
+            | ExperimentPssMeasure::Pxf { .. } => None,
         }
     }
 
@@ -3753,7 +3816,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
-            | ExperimentPssMeasure::Pac { .. } => None,
+            | ExperimentPssMeasure::Pac { .. }
+            | ExperimentPssMeasure::Pxf { .. } => None,
         }
     }
 
@@ -3773,7 +3837,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
-            | ExperimentPssMeasure::Pac { .. } => None,
+            | ExperimentPssMeasure::Pac { .. }
+            | ExperimentPssMeasure::Pxf { .. } => None,
         }
     }
 
@@ -3788,7 +3853,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Ac { .. }
             | ExperimentPssMeasure::Noise { .. }
-            | ExperimentPssMeasure::Pac { .. } => None,
+            | ExperimentPssMeasure::Pac { .. }
+            | ExperimentPssMeasure::Pxf { .. } => None,
         }
     }
 
@@ -3803,7 +3869,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Noise { .. }
-            | ExperimentPssMeasure::Pac { .. } => None,
+            | ExperimentPssMeasure::Pac { .. }
+            | ExperimentPssMeasure::Pxf { .. } => None,
         }
     }
 
@@ -3819,7 +3886,8 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
-            | ExperimentPssMeasure::Pac { .. } => None,
+            | ExperimentPssMeasure::Pac { .. }
+            | ExperimentPssMeasure::Pxf { .. } => None,
         }
     }
 
@@ -3852,7 +3920,44 @@ impl ExperimentPssMeasure {
             | ExperimentPssMeasure::Dc { .. }
             | ExperimentPssMeasure::Tran { .. }
             | ExperimentPssMeasure::Ac { .. }
-            | ExperimentPssMeasure::Noise { .. } => None,
+            | ExperimentPssMeasure::Noise { .. }
+            | ExperimentPssMeasure::Pxf { .. } => None,
+        }
+    }
+
+    /// The PXF `(period, harmonics, input_sources, start, stop,
+    /// points)` group, or `None` under any
+    /// PSS/HB/DC/tran/AC/noise/PAC mode (whose descriptor/store keys
+    /// are its pair/quad/frequency/group). The `input_sources` half
+    /// is the caller-typed (trimmed) names exactly as the
+    /// descriptor/store carry them (at least one entry; the core
+    /// grades duplicates/count at run time, the store validator at
+    /// save time).
+    fn pxf_group(&self) -> Option<PxfMeasureGroup> {
+        match self {
+            ExperimentPssMeasure::Pxf {
+                period,
+                harmonics,
+                input_sources,
+                start,
+                stop,
+                points,
+            } => Some((
+                *period,
+                *harmonics,
+                input_sources.clone(),
+                *start,
+                *stop,
+                *points,
+            )),
+            ExperimentPssMeasure::Driven { .. }
+            | ExperimentPssMeasure::Autonomous { .. }
+            | ExperimentPssMeasure::Hb { .. }
+            | ExperimentPssMeasure::Dc { .. }
+            | ExperimentPssMeasure::Tran { .. }
+            | ExperimentPssMeasure::Ac { .. }
+            | ExperimentPssMeasure::Noise { .. }
+            | ExperimentPssMeasure::Pac { .. } => None,
         }
     }
 
@@ -3924,6 +4029,25 @@ impl ExperimentPssMeasure {
                 period: *period,
                 harmonics: *harmonics,
                 input_source: input_source.clone(),
+                start_frequency: *start,
+                stop_frequency: *stop,
+                points: *points,
+            },
+            // Each typed probe passes verbatim here; the measure
+            // stage resolves every name to its bound element name
+            // per evaluation (see
+            // `measure_op_with_overrides_persisted`).
+            ExperimentPssMeasure::Pxf {
+                period,
+                harmonics,
+                input_sources,
+                start,
+                stop,
+                points,
+            } => icstudio_spice::Analysis::Pxf {
+                period: *period,
+                harmonics: *harmonics,
+                input_sources: input_sources.clone(),
                 start_frequency: *start,
                 stop_frequency: *stop,
                 points: *points,
@@ -4485,6 +4609,73 @@ fn parse_experiment_pac_measure(
         ));
     }
     Ok(Some((period, harmonics, input_source, start, stop, points)))
+}
+
+/// Parses the shared Simulate PXF fields for one experiment-arm run,
+/// when the PXF measure toggle (`inspector-experiment-pxf-toggle`,
+/// session-only form state) is on: the period through
+/// [`parse_simulate_pss_period`] (the shared PSS period parser,
+/// reused verbatim -- period parsed first, so a blank period under
+/// PXF names the period error, exactly as under the Simulate PXF
+/// chip), the harmonics through [`parse_simulate_hb_harmonics`]
+/// (integer 1..=10), and the shared AC sweep fields plus the PXF
+/// input-sources field through [`parse_simulate_pxf_sweep`] (the
+/// landed Simulate PXF chip parser, reused verbatim: start/stop
+/// finite positive hertz, points a positive integer, then the
+/// core-mirrored `stop >= start`; sources a strict comma-separated
+/// list -- a blank field or any entry empty after trimming,
+/// including a trailing comma, is that parser's named error) --
+/// in that field order. There is deliberately NO points-cap,
+/// duplicate-probe, probe-count, DC-crossing, or work-cap
+/// pre-check here (unlike the PAC measure parser's
+/// validator-mirrored points bound): those are core constraints
+/// (`PxfOptions::validate`, capped at 8 probes / 64 points, the
+/// graded TOTAL work cap, and the DC-crossing rejection -- needing
+/// the circuit unknown count, the probe list, and the sideband
+/// frequencies) and surface at run time as named errors from the
+/// core through each arm's usual failure routing (per-corner/sample
+/// slots, yield failed measures, optimize's stopped minimization,
+/// sensitivity's whole-action error), with nothing persisted for a
+/// failed evaluation. On the save path the same values are
+/// refused by name by the store validator (which mirrors the
+/// pure-value rules, duplicates/count/DC-crossing included)
+/// before anything is stored.
+///
+/// Toggle off is absent (`None`) and no PXF field text is parsed at
+/// all, so every arm takes its legacy (PSS/HB/DC/tran/AC/noise/PAC
+/// or operating-point) path byte-identically. Toggle on with a blank
+/// or invalid field is the named shared-parser error: the caller
+/// reports it in the inspector error slot (after temperature/
+/// supply/structural, at the PSS-choice parse site below),
+/// simulates and stores nothing, records no history line, and
+/// keeps the previous readout of that arm. The returned input
+/// sources are the caller's typed names, not yet the bound
+/// element names: the measure helper resolves each one per
+/// evaluation (see [`measure_op_with_overrides_persisted`]).
+fn parse_experiment_pxf_measure(
+    pxf_on: bool,
+    period_text: &str,
+    harmonics_text: &str,
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+    inputs_text: &str,
+) -> Result<Option<PxfMeasureGroup>, String> {
+    if !pxf_on {
+        return Ok(None);
+    }
+    let period = parse_simulate_pss_period(period_text)?;
+    let harmonics = parse_simulate_hb_harmonics(harmonics_text)?;
+    let (start, stop, points, input_sources) =
+        parse_simulate_pxf_sweep(start_text, stop_text, points_text, inputs_text)?;
+    Ok(Some((
+        period,
+        harmonics,
+        input_sources,
+        start,
+        stop,
+        points,
+    )))
 }
 
 /// Parses one AC sweep bound field of the Simulate AC chip
@@ -5178,29 +5369,15 @@ fn parse_experiment_pss_choice_with_noise(
 }
 
 /// Parses the shared Simulate fields for one experiment-arm run under
-/// ANY of the eight mutually exclusive measure toggles (the one parse
-/// site every runner and every kind's save builder shares, called
-/// after temperature/supply/structural in the existing per-arm order
-/// -- i.e. at, not before, the PSS-choice parse site): any of the
-/// driven/autonomous/HB/DC/tran/AC/noise toggles on delegates to
-/// [`parse_experiment_pss_choice_with_noise`] verbatim (its landed
-/// precedence autonomous > HB > driven > DC > tran > AC > noise --
-/// untouched); otherwise the PAC toggle on reuses
-/// [`parse_experiment_pac_measure`] verbatim (the shared Simulate
-/// PAC fields: period/harmonics, the shared AC sweep fields, and the
-/// PAC input-source field); all eight toggles off parses nothing at
-/// all (absent -- the legacy operating-point path byte-identically,
-/// and no PAC field is ever parsed). A programmatically multi-on
-/// state resolves in the documented order autonomous > HB > driven >
-/// DC > tran > AC > noise > PAC: PAC is placed LAST so the legacy
-/// seven-mode precedence is untouched, matching the eight toggles'
-/// mutual-exclusion construction (the panel itself can never produce
-/// a multi-on state, and PAC is unreachable beside any prior toggle
-/// from the UI). [`parse_experiment_pss_choice_with_noise`] is kept
-/// delegating to this wrapper with the PAC toggle off, so its landed
-/// callers and tests keep their exact behaviour (every runner and
-/// save builder now calls this wrapper).
+/// ANY of the eight mutually exclusive measure toggles (the legacy
+/// eight-mode entry, kept delegating to
+/// [`parse_experiment_pss_choice_with_pxf`] with the PXF toggle off
+/// and an empty PXF inputs text, so its landed callers and tests
+/// keep their exact behaviour -- precedence autonomous > HB >
+/// driven > DC > tran > AC > noise > PAC, PAC last; every runner
+/// and save builder now calls the nine-mode wrapper).
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // legacy eight-mode entry kept delegating (see docs)
 fn parse_experiment_pss_choice_with_pac(
     driven_on: bool,
     auto_on: bool,
@@ -5226,6 +5403,86 @@ fn parse_experiment_pss_choice_with_pac(
     pac_points_text: &str,
     pac_input_source_text: &str,
 ) -> Result<Option<ExperimentPssMeasure>, String> {
+    parse_experiment_pss_choice_with_pxf(
+        driven_on,
+        auto_on,
+        hb_on,
+        dc_on,
+        tran_on,
+        ac_on,
+        noise_on,
+        pac_on,
+        false,
+        period_text,
+        time_step_text,
+        hb_harmonics_text,
+        dc_source_text,
+        dc_start_text,
+        dc_stop_text,
+        dc_step_text,
+        tran_stop_text,
+        tran_step_text,
+        ac_freq_text,
+        noise_freq_text,
+        pac_start_text,
+        pac_stop_text,
+        pac_points_text,
+        pac_input_source_text,
+        "",
+    )
+}
+
+/// Parses the shared Simulate fields for one experiment-arm run under
+/// ANY of the nine mutually exclusive measure toggles (the one parse
+/// site every runner and every kind's save builder shares, called
+/// after temperature/supply/structural in the existing per-arm order
+/// -- i.e. at, not before, the PSS-choice parse site): any of the
+/// driven/autonomous/HB/DC/tran/AC/noise/PAC toggles on delegates to
+/// [`parse_experiment_pss_choice_with_ac`] plus the noise and PAC
+/// arms verbatim (their landed precedence autonomous > HB > driven >
+/// DC > tran > AC > noise > PAC -- untouched); otherwise the PXF
+/// toggle on reuses [`parse_experiment_pxf_measure`] verbatim (the
+/// shared Simulate PXF fields: period/harmonics, the shared AC
+/// sweep fields, and the PXF input-sources field); all nine toggles
+/// off parses nothing at all (absent -- the legacy operating-point
+/// path byte-identically, and no PXF field is ever parsed). A
+/// programmatically multi-on state resolves in the documented order
+/// autonomous > HB > driven > DC > tran > AC > noise > PAC > PXF:
+/// PXF is placed LAST so the legacy eight-mode precedence is
+/// untouched, matching the nine toggles' mutual-exclusion
+/// construction (the panel itself can never produce a multi-on
+/// state, and PXF is unreachable beside any prior toggle from the
+/// UI). [`parse_experiment_pss_choice_with_pac`] is kept delegating
+/// to this wrapper with the PXF toggle off, so its landed callers
+/// and tests keep their exact behaviour.
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pss_choice_with_pxf(
+    driven_on: bool,
+    auto_on: bool,
+    hb_on: bool,
+    dc_on: bool,
+    tran_on: bool,
+    ac_on: bool,
+    noise_on: bool,
+    pac_on: bool,
+    pxf_on: bool,
+    period_text: &str,
+    time_step_text: &str,
+    hb_harmonics_text: &str,
+    dc_source_text: &str,
+    dc_start_text: &str,
+    dc_stop_text: &str,
+    dc_step_text: &str,
+    tran_stop_text: &str,
+    tran_step_text: &str,
+    ac_freq_text: &str,
+    noise_freq_text: &str,
+    pac_start_text: &str,
+    pac_stop_text: &str,
+    pac_points_text: &str,
+    pac_input_source_text: &str,
+    pxf_input_sources_text: &str,
+) -> Result<Option<ExperimentPssMeasure>, String> {
     if let Some(measure) = parse_experiment_pss_choice_with_ac(
         driven_on,
         auto_on,
@@ -5249,7 +5506,7 @@ fn parse_experiment_pss_choice_with_pac(
     if let Some(freq) = parse_experiment_noise_measure(noise_on, noise_freq_text)? {
         return Ok(Some(ExperimentPssMeasure::Noise { freq }));
     }
-    Ok(parse_experiment_pac_measure(
+    if let Some(pac) = parse_experiment_pac_measure(
         pac_on,
         period_text,
         hb_harmonics_text,
@@ -5257,17 +5514,36 @@ fn parse_experiment_pss_choice_with_pac(
         pac_stop_text,
         pac_points_text,
         pac_input_source_text,
-    )?
-    .map(
-        |(period, harmonics, input_source, start, stop, points)| ExperimentPssMeasure::Pac {
+    )? {
+        let (period, harmonics, input_source, start, stop, points) = pac;
+        return Ok(Some(ExperimentPssMeasure::Pac {
             period,
             harmonics,
             input_source,
             start,
             stop,
             points,
-        },
-    ))
+        }));
+    }
+    Ok(parse_experiment_pxf_measure(
+        pxf_on,
+        period_text,
+        hb_harmonics_text,
+        pac_start_text,
+        pac_stop_text,
+        pac_points_text,
+        pxf_input_sources_text,
+    )?
+    .map(|(period, harmonics, input_sources, start, stop, points)| {
+        ExperimentPssMeasure::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start,
+            stop,
+            points,
+        }
+    }))
 }
 
 /// Appends the presence-keyed `"pssPeriod"`/`"pssTimeStep"` members
@@ -5571,6 +5847,58 @@ fn append_pac_to_descriptor(legacy: String, pac: Option<PacMeasureGroup>) -> Str
             format!(
                 "{body},\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{input},\
                  \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}}}",
+                experiment_history_number(period),
+                experiment_history_number(start),
+                experiment_history_number(stop)
+            )
+        }
+    }
+}
+
+/// Appends the presence-keyed PXF members (`pxfPeriod`, `pxfHarmonics`,
+/// `pxfInputSources` (an array of the typed probe names, no spaces,
+/// typed verbatim), `pxfStartFrequency`, `pxfStopFrequency`,
+/// `pxfPoints`) to any experiment arm's history descriptor, LAST --
+/// after the PAC members when [`append_pac_to_descriptor`] added
+/// them, otherwise after the noise `noiseFreq` member, the AC
+/// frequency, the tran pair, the DC quad, the HB pair, the
+/// autonomous/driven PSS pair, the supply members, or the legacy
+/// final member -- and only when the PXF measure toggle was on (the
+/// group is present). A toggle-off run (`None`) returns `legacy`
+/// byte-identically, so every pre-PXF descriptor and `inputHash` on
+/// every arm is unchanged. A sibling of [`append_pac_to_descriptor`],
+/// applied after it at every experiment runner's history site; the
+/// nine measure toggles are mutually exclusive, so at most one of
+/// the nine appends extends a descriptor. The numbers are spelled
+/// by [`experiment_history_number`] and the counts as bare integers,
+/// matching the CLI/MCP descriptor for the same group on every arm;
+/// each `pxfInputSources` entry is spelled by
+/// [`experiment_json_string`] (the supply/DC descriptor escape
+/// precedent) and joined with `,` (no spaces), in typed order --
+/// list order folds into the hash because the first probe defines
+/// the measure value. Replay note: experiment history entries gain
+/// NO argv tokens for PXF -- a recorded setup replays through the
+/// saved spec, whose saved-spec synthesis (CLI/MCP) carries the PXF
+/// keys (the `simulate pxf` argv surface is the single-run Simulate
+/// surface's, unchanged).
+fn append_pxf_to_descriptor(legacy: String, pxf: Option<PxfMeasureGroup>) -> String {
+    match pxf {
+        None => legacy,
+        Some((period, harmonics, input_sources, start, stop, points)) => {
+            // The shared builders always end with the closing brace of
+            // their one compact object; append the PXF members after
+            // the last member (the pac group when present), before
+            // that brace.
+            let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+            let sources = input_sources
+                .iter()
+                .map(|source| experiment_json_string(source))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{body},\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
+                 \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
+                 \"pxfStopFrequency\":{},\"pxfPoints\":{points}}}",
                 experiment_history_number(period),
                 experiment_history_number(start),
                 experiment_history_number(stop)
@@ -9161,13 +9489,26 @@ fn measure_op_with_overrides(
 /// PAC summary's `k = 0` preview, defined at every point count --
 /// whose named errors surface verbatim and route exactly as the
 /// PSS branch's do, as do the core PAC work-cap and DC-crossing
-/// rejections from the run itself. `None`
-/// (all eight toggles off, the default) keeps the historical
+/// rejections from the run itself. `Some(Pxf)` runs probe and
+/// persisted re-run alike as a multi-point
+/// [`icstudio_spice::Analysis::Pxf`] sweep (the same wrapper call,
+/// temperature/supply/package composition unchanged; EACH typed
+/// input source resolves to its bound element name per evaluation,
+/// the PAC/DC measure precedent) and reads the FIRST probe's
+/// `k = 0` sideband magnitude at the measure node at the first
+/// input frequency through
+/// [`icstudio_spice::pxf_first_k0_node_magnitude`] -- the helper's
+/// landed definition: the first-probe first-frequency sample of
+/// the PXF summary's `k = 0` preview, defined at every point
+/// count -- whose named errors surface verbatim and route exactly
+/// as the PSS branch's do, as do the core PXF duplicate/count/
+/// work-cap/DC-crossing rejections from the run itself. `None`
+/// (all nine toggles off, the default) keeps the historical
 /// [`icstudio_spice::Analysis::Op`] run and node-voltage extraction
 /// byte-identically. A persisted PSS run's manifest analysis is
 /// `pss` (driven) or `pss-auto` (autonomous), an HB run's is `hb`,
 /// a tran run's is `tran`, an AC run's is `ac`, a noise run's is
-/// `noise`, and a PAC run's is `pac`;
+/// `noise`, a PAC run's is `pac`, and a PXF run's is `pxf`;
 /// each run id folds the analysis line, through the same entry point
 /// with `persist=true`.
 #[allow(clippy::too_many_arguments)]
@@ -9312,6 +9653,44 @@ fn measure_op_with_overrides_persisted(
                 points: *points,
             }
         }
+        Some(ExperimentPssMeasure::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start,
+            stop,
+            points,
+        }) => {
+            // Each caller-typed input source (a schematic instance
+            // name, or the bound name directly) resolves to the
+            // bound element name the spice PXF analysis matches on,
+            // against this evaluation's flattened session circuit --
+            // the PAC/DC source's rule, shared with the arms above
+            // (the supply resolver: an exact flattened name wins,
+            // otherwise the unique instance-path match). An
+            // unmatched name passes through verbatim so spice's
+            // named unknown-source refusal surfaces as this
+            // evaluation's error; duplicates pass through verbatim
+            // too (the resolver is per-name, list order preserved)
+            // so the core duplicate-probe refusal surfaces at run
+            // time. The list is never empty here (the strict list
+            // parser guarantees at least one entry).
+            let mut bound_sources = Vec::with_capacity(input_sources.len());
+            for input_source in input_sources {
+                bound_sources.push(resolve_simulate_corners_supply_source(
+                    top_circuit,
+                    input_source,
+                )?);
+            }
+            icstudio_spice::Analysis::Pxf {
+                period: *period,
+                harmonics: *harmonics,
+                input_sources: bound_sources,
+                start_frequency: *start,
+                stop_frequency: *stop,
+                points: *points,
+            }
+        }
         Some(mode) => mode.analysis(),
         None => icstudio_spice::Analysis::Op,
     };
@@ -9392,6 +9771,18 @@ fn measure_op_with_overrides_persisted(
             // `run_op` above -- surface verbatim and route exactly
             // as the other modes' do.
             return icstudio_spice::pac_k0_node_magnitude(&run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        if matches!(pss, Some(ExperimentPssMeasure::Pxf { .. })) {
+            // The FIRST probe's `k = 0` sideband magnitude at the
+            // first input frequency (`pxfStartFrequency`) through
+            // the landed spice helper (see the `Pxf` variant docs):
+            // its named errors -- and the core PXF
+            // duplicate/count/work-cap/DC-crossing rejections from
+            // the run itself, which arrive through `run_op` above --
+            // surface verbatim and route exactly as the other
+            // modes' do.
+            return icstudio_spice::pxf_first_k0_node_magnitude(&run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
         if pss.is_some() {
@@ -12818,11 +13209,12 @@ struct SchematicForm {
     simulate_noise_freq: Entity<InputState>,
     /// Run-only AC sweep start in hertz
     /// (`inspector-simulate-ac-start-input`): rendered under the
-    /// Simulate `Ac`/`Pac` chips and while the experiment PAC
-    /// measure toggle ([`Self::experiment_pac_measure`]) is on
-    /// (one shared field set), parsed by the Simulate button only
-    /// under a chip and by experiment-arm runs only under the PAC
-    /// toggle (when neither is on no runner parses this field at
+    /// Simulate `Ac`/`Pac`/`Pxf` chips and while the experiment PAC
+    /// or PXF measure toggle ([`Self::experiment_pac_measure`] /
+    /// [`Self::experiment_pxf_measure`]) is on (one shared field
+    /// set), parsed by the Simulate button only under a chip and
+    /// by experiment-arm runs only under a toggle (when neither is
+    /// on no runner parses this field at
     /// all), never applied to the schematic -- the single-frequency
     /// AC experiment field ([`Self::simulate_ac_freq`]) is a
     /// separate home with separate semantics. Prefilled blank
@@ -12886,13 +13278,15 @@ struct SchematicForm {
     simulate_pac_input_source: Entity<InputState>,
     /// Run-only PXF input sources
     /// (`inspector-simulate-pxf-input-sources-input`): rendered
-    /// only under the Simulate `Pxf` chip (beside the shared period
-    /// / harmonics / AC sweep fields), parsed by the Simulate
-    /// button only then, never applied to the schematic and never
-    /// read by any experiment arm (experiments gain NO PXF toggle
-    /// in this slice). Prefilled blank: a blank field is the named
-    /// blank-field error on Simulate under the chip, never a silent
-    /// default -- PXF has no default probe (see
+    /// while the PXF measure toggle ([`Self::experiment_pxf_measure`])
+    /// is on OR the Simulate `Pxf` chip is selected (beside the
+    /// shared period / harmonics / AC sweep fields -- one field set,
+    /// two surfaces, the PAC input-source precedent), parsed by the
+    /// Simulate button only under the chip and by every
+    /// experiment-arm run only under the toggle, never applied to
+    /// the schematic. Prefilled blank: a blank field is the named
+    /// blank-field error on either surface, never a silent default
+    /// -- PXF has no default probe (see
     /// [`parse_simulate_pxf_input_sources`]).
     simulate_pxf_input_sources: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
@@ -13094,6 +13488,39 @@ struct SchematicForm {
     /// an absent group leaves it untouched. Never persisted in the
     /// schematic or workspace file.
     experiment_pac_measure: bool,
+    /// Experiment PXF measure toggle
+    /// (`inspector-experiment-pxf-toggle`, label "PXF measure"):
+    /// session-only form state, off by default, and MUTUALLY
+    /// EXCLUSIVE with [`Self::experiment_pss_measure`],
+    /// [`Self::experiment_pss_auto_measure`],
+    /// [`Self::experiment_hb_measure`], [`Self::experiment_dc_measure`],
+    /// [`Self::experiment_tran_measure`],
+    /// [`Self::experiment_ac_measure`],
+    /// [`Self::experiment_noise_measure`], and
+    /// [`Self::experiment_pac_measure`] (enabling any of the nine
+    /// toggles clears the other eight -- see
+    /// [`Workbench::toggle_experiment_pxf_measure`]). When on, every
+    /// experiment-arm run (probe and persisted re-runs alike) parses
+    /// the shared Simulate PXF fields
+    /// ([`Self::simulate_pss_period`] /
+    /// [`Self::simulate_hb_harmonics`] / [`Self::simulate_ac_start`] /
+    /// [`Self::simulate_ac_stop`] / [`Self::simulate_ac_points`] /
+    /// [`Self::simulate_pxf_input_sources`]) and measures the first
+    /// probe's `k = 0` sideband magnitude at the measure node at the
+    /// first input frequency (through
+    /// [`icstudio_spice::pxf_first_k0_node_magnitude`]) instead of
+    /// the operating point (see [`parse_experiment_pxf_measure`]);
+    /// when off none of those fields is parsed by any experiment
+    /// runner at all and -- with all other measure toggles also off
+    /// -- every arm is byte-identical to its legacy operating-point
+    /// behaviour. A saved-experiment save of any kind stores the
+    /// PXF group (`pxfPeriod`/`pxfHarmonics`/`pxfInputSources`/
+    /// `pxfStartFrequency`/`pxfStopFrequency`/`pxfPoints`) iff this
+    /// toggle is on at save time (see [`experiment_save_spec`]), and
+    /// showing a spec that carries the group turns it on (see
+    /// [`LoadedExperimentProvenance`]); an absent group leaves it
+    /// untouched. Never persisted in the schematic or workspace file.
+    experiment_pxf_measure: bool,
     /// Shared saved-experiment name, read by every Save button in the
     /// Simulation section (`inspector-simulate-experiment-name-input`,
     /// the one name field at the top of the experiment area): each
@@ -21237,6 +21664,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -21277,6 +21705,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -21318,6 +21747,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -21361,6 +21791,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -21405,6 +21836,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -21450,6 +21882,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -21497,6 +21930,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -21539,7 +21973,7 @@ impl Workbench {
             .and_then(|session| session.form.as_mut())
         {
             form.experiment_pac_measure = !form.experiment_pac_measure;
-            // Mutually exclusive with all seven other measure
+            // Mutually exclusive with all eight other measure
             // toggles (see `toggle_experiment_pss_measure`).
             if form.experiment_pac_measure {
                 form.experiment_pss_measure = false;
@@ -21549,6 +21983,64 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pxf_measure = false;
+            }
+        }
+    }
+
+    /// Toggles PXF measure mode for the experiment arms
+    /// (the "PXF measure" chip, `inspector-experiment-pxf-toggle`,
+    /// on its own micro-row below the AC/noise/PAC chips' -- see
+    /// [`experiment_pxf_measure_row`] for the measured 288 px fit).
+    /// Default off; session-only form state on
+    /// [`SchematicForm::experiment_pxf_measure`], and flipping it
+    /// simulates/stores nothing by itself. When on, every experiment
+    /// run parses the shared Simulate PXF fields (period/harmonics,
+    /// the shared AC sweep fields, and the PXF input-sources field)
+    /// and measures the FIRST probe's `k = 0` sideband magnitude at
+    /// the measure node at the first input frequency instead of the
+    /// operating point (see [`parse_experiment_pxf_measure`]); when
+    /// off none of those fields is parsed for PXF mode at all.
+    /// MUTUALLY EXCLUSIVE with all eight
+    /// PSS/HB/DC/tran/AC/noise/PAC toggles: turning PXF on clears
+    /// driven, autonomous, HB, DC, tran, AC, noise, and PAC (and
+    /// turning any of those on clears PXF -- see
+    /// [`Self::toggle_experiment_pss_measure`] /
+    /// [`Self::toggle_experiment_pss_auto_measure`] /
+    /// [`Self::toggle_experiment_hb_measure`] /
+    /// [`Self::toggle_experiment_dc_measure`] /
+    /// [`Self::toggle_experiment_tran_measure`] /
+    /// [`Self::toggle_experiment_ac_measure`] /
+    /// [`Self::toggle_experiment_noise_measure`] /
+    /// [`Self::toggle_experiment_pac_measure`]), so any multi-on
+    /// state is unreachable from the panel. Independent of every
+    /// Persist toggle and of the Simulate analysis chips (the
+    /// experiment arms ignore the analysis selection either way; the
+    /// toggles govern them directly). The core-only PXF
+    /// duplicate/count/work-cap/DC-crossing rejections are not
+    /// pre-checked by the fields: they surface at run time through
+    /// each arm's failure routing (see
+    /// [`parse_experiment_pxf_measure`]), while the store validator
+    /// refuses them by name on the save path.
+    fn toggle_experiment_pxf_measure(&mut self) {
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_pxf_measure = !form.experiment_pxf_measure;
+            // Mutually exclusive with all eight other measure
+            // toggles (see `toggle_experiment_pss_measure`).
+            if form.experiment_pxf_measure {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -23510,10 +24002,12 @@ impl Workbench {
             noise_freq_text,
             noise_measure,
             pac_measure,
+            pxf_measure,
             pac_start_text,
             pac_stop_text,
             pac_points_text,
             pac_input_source_text,
+            pxf_input_sources_text,
             persist,
             model_package,
             controls,
@@ -23553,10 +24047,12 @@ impl Workbench {
                 form.simulate_noise_freq.read(cx).value().to_string(),
                 form.experiment_noise_measure,
                 form.experiment_pac_measure,
+                form.experiment_pxf_measure,
                 form.simulate_ac_start.read(cx).value().to_string(),
                 form.simulate_ac_stop.read(cx).value().to_string(),
                 form.simulate_ac_points.read(cx).value().to_string(),
                 form.simulate_pac_input_source.read(cx).value().to_string(),
+                form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 canvas.simulation_corners_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -23673,7 +24169,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pac(
+        let pss = match parse_experiment_pss_choice_with_pxf(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -23682,6 +24178,7 @@ impl Workbench {
             ac_measure,
             noise_measure,
             pac_measure,
+            pxf_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -23697,6 +24194,7 @@ impl Workbench {
             &pac_stop_text,
             &pac_points_text,
             &pac_input_source_text,
+            &pxf_input_sources_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -23715,6 +24213,7 @@ impl Workbench {
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
+        let pss_pxf = pss.as_ref().and_then(ExperimentPssMeasure::pxf_group);
         match run_simulate_corners(
             &root,
             &name,
@@ -23759,44 +24258,49 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_pac_to_descriptor(
-                        append_noise_to_descriptor(
-                            append_ac_to_descriptor(
-                                append_tran_to_descriptor(
-                                    append_dc_to_descriptor(
-                                        append_hb_to_descriptor(
-                                            append_pss_auto_to_descriptor(
-                                                append_pss_to_descriptor(
-                                                    append_supply_to_descriptor(
-                                                        append_model_package_to_descriptor(
-                                                            simulate_corners_descriptor(
-                                                                &name,
-                                                                parameter,
-                                                                &values,
-                                                                measure,
-                                                                temperature.map(
-                                                                    |(celsius, _kelvin)| celsius,
+                    &append_pxf_to_descriptor(
+                        append_pac_to_descriptor(
+                            append_noise_to_descriptor(
+                                append_ac_to_descriptor(
+                                    append_tran_to_descriptor(
+                                        append_dc_to_descriptor(
+                                            append_hb_to_descriptor(
+                                                append_pss_auto_to_descriptor(
+                                                    append_pss_to_descriptor(
+                                                        append_supply_to_descriptor(
+                                                            append_model_package_to_descriptor(
+                                                                simulate_corners_descriptor(
+                                                                    &name,
+                                                                    parameter,
+                                                                    &values,
+                                                                    measure,
+                                                                    temperature.map(
+                                                                        |(celsius, _kelvin)| {
+                                                                            celsius
+                                                                        },
+                                                                    ),
                                                                 ),
+                                                                model_package,
                                                             ),
-                                                            model_package,
+                                                            supply.as_ref(),
                                                         ),
-                                                        supply.as_ref(),
+                                                        pss_driven,
                                                     ),
-                                                    pss_driven,
+                                                    pss_auto,
                                                 ),
-                                                pss_auto,
+                                                pss_hb,
                                             ),
-                                            pss_hb,
+                                            pss_dc,
                                         ),
-                                        pss_dc,
+                                        pss_tran,
                                     ),
-                                    pss_tran,
+                                    pss_ac,
                                 ),
-                                pss_ac,
+                                pss_noise,
                             ),
-                            pss_noise,
+                            pss_pac,
                         ),
-                        pss_pac,
+                        pss_pxf,
                     ),
                 );
                 // Auto-collect the successful persisted corners, in
@@ -24006,10 +24510,12 @@ impl Workbench {
             noise_freq_text,
             noise_measure,
             pac_measure,
+            pxf_measure,
             pac_start_text,
             pac_stop_text,
             pac_points_text,
             pac_input_source_text,
+            pxf_input_sources_text,
             persist,
             model_package,
             controls,
@@ -24052,10 +24558,12 @@ impl Workbench {
                 form.simulate_noise_freq.read(cx).value().to_string(),
                 form.experiment_noise_measure,
                 form.experiment_pac_measure,
+                form.experiment_pxf_measure,
                 form.simulate_ac_start.read(cx).value().to_string(),
                 form.simulate_ac_stop.read(cx).value().to_string(),
                 form.simulate_ac_points.read(cx).value().to_string(),
                 form.simulate_pac_input_source.read(cx).value().to_string(),
+                form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -24207,7 +24715,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pac(
+        let pss = match parse_experiment_pss_choice_with_pxf(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -24216,6 +24724,7 @@ impl Workbench {
             ac_measure,
             noise_measure,
             pac_measure,
+            pxf_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -24231,6 +24740,7 @@ impl Workbench {
             &pac_stop_text,
             &pac_points_text,
             &pac_input_source_text,
+            &pxf_input_sources_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -24252,6 +24762,7 @@ impl Workbench {
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
+        let pss_pxf = pss.as_ref().and_then(ExperimentPssMeasure::pxf_group);
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -24293,7 +24804,7 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_pac_to_descriptor(
+                    &append_pxf_to_descriptor(append_pac_to_descriptor(
                         append_noise_to_descriptor(
                         append_ac_to_descriptor(
                         append_tran_to_descriptor(
@@ -24335,7 +24846,10 @@ impl Workbench {
                             pss_noise,
                         ),
                         pss_pac,
+
                     ),
+                    pss_pxf,
+                ),
                 );
                 // Auto-collect the successful persisted samples, in
                 // draw order (see the corners arm): passive, and
@@ -24553,10 +25067,12 @@ impl Workbench {
             noise_freq_text,
             noise_measure,
             pac_measure,
+            pxf_measure,
             pac_start_text,
             pac_stop_text,
             pac_points_text,
             pac_input_source_text,
+            pxf_input_sources_text,
             persist,
             model_package,
             controls,
@@ -24601,10 +25117,12 @@ impl Workbench {
                 form.simulate_noise_freq.read(cx).value().to_string(),
                 form.experiment_noise_measure,
                 form.experiment_pac_measure,
+                form.experiment_pxf_measure,
                 form.simulate_ac_start.read(cx).value().to_string(),
                 form.simulate_ac_stop.read(cx).value().to_string(),
                 form.simulate_ac_points.read(cx).value().to_string(),
                 form.simulate_pac_input_source.read(cx).value().to_string(),
+                form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -24735,7 +25253,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pac(
+        let pss = match parse_experiment_pss_choice_with_pxf(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -24744,6 +25262,7 @@ impl Workbench {
             ac_measure,
             noise_measure,
             pac_measure,
+            pxf_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -24759,6 +25278,7 @@ impl Workbench {
             &pac_stop_text,
             &pac_points_text,
             &pac_input_source_text,
+            &pxf_input_sources_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -24775,6 +25295,7 @@ impl Workbench {
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
+        let pss_pxf = pss.as_ref().and_then(ExperimentPssMeasure::pxf_group);
         match run_simulate_yield(
             &root,
             &name,
@@ -24820,7 +25341,7 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &append_pac_to_descriptor(
+                    &append_pxf_to_descriptor(append_pac_to_descriptor(
                         append_noise_to_descriptor(
                         append_ac_to_descriptor(
                             append_tran_to_descriptor(
@@ -24864,7 +25385,10 @@ impl Workbench {
                             pss_noise,
                         ),
                         pss_pac,
+
                     ),
+                    pss_pxf,
+                ),
                 );
                 // Auto-collect the successful persisted samples, in
                 // draw order (see the corners arm): passive, and
@@ -25085,10 +25609,12 @@ impl Workbench {
             noise_freq_text,
             noise_measure,
             pac_measure,
+            pxf_measure,
             pac_start_text,
             pac_stop_text,
             pac_points_text,
             pac_input_source_text,
+            pxf_input_sources_text,
             persist,
             model_package,
             controls,
@@ -25132,10 +25658,12 @@ impl Workbench {
                 form.simulate_noise_freq.read(cx).value().to_string(),
                 form.experiment_noise_measure,
                 form.experiment_pac_measure,
+                form.experiment_pxf_measure,
                 form.simulate_ac_start.read(cx).value().to_string(),
                 form.simulate_ac_stop.read(cx).value().to_string(),
                 form.simulate_ac_points.read(cx).value().to_string(),
                 form.simulate_pac_input_source.read(cx).value().to_string(),
+                form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -25275,7 +25803,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pac(
+        let pss = match parse_experiment_pss_choice_with_pxf(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -25284,6 +25812,7 @@ impl Workbench {
             ac_measure,
             noise_measure,
             pac_measure,
+            pxf_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -25299,6 +25828,7 @@ impl Workbench {
             &pac_stop_text,
             &pac_points_text,
             &pac_input_source_text,
+            &pxf_input_sources_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -25315,6 +25845,7 @@ impl Workbench {
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
+        let pss_pxf = pss.as_ref().and_then(ExperimentPssMeasure::pxf_group);
         match run_simulate_optimize(
             &root,
             &name,
@@ -25361,7 +25892,7 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &append_pac_to_descriptor(
+                    &append_pxf_to_descriptor(append_pac_to_descriptor(
                         append_noise_to_descriptor(
                         append_ac_to_descriptor(
                             append_tran_to_descriptor(
@@ -25402,7 +25933,10 @@ impl Workbench {
                             pss_noise,
                         ),
                         pss_pac,
+
                     ),
+                    pss_pxf,
+                ),
                 );
                 // Auto-collect the persisted best point when the
                 // re-run succeeded (`persisted_run` non-null; see
@@ -25618,10 +26152,12 @@ impl Workbench {
             noise_freq_text,
             noise_measure,
             pac_measure,
+            pxf_measure,
             pac_start_text,
             pac_stop_text,
             pac_points_text,
             pac_input_source_text,
+            pxf_input_sources_text,
             persist,
             model_package,
             controls,
@@ -25663,10 +26199,12 @@ impl Workbench {
                 form.simulate_noise_freq.read(cx).value().to_string(),
                 form.experiment_noise_measure,
                 form.experiment_pac_measure,
+                form.experiment_pxf_measure,
                 form.simulate_ac_start.read(cx).value().to_string(),
                 form.simulate_ac_stop.read(cx).value().to_string(),
                 form.simulate_ac_points.read(cx).value().to_string(),
                 form.simulate_pac_input_source.read(cx).value().to_string(),
+                form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
                 canvas.simulation_controls,
@@ -25812,7 +26350,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pac(
+        let pss = match parse_experiment_pss_choice_with_pxf(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -25821,6 +26359,7 @@ impl Workbench {
             ac_measure,
             noise_measure,
             pac_measure,
+            pxf_measure,
             &pss_period_text,
             &pss_time_step_text,
             &hb_harmonics_text,
@@ -25836,6 +26375,7 @@ impl Workbench {
             &pac_stop_text,
             &pac_points_text,
             &pac_input_source_text,
+            &pxf_input_sources_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -25857,6 +26397,7 @@ impl Workbench {
         let pss_ac = pss.as_ref().and_then(ExperimentPssMeasure::ac_freq);
         let pss_noise = pss.as_ref().and_then(ExperimentPssMeasure::noise_freq);
         let pss_pac = pss.as_ref().and_then(ExperimentPssMeasure::pac_group);
+        let pss_pxf = pss.as_ref().and_then(ExperimentPssMeasure::pxf_group);
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -25897,7 +26438,7 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &append_pac_to_descriptor(
+                    &append_pxf_to_descriptor(append_pac_to_descriptor(
                         append_noise_to_descriptor(
                         append_ac_to_descriptor(
                         append_tran_to_descriptor(
@@ -25936,7 +26477,10 @@ impl Workbench {
                             pss_noise,
                         ),
                         pss_pac,
+
                     ),
+                    pss_pxf,
+                ),
                 );
                 // Auto-collect the persisted nominal point when the
                 // re-run succeeded (`persisted_run` non-null; see
@@ -26719,6 +27263,10 @@ impl Workbench {
             experiment_load_text(pending_fields, SimulationPanelField::SimulateAcPoints);
         let simulate_pac_input_source =
             experiment_load_text(pending_fields, SimulationPanelField::SimulatePacInputSource);
+        let simulate_pxf_input_sources = experiment_load_text(
+            pending_fields,
+            SimulationPanelField::SimulatePxfInputSources,
+        );
         // The queued load's PSS measure restoration (see
         // `LoadedExperimentProvenance::pss_measure`): `Some(true)`
         // when the spec carried the paired keys, `None` when it did
@@ -26837,6 +27385,25 @@ impl Workbench {
             && !experiment_tran_measure
             && !experiment_ac_measure
             && !experiment_noise_measure;
+        // The queued load's PXF measure restoration, the mirror of
+        // the toggles above: `Some(true)` when the spec carried the
+        // PXF group, `None` (the off default on a new form) when it
+        // did not. PXF is seeded last (the documented programmatic
+        // precedence autonomous > HB > driven > DC > tran > AC >
+        // noise > PAC > PXF), so it turns on only when no other
+        // queued measure toggle did.
+        let experiment_pxf_measure = pending_provenance
+            .as_ref()
+            .and_then(|provenance| provenance.pxf_measure)
+            .unwrap_or(false)
+            && !experiment_pss_auto_measure
+            && !experiment_hb_measure
+            && !experiment_pss_measure
+            && !experiment_dc_measure
+            && !experiment_tran_measure
+            && !experiment_ac_measure
+            && !experiment_noise_measure
+            && !experiment_pac_measure;
         let Some(session) = self
             .schematic
             .as_mut()
@@ -27011,11 +27578,17 @@ impl Workbench {
             // The PXF input-sources field likewise starts blank:
             // PXF has no default probe, so a blank field is the
             // named blank-field error on Simulate under the PXF
-            // chip, never a silent default (see the form-field
-            // docs). No saved-experiment load seeds it, because no
-            // experiment spec carries it -- it is a Simulate-chip-only
-            // field.
-            simulate_pxf_input_sources: cx.new(|cx| InputState::new(window, cx)),
+            // chip and under the PXF measure toggle, never a silent
+            // default (see the form-field docs). A queued
+            // saved-experiment load naming the PXF group seeds it
+            // with the stored array comma-joined (and turns the PXF
+            // measure toggle on, below), exactly as the immediate
+            // `apply_experiment_panel_load` path fills it with
+            // `set_value` on an existing form.
+            simulate_pxf_input_sources: cx.new(|cx| match simulate_pxf_input_sources {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -27062,6 +27635,12 @@ impl Workbench {
             // `apply_experiment_panel_load` path turns it on for an
             // existing form.
             experiment_pac_measure,
+            // The PXF measure toggle likewise starts off; a queued
+            // load carrying the PXF group turns it on at creation
+            // (see above), exactly as the immediate
+            // `apply_experiment_panel_load` path turns it on for an
+            // existing form.
+            experiment_pxf_measure,
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -34515,6 +35094,7 @@ impl Workbench {
         let ac_measure = experiment_ac_measure(&stored)?;
         let noise_measure = experiment_noise_measure(&stored)?;
         let pac_measure = experiment_pac_measure(&stored)?;
+        let pxf_measure = experiment_pxf_measure(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -34540,6 +35120,7 @@ impl Workbench {
             ac_measure,
             noise_measure,
             pac_measure,
+            pxf_measure,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -34588,6 +35169,7 @@ impl Workbench {
         let ac_measure = load.ac_measure;
         let noise_measure = load.noise_measure;
         let pac_measure = load.pac_measure;
+        let pxf_measure = load.pxf_measure;
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
         self.apply_loaded_model_package(model_package);
@@ -34600,6 +35182,7 @@ impl Workbench {
         self.apply_loaded_ac_measure(ac_measure);
         self.apply_loaded_noise_measure(noise_measure);
         self.apply_loaded_pac_measure(pac_measure);
+        self.apply_loaded_pxf_measure(pxf_measure);
     }
 
     /// Sets the Persist toggle a loaded spec carried (see
@@ -34699,6 +35282,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -34734,6 +35318,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -34769,6 +35354,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -34804,6 +35390,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -34839,6 +35426,7 @@ impl Workbench {
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -34874,6 +35462,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_noise_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -34910,6 +35499,7 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_pac_measure = false;
+                form.experiment_pxf_measure = false;
             }
         }
     }
@@ -34945,6 +35535,43 @@ impl Workbench {
                 form.experiment_tran_measure = false;
                 form.experiment_ac_measure = false;
                 form.experiment_noise_measure = false;
+                form.experiment_pxf_measure = false;
+            }
+        }
+    }
+
+    /// Sets the PXF measure toggle a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::pxf_measure`] and
+    /// [`experiment_pxf_measure`]) on the open form: a present PXF
+    /// group (`Some(true)`) turns the PXF toggle on AND all eight
+    /// PSS/HB/DC/tran/AC/noise/PAC toggles off (the nine modes are
+    /// mutually exclusive; a multi-mode spec never reaches
+    /// application -- it is refused at extraction). `None` (the spec
+    /// carried no PXF key) leaves the toggle untouched, exactly as
+    /// absent optionals leave their fields untouched (a prior-mode
+    /// load applied just before this one has already set its
+    /// toggle). A no-op with no form open (the queued path seeds the
+    /// toggle at form creation instead; see `ensure_form`).
+    fn apply_loaded_pxf_measure(&mut self, pxf_measure: Option<bool>) {
+        let Some(value) = pxf_measure else {
+            return;
+        };
+        if let Some(form) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+            .and_then(|session| session.form.as_mut())
+        {
+            form.experiment_pxf_measure = value;
+            if value {
+                form.experiment_pss_measure = false;
+                form.experiment_pss_auto_measure = false;
+                form.experiment_hb_measure = false;
+                form.experiment_dc_measure = false;
+                form.experiment_tran_measure = false;
+                form.experiment_ac_measure = false;
+                form.experiment_noise_measure = false;
+                form.experiment_pac_measure = false;
             }
         }
     }
@@ -35066,6 +35693,15 @@ impl Workbench {
         let pac_intact = provenance
             .pac_measure
             .is_none_or(|value| form.experiment_pac_measure == value);
+        // A carried PXF group joins the bound exactly like the PAC
+        // group above (its texts already ride `fields` in the
+        // shared period/harmonics, AC sweep, and PXF input-sources
+        // panel fields): turning PXF measure off after the load
+        // invalidates provenance, restoring it revalidates it. An
+        // absent PXF group (`None`) binds no toggle.
+        let pxf_intact = provenance
+            .pxf_measure
+            .is_none_or(|value| form.experiment_pxf_measure == value);
         (intact
             && package_intact
             && structural_intact
@@ -35076,7 +35712,8 @@ impl Workbench {
             && tran_intact
             && ac_intact
             && noise_intact
-            && pac_intact)
+            && pac_intact
+            && pxf_intact)
             .then(|| provenance.name.clone())
     }
 
@@ -35348,6 +35985,12 @@ impl Workbench {
             simulate_ac_points: form.simulate_ac_points.read(cx).value().to_string(),
             simulate_pac_input_source: form.simulate_pac_input_source.read(cx).value().to_string(),
             experiment_pac_measure: form.experiment_pac_measure,
+            simulate_pxf_input_sources: form
+                .simulate_pxf_input_sources
+                .read(cx)
+                .value()
+                .to_string(),
+            experiment_pxf_measure: form.experiment_pxf_measure,
             simulate_model_package: canvas.simulation_controls.model_package,
             simulate_structural_package: canvas.simulation_controls.structural_package,
             structural_registry: form.structural_registry.read(cx).value().to_string(),
@@ -39666,6 +40309,21 @@ struct LoadedExperimentProvenance {
     /// refused at load); an absent PAC group binds no toggle,
     /// exactly as for any absent optional.
     pac_measure: Option<bool>,
+    /// PXF-measure restoration for application: `Some(true)` when a
+    /// spec of any kind carried the PXF group (see
+    /// [`experiment_pxf_measure`]), `None` when it carried no PXF
+    /// key. Beside `fields` exactly like `pac_measure` above and
+    /// part of the same record bound: the group's texts (when
+    /// present) are ordinary `fields` entries (in the shared
+    /// period/harmonics, AC sweep, and PXF input-sources panel
+    /// fields), and this toggle is compared against the form's PXF
+    /// toggle -- turning it off after application invalidates
+    /// provenance, restoring it revalidates it -- because the
+    /// history descriptor hashes the PXF group for a PXF-toggle-on
+    /// run. At most one of the nine measure toggles is `Some` (a
+    /// multi-mode spec is refused at load); an absent PXF group
+    /// binds no toggle, exactly as for any absent optional.
+    pxf_measure: Option<bool>,
 }
 
 /// Which Simulation-panel Persist toggle a saved spec's `persist`
@@ -39753,6 +40411,13 @@ enum SimulationPanelField {
     /// sets the PAC group with a present `pacInputSource` member;
     /// every kind).
     SimulatePacInputSource,
+    /// Shared Simulate PXF input sources (loaded only when the spec
+    /// sets the PXF group; every kind -- the period/harmonics halves
+    /// ride `SimulatePssPeriod`/`SimulateHbHarmonics` and the sweep
+    /// halves ride the AC sweep fields; the stored array rides this
+    /// field comma-joined, `", "`-separated, round-tripping through
+    /// the strict list parser).
+    SimulatePxfInputSources,
     /// Shared structural registry directory (loaded only when the
     /// spec sets the `devicePackage`+`pdkRegistry` pair; every
     /// kind).
@@ -39807,6 +40472,9 @@ impl SimulationPanelField {
             SimulationPanelField::SimulateAcStop => form.simulate_ac_stop.clone(),
             SimulationPanelField::SimulateAcPoints => form.simulate_ac_points.clone(),
             SimulationPanelField::SimulatePacInputSource => form.simulate_pac_input_source.clone(),
+            SimulationPanelField::SimulatePxfInputSources => {
+                form.simulate_pxf_input_sources.clone()
+            }
             SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
             SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
@@ -40818,6 +41486,297 @@ fn experiment_push_pss_load(
             points_value.to_string(),
         ));
     }
+    // The PXF group, checked after the PAC group exactly as the
+    // store validator calls `experiment_validate_optional_pxf_keys`
+    // after `experiment_validate_optional_pac_keys` on every kind:
+    // any PXF key beside a driven key is the driven/PXF
+    // mutual-exclusion error, beside only an autonomous key the
+    // autonomous/PXF one, beside only an HB key the HB/PXF one,
+    // beside only a DC key the DC/PXF one, beside only a tran key
+    // the tran/PXF one, beside only an `acFreq` the AC/PXF one,
+    // beside only a `noiseFreq` the noise/PXF one, beside only a
+    // PAC key the PAC/PXF one -- all before the PXF grouping or any
+    // PXF value is examined. The six keys (`pxfPeriod`,
+    // `pxfHarmonics`, `pxfInputSources`, `pxfStartFrequency`,
+    // `pxfStopFrequency`, `pxfPoints`) are all-or-none: any
+    // incomplete grouping is the named requires-together error
+    // naming the first present key and the first missing key in
+    // that order. When all six are present the validator's value
+    // order is mirrored exactly: `pxfPeriod` finite and positive;
+    // `pxfHarmonics` an unsigned integer in 1..=10;
+    // `pxfInputSources` an array of non-blank strings with 1..=8
+    // entries and no verbatim duplicate; `pxfStartFrequency` /
+    // `pxfStopFrequency` finite and positive; `pxfPoints` an
+    // unsigned integer in 1..=64; `pxfStopFrequency` at least
+    // `pxfStartFrequency`; and the DC-crossing rejection (a pure
+    // function of the stored values, mirrored exactly as landed,
+    // relative tolerance 1e-9 -- see the validator's docs) -- every
+    // one the validator's wording, wrapped in
+    // [`experiment_load_error`]. The texts ride their panel fields
+    // (period/harmonics in the shared Simulate PSS period / HB
+    // harmonics fields; start/stop/points in the shared Simulate AC
+    // sweep fields; the sources array comma-joined with `", "` in
+    // the PXF input-sources field -- entries are trimmed by the
+    // strict list parser, so the join round-trips exactly; the
+    // run-time PXF parsers trim and re-validate).
+    let pxf_keys = [
+        "pxfPeriod",
+        "pxfHarmonics",
+        "pxfInputSources",
+        "pxfStartFrequency",
+        "pxfStopFrequency",
+        "pxfPoints",
+    ];
+    let pxf_present = pxf_keys.iter().any(|key| stored.spec.get(key).is_some());
+    if pxf_present {
+        if driven_present {
+            return Err(experiment_pxf_both_pairs_error(stored, "driven"));
+        }
+        if auto_present {
+            return Err(experiment_pxf_both_pairs_error(stored, "autonomous"));
+        }
+        if hb_present {
+            return Err(experiment_pxf_both_pairs_error(stored, "hb"));
+        }
+        if dc_present {
+            return Err(experiment_pxf_both_pairs_error(stored, "dc"));
+        }
+        if tran_present {
+            return Err(experiment_pxf_both_pairs_error(stored, "tran"));
+        }
+        if stored.spec.get("acFreq").is_some() {
+            return Err(experiment_pxf_both_pairs_error(stored, "ac"));
+        }
+        if stored.spec.get("noiseFreq").is_some() {
+            return Err(experiment_pxf_both_pairs_error(stored, "noise"));
+        }
+        if [
+            "pacPeriod",
+            "pacHarmonics",
+            "pacStartFrequency",
+            "pacStopFrequency",
+            "pacPoints",
+            "pacInputSource",
+        ]
+        .iter()
+        .any(|key| stored.spec.get(key).is_some())
+        {
+            return Err(experiment_pxf_both_pairs_error(stored, "pac"));
+        }
+        if pxf_keys.iter().any(|key| stored.spec.get(key).is_none()) {
+            let first_present = pxf_keys
+                .iter()
+                .copied()
+                .find(|key| stored.spec.get(key).is_some())
+                .expect("some PXF key present");
+            let first_missing = pxf_keys
+                .iter()
+                .copied()
+                .find(|key| stored.spec.get(key).is_none())
+                .expect("some PXF key missing");
+            return Err(experiment_load_error(
+                stored,
+                format!(
+                    "'{first_present}' requires '{first_missing}'; pxfPeriod, \
+                     pxfHarmonics, pxfInputSources, pxfStartFrequency, \
+                     pxfStopFrequency and pxfPoints must be given together"
+                ),
+            ));
+        }
+        // pxfPeriod: finite (proved by experiment_number_value),
+        // then positive.
+        let period_text = experiment_number_value(
+            stored.spec.get("pxfPeriod").expect("checked present above"),
+            "pxfPeriod",
+        )
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+        let period_value = period_text.parse::<f64>().unwrap_or(f64::NAN);
+        if !period_value.is_finite() || period_value <= 0.0 {
+            return Err(experiment_load_error(
+                stored,
+                format!("'pxfPeriod' must be positive, found '{period_text}'"),
+            ));
+        }
+        // pxfHarmonics: unsigned integer in 1..=10 (the PAC/HB
+        // range wording).
+        let harmonics_raw = stored
+            .spec
+            .get("pxfHarmonics")
+            .expect("checked present above");
+        let harmonics_value = experiment_integer_value(harmonics_raw, "pxfHarmonics")
+            .map_err(|reason| experiment_load_error(stored, reason))?;
+        if !(1..=10).contains(&harmonics_value) {
+            let found = match harmonics_raw {
+                JsonValue::Number(raw) => raw.as_str(),
+                _ => "'pxfHarmonics' must be an unsigned 64-bit integer",
+            };
+            if matches!(harmonics_raw, JsonValue::Number(_)) {
+                return Err(experiment_load_error(
+                    stored,
+                    format!("'pxfHarmonics' must be between 1 and 10, found '{found}'"),
+                ));
+            }
+            return Err(experiment_load_error(stored, found.to_string()));
+        }
+        // pxfInputSources: an array of strings, no blank entry
+        // (the core's trim rule), 1..=8 entries, no verbatim
+        // duplicate (the core's check order: blank, count,
+        // duplicates -- the validator's wording exactly).
+        let entries = experiment_spec_array(&stored.spec, "pxfInputSources")
+            .map_err(|reason| experiment_load_error(stored, reason))?;
+        let mut sources: Vec<String> = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            let label = format!("pxfInputSources[{index}]");
+            let text = experiment_string_value(entry, &label)
+                .map_err(|reason| experiment_load_error(stored, reason))?;
+            if text.trim().is_empty() {
+                return Err(experiment_load_error(
+                    stored,
+                    format!("'{label}' must be a non-blank string"),
+                ));
+            }
+            sources.push(text.to_string());
+        }
+        if !(1..=8).contains(&sources.len()) {
+            return Err(experiment_load_error(
+                stored,
+                format!(
+                    "'pxfInputSources' must contain between 1 and 8 entries, \
+                     found '{}'",
+                    sources.len()
+                ),
+            ));
+        }
+        for later in 0..sources.len() {
+            for earlier in 0..later {
+                if sources[earlier] == sources[later] {
+                    return Err(experiment_load_error(
+                        stored,
+                        format!(
+                            "'pxfInputSources' contains duplicate probe '{}' at \
+                             indices {earlier} and {later}",
+                            sources[later]
+                        ),
+                    ));
+                }
+            }
+        }
+        // pxfStartFrequency / pxfStopFrequency: finite, then
+        // positive (the AC/noise/PAC frequency bound, per key).
+        let mut sweep_texts: Vec<String> = Vec::with_capacity(2);
+        let mut sweep_values: Vec<f64> = Vec::with_capacity(2);
+        for key in ["pxfStartFrequency", "pxfStopFrequency"] {
+            let text =
+                experiment_number_value(stored.spec.get(key).expect("checked present above"), key)
+                    .map_err(|reason| experiment_load_error(stored, reason))?;
+            let hertz = text.parse::<f64>().unwrap_or(f64::NAN);
+            if !hertz.is_finite() || hertz <= 0.0 {
+                return Err(experiment_load_error(
+                    stored,
+                    format!("'{key}' must be positive, found '{text}'"),
+                ));
+            }
+            sweep_values.push(hertz);
+            sweep_texts.push(text.to_string());
+        }
+        // pxfPoints: unsigned integer in 1..=64 (the core's
+        // per-probe point cap).
+        let points_raw = stored.spec.get("pxfPoints").expect("checked present above");
+        let points_value = experiment_integer_value(points_raw, "pxfPoints")
+            .map_err(|reason| experiment_load_error(stored, reason))?;
+        if !(1..=64).contains(&points_value) {
+            let found = match points_raw {
+                JsonValue::Number(raw) => raw.as_str(),
+                _ => "'pxfPoints' must be an unsigned 64-bit integer",
+            };
+            if matches!(points_raw, JsonValue::Number(_)) {
+                return Err(experiment_load_error(
+                    stored,
+                    format!("'pxfPoints' must be between 1 and 64, found '{found}'"),
+                ));
+            }
+            return Err(experiment_load_error(stored, found.to_string()));
+        }
+        // The progression bound (each bound already proved finite
+        // and positive above), in the PAC progression voice.
+        if sweep_values[1] < sweep_values[0] {
+            return Err(experiment_load_error(
+                stored,
+                format!(
+                    "'pxfStopFrequency' must be greater than or equal to \
+                     'pxfStartFrequency', found pxfStartFrequency '{}' and \
+                     pxfStopFrequency '{}'",
+                    sweep_texts[0], sweep_texts[1]
+                ),
+            ));
+        }
+        // The DC-crossing rejection, mirrored exactly (see the
+        // validator's docs): reconstruct the core's log-spaced
+        // input-frequency vector (endpoints exact; a single point
+        // is the start), then refuse any frequency landing on
+        // `f_in + k*f0 = 0` within relative tolerance 1e-9.
+        let points_count = points_value as usize;
+        let frequencies: Vec<f64> = if points_count == 1 {
+            vec![sweep_values[0]]
+        } else {
+            let ratio = sweep_values[1] / sweep_values[0];
+            (0..points_count)
+                .map(|index| {
+                    if index == 0 {
+                        sweep_values[0]
+                    } else if index == points_count - 1 {
+                        sweep_values[1]
+                    } else {
+                        sweep_values[0] * ratio.powf(index as f64 / (points_count - 1) as f64)
+                    }
+                })
+                .collect()
+        };
+        let f0 = 1.0 / period_value;
+        let rel_tol = 1.0e-9_f64;
+        for frequency in &frequencies {
+            for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+                let crossing = -(k as f64) * f0;
+                let tolerance = rel_tol * frequency.abs().max(crossing.abs());
+                if (frequency - crossing).abs() <= tolerance {
+                    return Err(experiment_load_error(
+                        stored,
+                        format!(
+                            "'pxfStartFrequency'/'pxfStopFrequency' must not cross \
+                             DC at a sideband, found pxfPeriod '{period_text}', \
+                             pxfStartFrequency '{}' and pxfStopFrequency '{}': \
+                             input frequency {frequency:e} Hz crosses DC at \
+                             sideband k = {k} (f_in + k*f0 = 0 within relative \
+                             tolerance {rel_tol:e}, f0 = {f0:e} Hz, harmonics = \
+                             {harmonics_value})",
+                            sweep_texts[0], sweep_texts[1]
+                        ),
+                    ));
+                }
+            }
+        }
+        load.push((
+            SimulationPanelField::SimulatePssPeriod,
+            period_text.to_string(),
+        ));
+        load.push((
+            SimulationPanelField::SimulateHbHarmonics,
+            harmonics_value.to_string(),
+        ));
+        load.push((
+            SimulationPanelField::SimulatePxfInputSources,
+            sources.join(", "),
+        ));
+        load.push((
+            SimulationPanelField::SimulateAcStart,
+            sweep_texts[0].clone(),
+        ));
+        load.push((SimulationPanelField::SimulateAcStop, sweep_texts[1].clone()));
+        load.push((
+            SimulationPanelField::SimulateAcPoints,
+            points_value.to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -41059,6 +42018,65 @@ fn experiment_pac_both_pairs_error(stored: &StoredExperiment, mode: &str) -> Str
     )
 }
 
+/// The named load error for a spec carrying a PXF key beside a
+/// PSS/HB/DC/tran/AC/noise/PAC mode (any PXF key beside driven
+/// `pssPeriod`/`pssTimeStep` when `mode` is `"driven"`, beside
+/// autonomous `pssAutoPeriod`/`pssAutoTimeStep` when
+/// `"autonomous"`, beside `hbPeriod`/`hbHarmonics` when `"hb"`,
+/// beside `dcSource`/`dcStart`/`dcStop`/`dcStep` when `"dc"`,
+/// beside `tranStop`/`tranStep` when `"tran"`, beside `acFreq`
+/// when `"ac"`, beside `noiseFreq` when `"noise"`, or beside any
+/// PAC key when `"pac"`): the nine measure modes are mutually
+/// exclusive, mirroring the project store validator's wording and
+/// full PXF key list exactly
+/// (`experiment_validate_optional_pxf_keys`, called after the PAC
+/// keys validation on every kind). Shared by
+/// [`experiment_push_pss_load`] and [`experiment_pxf_measure`] so
+/// the defensive readers name it identically (through the store,
+/// `open` may refuse first).
+fn experiment_pxf_both_pairs_error(stored: &StoredExperiment, mode: &str) -> String {
+    const PXF_KEYS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+                             pxfStopFrequency/pxfPoints";
+    let (lead, pairs) = match mode {
+        "autonomous" => (
+            "'pssAutoPeriod'/'pxfPeriod'",
+            format!("pssAutoPeriod/pssAutoTimeStep and {PXF_KEYS}"),
+        ),
+        "hb" => (
+            "'hbPeriod'/'pxfPeriod'",
+            format!("hbPeriod/hbHarmonics and {PXF_KEYS}"),
+        ),
+        "dc" => (
+            "'dcSource'/'pxfPeriod'",
+            format!("dcSource/dcStart/dcStop/dcStep and {PXF_KEYS}"),
+        ),
+        "tran" => (
+            "'tranStop'/'pxfPeriod'",
+            format!("tranStop/tranStep and {PXF_KEYS}"),
+        ),
+        "ac" => ("'acFreq'/'pxfPeriod'", format!("acFreq and {PXF_KEYS}")),
+        "noise" => (
+            "'noiseFreq'/'pxfPeriod'",
+            format!("noiseFreq and {PXF_KEYS}"),
+        ),
+        "pac" => (
+            "'pacPeriod'/'pxfPeriod'",
+            format!(
+                "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+                 pacPoints/pacInputSource and {PXF_KEYS}"
+            ),
+        ),
+        _ => (
+            "'pssPeriod'/'pxfPeriod'",
+            format!("pssPeriod/pssTimeStep and {PXF_KEYS}"),
+        ),
+    };
+    experiment_load_error(
+        stored,
+        format!("{lead} are mutually exclusive; {pairs} must not be given together"),
+    )
+}
+
 /// The current Simulation-panel field texts a saved-experiment save
 /// reads (see [`Workbench::save_current_experiment`]): the shared
 /// experiment name, the open session's schematic name, and every
@@ -41218,6 +42236,20 @@ struct ExperimentSaveTexts {
     /// most one measure mode is stored). Shared by every arm, like
     /// the fields it parses.
     experiment_pac_measure: bool,
+    /// Shared Simulate PXF input-sources field text (comma-separated
+    /// names): stored as `"pxfInputSources":[<names>]` only under
+    /// the PXF toggle on any kind's save (the Simulate PXF chip's
+    /// field, reused verbatim); toggle off never reads it.
+    simulate_pxf_input_sources: String,
+    /// PXF measure toggle state at save time (the form's
+    /// `experiment_pxf_measure`, set by the "PXF measure" chip):
+    /// a save of any kind stores the PXF group
+    /// (`pxfPeriod`/`pxfHarmonics`/`pxfInputSources`/sweep) iff this
+    /// is on (mutually exclusive with all eight
+    /// PSS/HB/DC/tran/AC/noise/PAC toggles above, so at most one
+    /// measure mode is stored). Shared by every arm, like the
+    /// fields it parses.
+    experiment_pxf_measure: bool,
     /// Selected model package at save time (the one canvas-level
     /// selector choice on the open canvas's `SimulationControls`):
     /// every kind's save stores `"modelPackage":<name>` iff this is
@@ -41558,7 +42590,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
     // (the harmonics field included) and store no keys, even over
     // garbage field texts.
     let pss_choice = || -> Result<Option<ExperimentPssMeasure>, String> {
-        parse_experiment_pss_choice_with_pac(
+        parse_experiment_pss_choice_with_pxf(
             texts.experiment_pss_measure,
             texts.experiment_pss_auto_measure,
             texts.experiment_hb_measure,
@@ -41567,6 +42599,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             texts.experiment_ac_measure,
             texts.experiment_noise_measure,
             texts.experiment_pac_measure,
+            texts.experiment_pxf_measure,
             &texts.simulate_pss_period,
             &texts.simulate_pss_time_step,
             &texts.simulate_hb_harmonics,
@@ -41582,6 +42615,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             &texts.simulate_ac_stop,
             &texts.simulate_ac_points,
             &texts.simulate_pac_input_source,
+            &texts.simulate_pxf_input_sources,
         )
     };
     let text = match kind {
@@ -41723,6 +42757,28 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
                          \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                        experiment_json_number(period),
+                        experiment_json_number(start),
+                        experiment_json_number(stop)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Pxf {
+                    period,
+                    harmonics,
+                    input_sources,
+                    start,
+                    stop,
+                    points,
+                }) => {
+                    let sources = input_sources
+                        .iter()
+                        .map(|source| experiment_json_string(source))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    text.push_str(&format!(
+                        ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
+                         \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -41876,6 +42932,28 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(stop)
                     ));
                 }
+                Some(ExperimentPssMeasure::Pxf {
+                    period,
+                    harmonics,
+                    input_sources,
+                    start,
+                    stop,
+                    points,
+                }) => {
+                    let sources = input_sources
+                        .iter()
+                        .map(|source| experiment_json_string(source))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    text.push_str(&format!(
+                        ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
+                         \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}",
+                        experiment_json_number(period),
+                        experiment_json_number(start),
+                        experiment_json_number(stop)
+                    ));
+                }
                 None => {}
             }
             // Persist inclusion (see the docs above): the key is
@@ -42023,6 +43101,28 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
                          \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                        experiment_json_number(period),
+                        experiment_json_number(start),
+                        experiment_json_number(stop)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Pxf {
+                    period,
+                    harmonics,
+                    input_sources,
+                    start,
+                    stop,
+                    points,
+                }) => {
+                    let sources = input_sources
+                        .iter()
+                        .map(|source| experiment_json_string(source))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    text.push_str(&format!(
+                        ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
+                         \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -42214,6 +43314,28 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         experiment_json_number(stop)
                     ));
                 }
+                Some(ExperimentPssMeasure::Pxf {
+                    period,
+                    harmonics,
+                    input_sources,
+                    start,
+                    stop,
+                    points,
+                }) => {
+                    let sources = input_sources
+                        .iter()
+                        .map(|source| experiment_json_string(source))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    text.push_str(&format!(
+                        ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
+                         \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}",
+                        experiment_json_number(period),
+                        experiment_json_number(start),
+                        experiment_json_number(stop)
+                    ));
+                }
                 None => {}
             }
             // Persist inclusion (see the docs above): the key is
@@ -42371,6 +43493,28 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
                          \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                        experiment_json_number(period),
+                        experiment_json_number(start),
+                        experiment_json_number(stop)
+                    ));
+                }
+                Some(ExperimentPssMeasure::Pxf {
+                    period,
+                    harmonics,
+                    input_sources,
+                    start,
+                    stop,
+                    points,
+                }) => {
+                    let sources = input_sources
+                        .iter()
+                        .map(|source| experiment_json_string(source))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    text.push_str(&format!(
+                        ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
+                         \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -43619,6 +44763,116 @@ fn experiment_pac_measure(stored: &StoredExperiment) -> Result<Option<bool>, Str
                 "'{first_present}' requires '{first_missing}'; pacPeriod, \
                  pacHarmonics, pacStartFrequency, pacStopFrequency and \
                  pacPoints must be given together"
+            ),
+        ));
+    }
+    Ok(Some(true))
+}
+
+/// The PXF-measure toggle restoration one stored experiment's spec
+/// carries: `Some(true)` for a spec of any kind carrying the PXF
+/// group (all six required keys), `None` when it carries no PXF
+/// key -- the mirror of [`experiment_pac_measure`] for the PXF
+/// group (a present group turns the PXF toggle on when the load
+/// applies, see [`Workbench::apply_loaded_pxf_measure`], and clears
+/// all eight PSS/HB/DC/tran/AC/noise/PAC toggles by the
+/// mutual-exclusion construction; an absent group leaves the toggle
+/// untouched). The group's texts ride the ordinary `fields` through
+/// [`experiment_push_pss_load`] (in the shared period/harmonics, AC
+/// sweep, and PXF input-sources panel fields); this helper is the
+/// sole reader of the toggle half on the load path. Its errors
+/// mirror the store validator's ordering
+/// (`experiment_validate_optional_pxf_keys`, called after
+/// `experiment_validate_optional_pac_keys`, which is called after
+/// the noise frequency validation, which is called after every
+/// earlier mode's validation on every kind): every prior mode is
+/// validated first -- by delegating to [`experiment_pac_measure`],
+/// whose checks are exactly those validators in that order (pairing
+/// and mutual exclusions and the PAC grouping; values are the push
+/// helper's half) -- then any PXF key beside a driven key is the
+/// driven/PXF mutual-exclusion error, beside only an autonomous key
+/// the autonomous/PXF one, beside only an HB key the HB/PXF one,
+/// beside only a DC key the DC/PXF one, beside only a tran key the
+/// tran/PXF one, beside only an `acFreq` the AC/PXF one, beside
+/// only a `noiseFreq` the noise/PXF one, beside only a PAC key the
+/// PAC/PXF one, and only then the PXF grouping error (first present
+/// key requiring the first missing key in pxfPeriod/pxfHarmonics/
+/// pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints
+/// order). Through the store a spec carrying any of those shapes is
+/// already refused at `open` by the project validator before a spec
+/// can be shown; this is the defensive half for direct callers.
+fn experiment_pxf_measure(stored: &StoredExperiment) -> Result<Option<bool>, String> {
+    // Every prior mode first (the validator's ordering): pairing,
+    // mutual-exclusion, and PAC grouping errors among the
+    // PSS/HB/DC/tran/AC/noise/PAC modes win over the PXF mutual
+    // exclusion, exactly as in the store.
+    let _ = experiment_pac_measure(stored)?;
+    let pxf_keys = [
+        "pxfPeriod",
+        "pxfHarmonics",
+        "pxfInputSources",
+        "pxfStartFrequency",
+        "pxfStopFrequency",
+        "pxfPoints",
+    ];
+    if !pxf_keys.iter().any(|key| stored.spec.get(key).is_some()) {
+        return Ok(None);
+    }
+    if stored.spec.get("pssPeriod").is_some() || stored.spec.get("pssTimeStep").is_some() {
+        return Err(experiment_pxf_both_pairs_error(stored, "driven"));
+    }
+    if stored.spec.get("pssAutoPeriod").is_some() || stored.spec.get("pssAutoTimeStep").is_some() {
+        return Err(experiment_pxf_both_pairs_error(stored, "autonomous"));
+    }
+    if stored.spec.get("hbPeriod").is_some() || stored.spec.get("hbHarmonics").is_some() {
+        return Err(experiment_pxf_both_pairs_error(stored, "hb"));
+    }
+    if stored.spec.get("dcSource").is_some()
+        || stored.spec.get("dcStart").is_some()
+        || stored.spec.get("dcStop").is_some()
+        || stored.spec.get("dcStep").is_some()
+    {
+        return Err(experiment_pxf_both_pairs_error(stored, "dc"));
+    }
+    if stored.spec.get("tranStop").is_some() || stored.spec.get("tranStep").is_some() {
+        return Err(experiment_pxf_both_pairs_error(stored, "tran"));
+    }
+    if stored.spec.get("acFreq").is_some() {
+        return Err(experiment_pxf_both_pairs_error(stored, "ac"));
+    }
+    if stored.spec.get("noiseFreq").is_some() {
+        return Err(experiment_pxf_both_pairs_error(stored, "noise"));
+    }
+    if [
+        "pacPeriod",
+        "pacHarmonics",
+        "pacStartFrequency",
+        "pacStopFrequency",
+        "pacPoints",
+        "pacInputSource",
+    ]
+    .iter()
+    .any(|key| stored.spec.get(key).is_some())
+    {
+        return Err(experiment_pxf_both_pairs_error(stored, "pac"));
+    }
+    if pxf_keys.iter().any(|key| stored.spec.get(key).is_none()) {
+        let first_present = pxf_keys
+            .iter()
+            .copied()
+            .find(|key| stored.spec.get(key).is_some())
+            .expect("some PXF key present");
+        let first_missing = pxf_keys
+            .iter()
+            .copied()
+            .find(|key| stored.spec.get(key).is_none())
+            .expect("some PXF key missing");
+        return Err(experiment_load_error(
+            stored,
+            format!(
+                "'{first_present}' requires '{first_missing}'; pxfPeriod, \
+                 pxfHarmonics, pxfInputSources, pxfStartFrequency, \
+                 pxfStopFrequency and pxfPoints must be given together"
             ),
         ));
     }
@@ -53119,7 +54373,9 @@ fn pac_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> i
         )]))
 }
 
-/// The PXF fields, shown only under the PXF chip: the shared period
+/// The PXF fields, shown while the PXF measure toggle is on OR
+/// under the Simulate `Pxf` chip (one shared field set, two
+/// surfaces -- the PAC fields' precedent): the shared period
 /// field (id `inspector-simulate-pss-period-input`, label
 /// [`SimulationAnalysisChoice::pss_period_label`] reads `pxf period
 /// (s)` there) beside the shared HB harmonics field
@@ -53540,7 +54796,14 @@ fn experiment_hb_measure_row(
 /// `experiment_pac_toggles_are_mutually_exclusive`, which asserts
 /// the chip visible and clickable at 288 px on this row; only a
 /// miss there would earn it a dedicated micro-row below (the HB
-/// precedent).
+/// precedent). The "PXF measure" chip
+/// (`inspector-experiment-pxf-toggle`) was measured joining this
+/// row fourth and does NOT fit: the click-probe
+/// `experiment_pxf_toggles_are_mutually_exclusive` found the chip
+/// but clicks at its centre missed it entirely (the toggle never
+/// turned on, so its field rows never rendered), so it gets its
+/// own micro-row below ([`experiment_pxf_measure_row`]), the HB
+/// precedent.
 ///
 /// `#[inline(never)]`, outside `inspector` (and outside
 /// `simulation_section` itself), per the same frame-size discipline
@@ -53584,6 +54847,47 @@ fn experiment_ac_measure_row(
             true,
             cx,
             |workbench| workbench.toggle_experiment_pac_measure(),
+        ))
+}
+
+/// The shared experiment "PXF measure" chip
+/// (`inspector-experiment-pxf-toggle`) on its own micro-row
+/// directly below [`experiment_ac_measure_row`]: joining that row
+/// fourth was measured first and does not fit the 288 px inspector
+/// (the headless harness finds the element but clicks at its
+/// centre miss it entirely, so the toggle never turns on and its
+/// field rows never render -- measured by
+/// `experiment_pxf_toggles_are_mutually_exclusive` against the
+/// joined row, where every PXF click left the toggle off), so the
+/// PXF chip gets this minimum row that stays clickable, the HB
+/// precedent. The row gains one row of height over the pre-PXF
+/// panel, so the PXF experiment tests run in the taller window
+/// (`pxf_rc_workbench` and kin; see their tall-window rationale).
+/// The toggle is shared by every experiment arm (like the other
+/// measure toggles beside it, the temperature-field precedent);
+/// its handler (`toggle_experiment_pxf_measure`) names every arm,
+/// and the nine measure toggles are mutually exclusive (enabling
+/// any one clears the other eight).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline:
+/// this row's construction must not grow either caller's stack
+/// frame (the chop test at the default stack is the regressor
+/// that pins it).
+#[inline(never)]
+fn experiment_pxf_measure_row(pxf_measure: bool, cx: &mut Context<Workbench>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .gap(gpui_kit::px(space.xs))
+        .child(simulation_chip(
+            "inspector-experiment-pxf-toggle",
+            "PXF measure",
+            pxf_measure,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_experiment_pxf_measure(),
         ))
 }
 
@@ -54024,7 +55328,10 @@ fn simulation_section(
             // row is suppressed then to keep one period field in the
             // tree (the DC/tran shared-field precedent, taken one
             // row further for the shared period/harmonics fields).
-            if controls.analysis.is_pss() && !form.experiment_pac_measure {
+            if controls.analysis.is_pss()
+                && !form.experiment_pac_measure
+                && !form.experiment_pxf_measure
+            {
                 simulation = simulation.child(pss_fields_row(form, controls.analysis));
             }
             // HB period/harmonics fields (only under the HB chip -- the
@@ -54034,7 +55341,10 @@ fn simulation_section(
             // height is byte-identical and the HB tests use the taller
             // window helper like the PSS tests. Construction lives in
             // `hb_fields_row` (`#[inline(never)]`, outside `inspector`).
-            if controls.analysis.is_hb() && !form.experiment_pac_measure {
+            if controls.analysis.is_hb()
+                && !form.experiment_pac_measure
+                && !form.experiment_pxf_measure
+            {
                 simulation = simulation.child(hb_fields_row(form, controls.analysis));
             }
             // PAC period/harmonics/input fields (only under the PAC
@@ -54051,7 +55361,9 @@ fn simulation_section(
             // surfaces, rendered once either way -- the DC fields'
             // precedent): the period label reads `pac period (s)`
             // in both cases, so the row is built at the Pac choice.
-            if controls.analysis.is_pac() || form.experiment_pac_measure {
+            if (controls.analysis.is_pac() || form.experiment_pac_measure)
+                && !form.experiment_pxf_measure
+            {
                 simulation = simulation.child(pac_fields_row(form, SimulationAnalysisChoice::Pac));
             }
             // PXF period/harmonics/inputs fields (only under the PXF
@@ -54066,8 +55378,21 @@ fn simulation_section(
             // its PAC fields row (above) owns the shared period
             // field, so the PXF row is suppressed then to keep one
             // period field in the tree (the HB row's precedent).
-            if controls.analysis.is_pxf() && !form.experiment_pac_measure {
-                simulation = simulation.child(pxf_fields_row(form, controls.analysis));
+            // While the experiment PXF toggle is on OR the Simulate
+            // Pxf chip is selected (one shared field set, two
+            // surfaces, rendered once either way -- the PAC fields'
+            // precedent): the period label reads `pxf period (s)`
+            // in both cases, so under the toggle the row is built
+            // at the Pxf choice.
+            if (controls.analysis.is_pxf() || form.experiment_pxf_measure)
+                && !form.experiment_pac_measure
+            {
+                let pxf_choice = if form.experiment_pxf_measure {
+                    SimulationAnalysisChoice::Pxf
+                } else {
+                    controls.analysis
+                };
+                simulation = simulation.child(pxf_fields_row(form, pxf_choice));
             }
             // AC sweep fields (under the AC chip -- the chip's own
             // start/stop/points fields, distinct from the experiment
@@ -54083,6 +55408,7 @@ fn simulation_section(
                 || controls.analysis.is_pac()
                 || controls.analysis.is_pxf()
                 || form.experiment_pac_measure
+                || form.experiment_pxf_measure
             {
                 simulation = simulation.child(ac_sweep_fields_row(form));
             }
@@ -54214,6 +55540,14 @@ fn simulation_section(
                 form.experiment_pac_measure,
                 cx,
             ));
+            // The PXF measure chip on its own micro-row below (see
+            // `experiment_pxf_measure_row`: joining the row above
+            // fourth was measured and does not fit the 288 px
+            // inspector, so this row is the minimum that stays
+            // clickable; the experiment tests use the taller window
+            // helper for the added height -- see `pxf_rc_workbench`).
+            simulation =
+                simulation.child(experiment_pxf_measure_row(form.experiment_pxf_measure, cx));
             // DC sweep fields (while the DC measure toggle is on OR
             // the Simulate Dc chip is selected -- one shared field
             // set, two surfaces, rendered once either way): two
@@ -74973,6 +76307,27 @@ mod tests {
         type_into(window, cx, "inspector-simulate-ac-points-input", "3");
     }
 
+    /// Types the shared Simulate PXF fields for a PXF experiment
+    /// run: 1 ms LO period (the fixture's 1 kHz sine), H = 1, the
+    /// typed comma-separated input sources, and the shared AC
+    /// sweep 200 Hz .. 20 kHz at 3 log points (200, 2000, 20000 --
+    /// all clear of the k = -1 DC crossing at the LO frequency; the
+    /// first-probe k = 0 value reads at 200 Hz,
+    /// [`pac_rc_k0_exact`]'s frequency for a voltage first probe).
+    fn fill_pxf_experiment_fields(window: &mut Window, cx: &mut gpui_kit::App, inputs: &str) {
+        type_into(window, cx, "inspector-simulate-pss-period-input", "0.001");
+        type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+        type_into(
+            window,
+            cx,
+            "inspector-simulate-pxf-input-sources-input",
+            inputs,
+        );
+        type_into(window, cx, "inspector-simulate-ac-start-input", "200");
+        type_into(window, cx, "inspector-simulate-ac-stop-input", "20000");
+        type_into(window, cx, "inspector-simulate-ac-points-input", "3");
+    }
+
     /// AC choice parse: AC off parses nothing (garbage tolerated);
     /// AC on parses the shared freq field (trimmed, finite positive;
     /// the validator's only numeric bounds -- no frequency cap);
@@ -78050,6 +79405,518 @@ mod tests {
         );
     }
 
+    /// PXF choice parse (the mirror of
+    /// `experiment_pac_choice_parses_only_under_toggle_and_names_errors`):
+    /// PXF off parses nothing (garbage tolerated); PXF on parses the
+    /// shared period/harmonics + AC sweep + PXF input-sources fields
+    /// (the strict comma list, entries trimmed; duplicates pass the
+    /// shape to the core); a programmatically multi-on state
+    /// resolves autonomous > HB > driven > DC > tran > AC > noise >
+    /// PAC > PXF (PXF last, so the legacy eight-mode precedence is
+    /// untouched -- the panel itself can never produce a multi-on
+    /// state). The legacy `parse_experiment_pss_choice_with_pac`
+    /// entry keeps its landed behaviour through delegation (no PXF
+    /// arm there). Accessors, analysis mapping, and the descriptor
+    /// append (absent byte-identical, present LAST after the PAC
+    /// group, sources array comma-joined with no spaces,
+    /// hash-distinct) ride along.
+    #[test]
+    fn experiment_pxf_choice_parses_only_under_toggle_and_names_errors() {
+        assert_eq!(
+            parse_experiment_pss_choice_with_pxf(
+                false, false, false, false, false, false, false, false, false, "abc", "def", "abc",
+                "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "abc", "def", "abc", "V1",
+                "V1,V2"
+            ),
+            Ok(None),
+            "all toggles off never parses any field"
+        );
+        assert_eq!(
+            parse_experiment_pxf_measure(false, "abc", "abc", "abc", "def", "ghi", "V1"),
+            Ok(None),
+            "pxf toggle off never parses any pxf field"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_pxf(
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                "0.001",
+                "def",
+                "1",
+                "abc",
+                "def",
+                "ghi",
+                "jkl",
+                "abc",
+                "def",
+                "abc",
+                "def",
+                "200",
+                "20000",
+                "3",
+                "",
+                " VPROBE, IPROBE "
+            ),
+            Ok(Some(ExperimentPssMeasure::Pxf {
+                period: 0.001,
+                harmonics: 1,
+                input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+                start: 200.0,
+                stop: 20000.0,
+                points: 3,
+            })),
+            "pxf on parses the shared fields (entries trimmed, pac input ignored)"
+        );
+        // Duplicates pass the shape parse to the core (the core
+        // duplicate-probe refusal surfaces at run time).
+        assert_eq!(
+            parse_experiment_pxf_measure(true, "0.001", "1", "200", "20000", "3", "VPROBE,VPROBE"),
+            Ok(Some((
+                0.001,
+                1,
+                vec!["VPROBE".to_string(), "VPROBE".to_string()],
+                200.0,
+                20000.0,
+                3
+            ))),
+            "duplicate probes pass the GUI shape parse verbatim (core-at-run)"
+        );
+        // Multi-on precedence: pxf last (after pac).
+        assert_eq!(
+            parse_experiment_pss_choice_with_pxf(
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                "0.001",
+                "def",
+                "1",
+                "abc",
+                "def",
+                "ghi",
+                "jkl",
+                "abc",
+                "def",
+                "abc",
+                "def",
+                "200",
+                "20000",
+                "3",
+                "VPROBE",
+                "VPROBE,IPROBE"
+            ),
+            Ok(Some(ExperimentPssMeasure::Pac {
+                period: 0.001,
+                harmonics: 1,
+                input_source: "VPROBE".to_string(),
+                start: 200.0,
+                stop: 20000.0,
+                points: 3,
+            })),
+            "pac+pxf resolves to pac (pxf last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_pxf(
+                true, false, false, false, false, false, false, false, true, "1e-3", "2e-6", "1",
+                "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000", "3", "",
+                "VPROBE"
+            ),
+            Ok(Some(ExperimentPssMeasure::Driven {
+                period: 1e-3,
+                time_step: 2e-6,
+            })),
+            "driven+pxf resolves to driven (pxf last)"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_pxf(
+                true, true, true, true, true, true, true, true, true, "8e-9", "4e-11", "3", "V1",
+                "0", "2", "0.5", "2e-3", "1e-6", "440", "1000", "200", "20000", "3", "", "V1"
+            ),
+            Ok(Some(ExperimentPssMeasure::Autonomous {
+                period: 8e-9,
+                time_step: 4e-11,
+                steps_per_period: 200,
+            })),
+            "all-on resolves to autonomous (landed precedence preserved)"
+        );
+        // Legacy eight-mode wrapper kept intact through delegation
+        // (no PXF arm there; PAC still resolves).
+        assert_eq!(
+            parse_experiment_pss_choice_with_pac(
+                false, false, false, false, false, false, false, true, "0.001", "def", "1", "abc",
+                "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000", "3", "VPROBE"
+            ),
+            Ok(Some(ExperimentPssMeasure::Pac {
+                period: 0.001,
+                harmonics: 1,
+                input_source: "VPROBE".to_string(),
+                start: 200.0,
+                stop: 20000.0,
+                points: 3,
+            })),
+            "legacy with_pac still resolves pac (delegating, pxf off)"
+        );
+        // Named errors, in field order: blank period, harmonics
+        // outside 1..=10, blank/non-numeric sweep fields, stop <
+        // start, points 0/abc/blank, blank sources, and an empty
+        // sources entry (trailing comma / double comma).
+        let error = parse_experiment_pxf_measure(true, "  ", "1", "200", "20000", "3", "VPROBE")
+            .expect_err("blank period under pxf");
+        assert!(
+            error.contains("simulate PSS period is required") && error.contains("blank"),
+            "{error}"
+        );
+        for bad in ["0", "11", "abc"] {
+            let error =
+                parse_experiment_pxf_measure(true, "0.001", bad, "200", "20000", "3", "VPROBE")
+                    .expect_err("bad harmonics under pxf");
+            assert!(
+                error.contains("simulate HB harmonics") && error.contains("between 1 and 10"),
+                "{bad}: {error}"
+            );
+        }
+        let error = parse_experiment_pxf_measure(true, "0.001", "1", "", "20000", "3", "VPROBE")
+            .expect_err("blank start under pxf");
+        assert!(
+            error.contains("simulate PXF start is required") && error.contains("blank"),
+            "{error}"
+        );
+        let error = parse_experiment_pxf_measure(true, "0.001", "1", "20000", "200", "3", "VPROBE")
+            .expect_err("stop < start under pxf");
+        assert!(
+            error.contains(
+                "simulate PXF stop must be greater than or equal to start, found start 2e4 Hz and stop 2e2 Hz"
+            ),
+            "{error}"
+        );
+        for bad in ["0", "abc", ""] {
+            let error =
+                parse_experiment_pxf_measure(true, "0.001", "1", "200", "20000", bad, "VPROBE")
+                    .expect_err("bad points under pxf");
+            assert!(
+                error.contains("simulate PXF points") && error.contains("positive integer"),
+                "{bad:?}: {error}"
+            );
+        }
+        let error = parse_experiment_pxf_measure(true, "0.001", "1", "200", "20000", "3", "")
+            .expect_err("blank sources under pxf");
+        assert!(
+            error.contains("simulate PXF input sources is required") && error.contains("blank"),
+            "{error}"
+        );
+        for bad in ["VPROBE,", "VPROBE,,IPROBE", ",VPROBE"] {
+            let error = parse_experiment_pxf_measure(true, "0.001", "1", "200", "20000", "3", bad)
+                .expect_err("empty sources entry under pxf");
+            assert!(
+                error.contains(&format!(
+                    "simulate PXF input sources requires a non-empty source name in '{bad}'"
+                )),
+                "{bad:?}: {error}"
+            );
+        }
+        // Accessors + analysis mapping (typed sources verbatim here;
+        // the measure stage bounds each one per evaluation).
+        let pxf = ExperimentPssMeasure::Pxf {
+            period: 0.001,
+            harmonics: 1,
+            input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+            start: 200.0,
+            stop: 20000.0,
+            points: 3,
+        };
+        assert_eq!(
+            pxf.pxf_group(),
+            Some((
+                0.001,
+                1,
+                vec!["VPROBE".to_string(), "IPROBE".to_string()],
+                200.0,
+                20000.0,
+                3
+            ))
+        );
+        assert_eq!(pxf.driven_pair(), None);
+        assert_eq!(pxf.auto_pair(), None);
+        assert_eq!(pxf.hb_pair(), None);
+        assert_eq!(pxf.dc_quad(), None);
+        assert_eq!(pxf.tran_pair(), None);
+        assert_eq!(pxf.ac_freq(), None);
+        assert_eq!(pxf.noise_freq(), None);
+        assert_eq!(pxf.pac_group(), None);
+        assert_eq!(
+            pxf.analysis(),
+            icstudio_spice::Analysis::Pxf {
+                period: 0.001,
+                harmonics: 1,
+                input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+                start_frequency: 200.0,
+                stop_frequency: 20000.0,
+                points: 3,
+            }
+        );
+        // Descriptor append: absent byte-identical; present appends
+        // the PXF group LAST (after the PAC group when chained in
+        // runner order), the sources array comma-joined no spaces.
+        let legacy = r#"{"schematic":"divider"}"#;
+        assert_eq!(
+            append_pxf_to_descriptor(legacy.to_string(), None),
+            legacy,
+            "pxf toggle off leaves the descriptor byte-identical"
+        );
+        let group = (
+            0.001,
+            1,
+            vec!["VPROBE".to_string(), "IPROBE".to_string()],
+            200.0,
+            20000.0,
+            3,
+        );
+        let extended = append_pxf_to_descriptor(
+            append_pac_to_descriptor(
+                legacy.to_string(),
+                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3)),
+            ),
+            Some(group),
+        );
+        assert!(
+            extended.ends_with(
+                r#","pacPoints":3,"pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE","IPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3}"#
+            ),
+            "pxf group appends last, after the pac group: {extended}"
+        );
+        assert_ne!(
+            experiment_history_input_hash(&extended),
+            experiment_history_input_hash(legacy),
+            "pxf group hashes distinctly"
+        );
+    }
+
+    /// Save-builder PXF emission (every kind): toggle on stores the
+    /// PXF group (after the PAC group's position, before `persist`;
+    /// `pxfInputSources` the typed array in order); toggle off
+    /// stores no keys and never parses the fields; toggle on with a
+    /// blank sources field is the named refusal (nothing stored).
+    /// Duplicate sources pass the builder's shape parse (the store
+    /// validator refuses them at save, before anything is stored).
+    #[test]
+    fn experiment_save_spec_emits_pxf_for_every_kind_only_when_toggle_on() {
+        let mut texts = experiment_save_texts_for_tests();
+        texts.simulate_pxf_input_sources = "abc,".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("pxfPeriod").is_none(),
+                "toggle-off {kind} save stores no pxfPeriod: {spec:?}"
+            );
+        }
+        texts.experiment_pxf_measure = true;
+        texts.simulate_pss_period = "0.001".to_string();
+        texts.simulate_hb_harmonics = "1".to_string();
+        texts.simulate_ac_start = "200".to_string();
+        texts.simulate_ac_stop = "20000".to_string();
+        texts.simulate_ac_points = "3".to_string();
+        texts.simulate_pxf_input_sources = "VPROBE, IPROBE".to_string();
+        texts.corners_persist = true;
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} pxf spec: {error}"));
+            assert_eq!(
+                spec.get("pxfPeriod").and_then(JsonValue::as_f64),
+                Some(0.001),
+                "{kind} pxfPeriod: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("pxfHarmonics").and_then(JsonValue::as_f64),
+                Some(1.0),
+                "{kind} pxfHarmonics: {spec:?}"
+            );
+            let sources = spec
+                .get("pxfInputSources")
+                .and_then(JsonValue::as_array)
+                .expect("pxfInputSources array");
+            assert_eq!(sources.len(), 2, "{kind} pxfInputSources: {spec:?}");
+            assert_eq!(sources[0].as_str(), Some("VPROBE"), "{kind} sources[0]");
+            assert_eq!(sources[1].as_str(), Some("IPROBE"), "{kind} sources[1]");
+            assert_eq!(
+                spec.get("pxfStartFrequency").and_then(JsonValue::as_f64),
+                Some(200.0),
+                "{kind} pxfStartFrequency: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("pxfStopFrequency").and_then(JsonValue::as_f64),
+                Some(20000.0),
+                "{kind} pxfStopFrequency: {spec:?}"
+            );
+            assert_eq!(
+                spec.get("pxfPoints").and_then(JsonValue::as_f64),
+                Some(3.0),
+                "{kind} pxfPoints: {spec:?}"
+            );
+            assert!(
+                spec.get("pacPeriod").is_none()
+                    && spec.get("noiseFreq").is_none()
+                    && spec.get("acFreq").is_none(),
+                "{kind} pxf save stores no prior-mode keys: {spec:?}"
+            );
+        }
+        // Blank sources under the toggle: the named chip-parser
+        // refusal, failing the whole build (nothing stored).
+        texts.simulate_pxf_input_sources = "".to_string();
+        let error = experiment_save_spec("corners", &texts).expect_err("blank pxf sources");
+        assert!(
+            error.contains("simulate PXF input sources is required"),
+            "{error}"
+        );
+        // Duplicate sources pass the builder shape (the landed
+        // split: the store validator refuses duplicates at save by
+        // name; the core refuses them at run).
+        texts.simulate_pxf_input_sources = "VPROBE,VPROBE".to_string();
+        let spec = experiment_save_spec("corners", &texts).expect("duplicate spec builds");
+        let sources = spec
+            .get("pxfInputSources")
+            .and_then(JsonValue::as_array)
+            .expect("duplicate sources array");
+        assert_eq!(
+            sources.len(),
+            2,
+            "builder keeps duplicates verbatim: {spec:?}"
+        );
+    }
+
+    /// PXF load mirror (bypassing the store): a valid group loads
+    /// its texts into the shared fields (sources comma-joined
+    /// `", "`); grouping, value, array-shape, count, duplicate,
+    /// progression, and DC-crossing failures name the landed
+    /// validator wordings; the toggle reader resolves valid/absent
+    /// and the PAC mutual exclusion.
+    #[test]
+    fn experiment_pxf_load_mirrors_validator_grouping_values_and_dc_crossing() {
+        let stored = stored_experiment_for_load(
+            "pxf-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE","IPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("valid pxf load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulatePssPeriod).as_deref(),
+            Some("0.001")
+        );
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateHbHarmonics).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulatePxfInputSources).as_deref(),
+            Some("VPROBE, IPROBE"),
+            "stored array rides the pxf inputs field comma-joined"
+        );
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateAcStart).as_deref(),
+            Some("200")
+        );
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateAcStop).as_deref(),
+            Some("20000")
+        );
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateAcPoints).as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            experiment_pxf_measure(&stored).expect("pxf toggle"),
+            Some(true)
+        );
+
+        let plain = stored_experiment_for_load(
+            "plain-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+        );
+        assert_eq!(experiment_pxf_measure(&plain).expect("absent pxf"), None);
+
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000}"#,
+                "'pxfPeriod' requires 'pxfPoints'; pxfPeriod, pxfHarmonics, pxfInputSources, pxfStartFrequency, pxfStopFrequency and pxfPoints must be given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":"VPROBE","pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3}"#,
+                "'pxfInputSources' must be an array",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"," "],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3}"#,
+                "'pxfInputSources[1]' must be a non-blank string",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["A","B","C","D","E","F","G","H","I"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3}"#,
+                "'pxfInputSources' must contain between 1 and 8 entries, found '9'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE","VPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3}"#,
+                "'pxfInputSources' contains duplicate probe 'VPROBE' at indices 0 and 1",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":65}"#,
+                "'pxfPoints' must be between 1 and 64, found '65'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":20000,"pxfStopFrequency":200,"pxfPoints":3}"#,
+                "'pxfStopFrequency' must be greater than or equal to 'pxfStartFrequency', found pxfStartFrequency '20000' and pxfStopFrequency '200'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1000,"pxfStopFrequency":1000,"pxfPoints":1}"#,
+                "'pxfStartFrequency'/'pxfStopFrequency' must not cross DC at a sideband",
+            ),
+        ] {
+            let stored = stored_experiment_for_load("bad-pxf", "corners", spec_text);
+            let error = experiment_panel_load(&stored).expect_err("invalid pxf member refused");
+            assert!(error.contains(needle), "{spec_text}: {error}");
+        }
+        // DC-crossing needle detail: sideband k = -1 at f0 = 1000 Hz.
+        let crossing = stored_experiment_for_load(
+            "pxf-crossing",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1000,"pxfStopFrequency":1000,"pxfPoints":1}"#,
+        );
+        let error = experiment_panel_load(&crossing).expect_err("dc crossing refused");
+        assert!(
+            error.contains("crosses DC at sideband k = -1") && error.contains("harmonics = 1"),
+            "{error}"
+        );
+        // PXF beside PAC: the toggle reader names the mutual
+        // exclusion (the PAC group itself is valid).
+        let both = stored_experiment_for_load(
+            "pxf-pac",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3}"#,
+        );
+        let error = experiment_pxf_measure(&both).expect_err("pxf beside pac refused");
+        assert!(
+            error.contains(
+                "'pacPeriod'/'pxfPeriod' are mutually exclusive; pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource and pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be given together"
+            ),
+            "{error}"
+        );
+        let error = experiment_panel_load(&both).expect_err("pxf beside pac load refused");
+        assert!(
+            error.contains("'pacPeriod'/'pxfPeriod' are mutually exclusive"),
+            "{error}"
+        );
+    }
+
     /// Save-builder PAC emission (every kind): toggle on stores the
     /// PAC group (after the noiseFreq's position, before `persist`;
     /// `pacInputSource` only when typed non-empty); toggle off
@@ -79478,6 +81345,1152 @@ mod tests {
             );
             assert_eq!(
                 window.find("inspector-experiment-noise-toggle").selected(),
+                Some(false)
+            );
+        })
+        .unwrap();
+    }
+
+    /// The nine experiment measure toggles are mutually exclusive:
+    /// each chip starts off; enabling any one clears the other
+    /// eight (and the form bools mirror the chips); toggling the on
+    /// one off leaves all off.
+    ///
+    /// Tall-window rationale: `pxf_rc_workbench`'s. This test is
+    /// also the 288 px row-fit measurement for the ninth chip:
+    /// joining the AC/noise/PAC micro-row (three chips) was measured
+    /// first and missed (clicks at the chip's centre left it off,
+    /// so its field rows never rendered), earning the PXF chip its
+    /// own micro-row below (`experiment_pxf_measure_row`), where
+    /// this probe asserts it visible and clickable.
+    #[gpui_kit::test]
+    fn experiment_pxf_toggles_are_mutually_exclusive(cx: &mut TestAppContext) {
+        let (_root, window, content) = pxf_rc_workbench(cx, "experiment-pxf-mutex-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let toggles = |window: &Window| {
+                [
+                    window.find("inspector-experiment-pss-toggle").selected(),
+                    window
+                        .find("inspector-experiment-pss-auto-toggle")
+                        .selected(),
+                    window.find("inspector-experiment-hb-toggle").selected(),
+                    window.find("inspector-experiment-dc-toggle").selected(),
+                    window.find("inspector-experiment-tran-toggle").selected(),
+                    window.find("inspector-experiment-ac-toggle").selected(),
+                    window.find("inspector-experiment-noise-toggle").selected(),
+                    window.find("inspector-experiment-pac-toggle").selected(),
+                    window.find("inspector-experiment-pxf-toggle").selected(),
+                ]
+            };
+            let all_off = [Some(false); 9];
+            assert_eq!(toggles(window), all_off, "all nine chips off");
+            assert!(
+                window.find("inspector-experiment-pxf-toggle").visible(),
+                "pxf chip's own micro-row fits at 288px (visible and clickable)"
+            );
+            let only = |index: usize| {
+                let mut state = [Some(false); 9];
+                state[index] = Some(true);
+                state
+            };
+            let ids = [
+                "inspector-experiment-pss-toggle",
+                "inspector-experiment-pss-auto-toggle",
+                "inspector-experiment-hb-toggle",
+                "inspector-experiment-dc-toggle",
+                "inspector-experiment-tran-toggle",
+                "inspector-experiment-ac-toggle",
+                "inspector-experiment-noise-toggle",
+                "inspector-experiment-pac-toggle",
+                "inspector-experiment-pxf-toggle",
+            ];
+            // Enable PXF, then each other chip in turn (enabling it
+            // clears PXF), re-enabling PXF between probes.
+            window.click(ids[8], cx);
+            assert_eq!(toggles(window), only(8), "pxf on, others off");
+            for (index, id) in ids.iter().enumerate().take(8) {
+                window.click(*id, cx);
+                assert_eq!(
+                    toggles(window),
+                    only(index),
+                    "enabling chip {index} clears pxf"
+                );
+                window.click(ids[8], cx);
+                assert_eq!(toggles(window), only(8), "enabling pxf clears chip {index}");
+            }
+            window.click(ids[8], cx);
+            assert_eq!(toggles(window), all_off, "all off again");
+            window.click(ids[8], cx);
+            let (driven, auto, hb, dc, tran, ac, noise, pac, pxf) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.experiment_pss_measure,
+                    form.experiment_pss_auto_measure,
+                    form.experiment_hb_measure,
+                    form.experiment_dc_measure,
+                    form.experiment_tran_measure,
+                    form.experiment_ac_measure,
+                    form.experiment_noise_measure,
+                    form.experiment_pac_measure,
+                    form.experiment_pxf_measure,
+                )
+            };
+            assert_eq!(
+                (driven, auto, hb, dc, tran, ac, noise, pac, pxf),
+                (false, false, false, false, false, false, false, false, true),
+                "form bools mirror the chips, nine-way mutually exclusive"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Corners with PXF measure on (two-probe sine-LO RC fixture,
+    /// typed list `VPROBE,IPROBE`): the FIRST probe's (VPROBE, the
+    /// voltage probe) k = 0 sideband magnitude at the first input
+    /// frequency (200 Hz) matches the RC closed form in the
+    /// Simulate PAC test's 1e-3 band (the same LTI k = 0 column),
+    /// differs from the operating-point readout (0 V -- the probe's
+    /// DC value), and the history descriptor hashes with the
+    /// trailing PXF group (typed source list included, in order).
+    /// Toggle off first proves the legacy OP readout.
+    ///
+    /// Tall-window rationale: `pxf_rc_workbench`'s (plus the PXF
+    /// field rows that render while the toggle is on).
+    #[gpui_kit::test]
+    fn simulate_corners_pxf_measure_first_k0_matches_rc_closed_form_and_hashes_pxf(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pxf_rc_workbench(cx, "experiment-pxf-corners-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Baseline (all toggles off): the operating point.
+            assert_eq!(
+                window.find("inspector-experiment-pxf-toggle").selected(),
+                Some(false),
+                "pxf measure toggle defaults off"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline corners readout");
+            for ((name, result), _ohms) in baseline.corners.iter().zip([1000.0, 2000.0, 3000.0]) {
+                let value = *result.as_ref().expect("baseline corner ok");
+                assert!(
+                    value.abs() <= 1e-9,
+                    "baseline OP {name} is the probe DC value 0, got {value}"
+                );
+            }
+
+            // PXF measure on: 1 ms LO period, H = 1, typed
+            // VPROBE,IPROBE (first probe VPROBE), sweep 200 Hz ..
+            // 20 kHz at 3 log points (200, 2000, 20000 -- all clear
+            // of the k = -1 DC crossing at the 1 kHz LO frequency).
+            // The first-probe k = 0 value is read at 200 Hz.
+            window.click("inspector-experiment-pxf-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-pxf-toggle").selected(),
+                Some(true),
+                "pxf measure chip toggles on"
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(false),
+                "enabling pxf keeps pac off"
+            );
+            fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("pxf corners readout");
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 2000.0, 3000.0]) {
+                let value = *result.as_ref().expect("pxf corner ok");
+                let exact = pac_rc_k0_exact(ohms);
+                assert!(
+                    (value - exact).abs() <= PAC_K0_BAND,
+                    "pxf {name} first-probe k0 {value} vs closed-form {exact} ({PAC_K0_BAND} band)"
+                );
+                assert!(
+                    value.abs() > 0.1,
+                    "pxf {name} first-probe k0 {value} differs from the OP readout 0"
+                );
+            }
+            assert!(readout.summary.is_some());
+
+            // History: baseline legacy hash, then the PXF-extended
+            // hash (group last, no supply/temp/model members).
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 2, "two recorded corners runs: {records:?}");
+            let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+                "rcpxf",
+                "rval",
+                &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                "out",
+                None,
+            ));
+            let pxf_hash = experiment_history_input_hash(&append_pxf_to_descriptor(
+                simulate_corners_descriptor(
+                    "rcpxf",
+                    "rval",
+                    &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                    "out",
+                    None,
+                ),
+                Some((
+                    0.001,
+                    1,
+                    vec!["VPROBE".to_string(), "IPROBE".to_string()],
+                    200.0,
+                    20000.0,
+                    3,
+                )),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "baseline run keeps the legacy descriptor hash"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(pxf_hash.as_str()),
+                "pxf run hashes with the trailing pxf group"
+            );
+        })
+        .unwrap();
+    }
+
+    /// PXF toggle on with blank/invalid fields (blank period,
+    /// harmonics 0/11, stop < start, points 0/abc, blank/trailing-
+    /// comma sources): the named shared-parser error in the
+    /// inspector slot, the previous corners readout kept verbatim,
+    /// and no history line recorded.
+    ///
+    /// Tall-window rationale: `pxf_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pxf_toggle_on_invalid_fields_keeps_readout_and_no_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pxf_rc_workbench(cx, "experiment-pxf-invalid-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (
+                param_state,
+                values_state,
+                measure_state,
+                period_state,
+                harmonics_state,
+                stop_state,
+                points_state,
+                inputs_state,
+            ) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pss_period.clone(),
+                    form.simulate_hb_harmonics.clone(),
+                    form.simulate_ac_stop.clone(),
+                    form.simulate_ac_points.clone(),
+                    form.simulate_pxf_input_sources.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let kept = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline readout");
+            let history_len = ExperimentStore::read_history(root.path())
+                .expect("history after baseline")
+                .len();
+            assert_eq!(history_len, 1);
+
+            // PXF on with valid fields; then each invalid text in
+            // turn (the mutated field restored valid after its run).
+            window.click("inspector-experiment-pxf-toggle", cx);
+            fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
+            for (field, bad, valid, needle) in [
+                (
+                    "period",
+                    "",
+                    "0.001",
+                    "simulate PSS period is required (blank field)",
+                ),
+                (
+                    "harmonics",
+                    "0",
+                    "1",
+                    "simulate HB harmonics must be an integer between 1 and 10",
+                ),
+                (
+                    "harmonics",
+                    "11",
+                    "1",
+                    "simulate HB harmonics must be an integer between 1 and 10",
+                ),
+                (
+                    "stop",
+                    "100",
+                    "20000",
+                    "simulate PXF stop must be greater than or equal to start",
+                ),
+                (
+                    "points",
+                    "0",
+                    "3",
+                    "simulate PXF points must be a positive integer",
+                ),
+                (
+                    "points",
+                    "abc",
+                    "3",
+                    "simulate PXF points must be a positive integer",
+                ),
+                (
+                    "inputs",
+                    "",
+                    "VPROBE,IPROBE",
+                    "simulate PXF input sources is required (blank field)",
+                ),
+                (
+                    "inputs",
+                    "VPROBE,",
+                    "VPROBE,IPROBE",
+                    "simulate PXF input sources requires a non-empty source name in 'VPROBE,'",
+                ),
+            ] {
+                let state = match field {
+                    "period" => &period_state,
+                    "harmonics" => &harmonics_state,
+                    "stop" => &stop_state,
+                    "inputs" => &inputs_state,
+                    _ => &points_state,
+                };
+                set_input_value(window, cx, state, bad);
+                window.click("inspector-simulate-corners-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid pxf field error")
+                    .to_string();
+                assert!(error.contains(needle), "{field}={bad:?}: {error}");
+                let now = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+                    .expect("kept readout");
+                assert_eq!(
+                    now.corners, kept.corners,
+                    "invalid pxf {field}={bad:?} keeps the readout"
+                );
+                assert_eq!(
+                    ExperimentStore::read_history(root.path())
+                        .expect("history after invalid pxf field")
+                        .len(),
+                    history_len,
+                    "invalid pxf {field}={bad:?} records no history"
+                );
+                set_input_value(window, cx, state, valid);
+            }
+
+            // Closing valid run: finite corners replace the readout.
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("valid pxf readout");
+            for ((name, result), _ohms) in readout.corners.iter().zip([1000.0, 3000.0]) {
+                let value = *result
+                    .as_ref()
+                    .unwrap_or_else(|error| panic!("valid pxf {name} ok: {error}"));
+                assert!(value.is_finite(), "valid pxf {name} finite: {value}");
+            }
+            assert!(readout.summary.is_some());
+        })
+        .unwrap();
+    }
+
+    /// Duplicate PXF probes: the GUI shape parse passes them
+    /// verbatim, so the core duplicate-probe refusal surfaces at
+    /// run time -- named in each corner's own slot through the
+    /// structured-partial contract (the completed sweep still
+    /// records exactly one history line, unlike a parser refusal).
+    ///
+    /// Tall-window rationale: `pxf_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pxf_duplicate_probes_surface_core_named_error_at_run(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pxf_rc_workbench(cx, "experiment-pxf-duplicate-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pxf-toggle", cx);
+            fill_pxf_experiment_fields(window, cx, "VPROBE,VPROBE");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("duplicate pxf readout");
+            assert!(
+                readout.summary.is_none(),
+                "every corner failed: {readout:?}"
+            );
+            for (name, result) in &readout.corners {
+                let error = result.as_ref().expect_err("duplicate probe corner fails");
+                assert!(
+                    error.contains("PXF input_sources contains duplicate probe"),
+                    "pxf {name} core duplicate refusal named at run: {error}"
+                );
+            }
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("history after duplicate run")
+                    .len(),
+                1,
+                "the completed (all-failed) sweep records its one history line"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Monte Carlo with PXF measure on (spot-check): every sample
+    /// measures the first probe's closed-form k = 0 magnitude at
+    /// its drawn resistance (the `pac_rc_k0_exact` band; the first
+    /// typed probe is VPROBE, the voltage probe).
+    ///
+    /// Tall-window rationale: `pxf_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_montecarlo_pxf_measure_matches_first_probe_k0(cx: &mut TestAppContext) {
+        let (_root, window, content) = pxf_rc_workbench(cx, "experiment-pxf-mc-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (seed_state, samples_state, variations_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.monte_carlo_seed.clone(),
+                    form.monte_carlo_samples.clone(),
+                    form.monte_carlo_variations.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &seed_state, "42");
+            set_input_value(window, cx, &samples_state, "3");
+            set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pxf-toggle", cx);
+            fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_monte_carlo
+                .clone()
+                .expect("pxf monte carlo readout");
+            assert_eq!(readout.samples.len(), 3);
+            assert!(
+                readout.summary.is_some(),
+                "pxf samples summarise: {readout:?}"
+            );
+            for (draw, result) in &readout.samples {
+                let value = *result.as_ref().expect("pxf sample ok");
+                let exact = pac_rc_k0_exact(draw["rval"]);
+                assert!(
+                    (value - exact).abs() <= PAC_K0_BAND,
+                    "draw rval={} first-probe k0 {value} vs closed-form {exact} ({PAC_K0_BAND} band)",
+                    draw["rval"]
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Optimize with PXF measure on: every objective evaluation
+    /// runs the PXF sweep, reaching a finite objective at a finite
+    /// in-bounds best point for the target (the first-probe k = 0
+    /// magnitude at rval=2000).
+    ///
+    /// Tall-window rationale: `pxf_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_optimize_pxf_measure_reaches_finite_objective_and_best(cx: &mut TestAppContext) {
+        let (_root, window, content) = pxf_rc_workbench(cx, "experiment-pxf-opt-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, target_state, measure_state, maxiter_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.optimize_params.clone(),
+                    form.optimize_target.clone(),
+                    form.corners_measure.clone(),
+                    form.optimize_max_iterations.clone(),
+                )
+            };
+            set_input_value(window, cx, &params_state, "rval=500:3000:1000");
+            set_input_value(
+                window,
+                cx,
+                &target_state,
+                &format!("{:.10e}", pac_rc_k0_exact(2000.0)),
+            );
+            set_input_value(window, cx, &measure_state, "out");
+            set_input_value(window, cx, &maxiter_state, "200");
+            window.click("inspector-experiment-pxf-toggle", cx);
+            fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_optimize
+                .clone()
+                .expect("pxf optimize readout");
+            assert!(
+                readout.objective.is_finite(),
+                "pxf objective is finite (not the objective-none failure): {readout:?}"
+            );
+            let best = readout.parameters["rval"];
+            assert!(
+                best.is_finite() && (500.0..=3000.0).contains(&best),
+                "pxf best rval {best} is finite and in bounds: {readout:?}"
+            );
+            assert_eq!(readout.history_length, readout.iterations + 1);
+        })
+        .unwrap();
+    }
+
+    /// Sensitivity with PXF measure on: the nominal output is the
+    /// closed-form first-probe k = 0 magnitude at the declared
+    /// rval, and the central-difference gradient/sensitivity match
+    /// the analytic derivative (sign and magnitude -- negative: the
+    /// magnitude falls as rval grows).
+    ///
+    /// Tall-window rationale: `pxf_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_sensitivity_pxf_gradient_matches_analytic_sign_and_magnitude(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = pxf_rc_workbench(cx, "experiment-pxf-sens-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (form.sensitivity_params.clone(), form.corners_measure.clone())
+            };
+            set_input_value(window, cx, &params_state, "rval");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pxf-toggle", cx);
+            fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("pxf sensitivity readout");
+            let exact_nominal = pac_rc_k0_exact(1000.0);
+            assert!(
+                (readout.nominal_output - exact_nominal).abs() <= PAC_K0_BAND,
+                "pxf nominal {} vs closed-form {exact_nominal} ({PAC_K0_BAND} band)",
+                readout.nominal_output
+            );
+            let gradient = readout.gradient["rval"];
+            let analytic_grad = pac_rc_k0_gradient_exact(1000.0);
+            assert!(
+                gradient < 0.0,
+                "first-probe k0 magnitude falls with rval: gradient {gradient}"
+            );
+            assert!(
+                (gradient - analytic_grad).abs() <= 0.1 * analytic_grad.abs(),
+                "pxf gradient {gradient} vs analytic {analytic_grad:e} (10% band)"
+            );
+            let analytic_rel = analytic_grad * 1000.0 / exact_nominal;
+            let sensitivity = readout.sensitivities["rval"];
+            assert!(
+                sensitivity < 0.0,
+                "relative sensitivity is negative (negative gradient over positive magnitude): {sensitivity}"
+            );
+            assert!(
+                (sensitivity - analytic_rel).abs() <= 0.1,
+                "pxf sensitivity {sensitivity} vs analytic {analytic_rel:e} (0.1 band)"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Persisted PXF corners: each successful corner stores a run
+    /// whose manifest analysis is `pxf`, and the existing
+    /// auto-collect path gains those ids in corner order.
+    ///
+    /// Tall-window rationale: `pxf_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_persisted_pxf_corners_manifest_is_pxf_and_auto_collects(cx: &mut TestAppContext) {
+        let (root, window, content) = pxf_rc_workbench(cx, "experiment-pxf-persist-demo");
+        let results_dir = root.path().join(".icstudio/results");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pxf-toggle", cx);
+            fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let workbench = content.read(cx);
+            let readout = workbench
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("pxf corners readout");
+            let run_ids: Vec<String> = readout
+                .persisted_runs
+                .iter()
+                .map(|run| run.clone().expect("persisted run id per corner"))
+                .collect();
+            assert_eq!(run_ids.len(), 2, "two pxf corners persisted: {run_ids:?}");
+            for run_id in &run_ids {
+                assert!(
+                    run_id.starts_with("rcpxf-pxf-"),
+                    "persisted pxf run id names the analysis: {run_id}"
+                );
+            }
+            assert_eq!(
+                workbench.waveform_family_runs, run_ids,
+                "persisted pxf corner ids auto-collected in order"
+            );
+        })
+        .unwrap();
+
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let family_ids = cx.update(|app| content.read(app).waveform_family_runs.clone());
+        let mut expected_listed = family_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+        for run_id in &family_ids {
+            let set = ResultStore::open(&results_dir.join(run_id)).expect("open persisted run");
+            assert_eq!(
+                set.manifest().analysis,
+                "pxf",
+                "persisted run {run_id} manifest analysis is pxf"
+            );
+            assert_eq!(set.manifest().run_id, *run_id);
+        }
+    }
+
+    /// GUI save round-trip (corners, PXF RC fixture): with the PXF
+    /// toggle on, Save stores the PXF group (builder-emitted last
+    /// among the measure keys, before `persist`; the typed source
+    /// list as an array in order); scrambling the fields + toggle
+    /// off and Showing the setup restores the toggle and the stored
+    /// texts (immediate path; the sources array rides the pxf
+    /// inputs field comma-joined with `", "`).
+    ///
+    /// Tall-window rationale: `pxf_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_pxf_save_then_show_restores_toggle_and_fields(cx: &mut TestAppContext) {
+        let (root, window, content) = pxf_rc_workbench(cx, "experiment-pxf-save-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, period_state, inputs_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pss_period.clone(),
+                    form.simulate_pxf_input_sources.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pxf-toggle", cx);
+            fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-experiment-name-input",
+                "pxf-corners",
+            );
+            window.click("inspector-simulate-corners-save-button", cx);
+            assert!(
+                window.try_find("experiment-save-confirmation").is_some(),
+                "pxf corners save confirms"
+            );
+            assert!(window.try_find("experiment-error").is_none());
+
+            // Scramble, then show: the stored texts restore both.
+            set_input_value(window, cx, &period_state, "9");
+            set_input_value(window, cx, &inputs_state, "X");
+            window.click("inspector-experiment-pxf-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-pxf-toggle").selected(),
+                Some(false)
+            );
+            window.click("experiment-show-pxf-corners", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-pxf-toggle").selected(),
+                Some(true),
+                "shown pxf setup restores the toggle on"
+            );
+            for chip in [
+                "inspector-experiment-pss-toggle",
+                "inspector-experiment-pss-auto-toggle",
+                "inspector-experiment-hb-toggle",
+                "inspector-experiment-dc-toggle",
+                "inspector-experiment-tran-toggle",
+                "inspector-experiment-ac-toggle",
+                "inspector-experiment-noise-toggle",
+                "inspector-experiment-pac-toggle",
+            ] {
+                assert_eq!(
+                    window.find(chip).selected(),
+                    Some(false),
+                    "shown pxf setup keeps {chip} off"
+                );
+            }
+            assert_eq!(
+                window.find("inspector-simulate-pss-period-input").value(),
+                Some("0.001"),
+                "shown pxfPeriod restores the period field"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-hb-harmonics-input").value(),
+                Some("1"),
+                "shown pxfHarmonics restores the harmonics field"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-ac-start-input").value(),
+                Some("200"),
+                "shown pxfStartFrequency restores the start field"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-ac-stop-input").value(),
+                Some("20000"),
+                "shown pxfStopFrequency restores the stop field"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-ac-points-input").value(),
+                Some("3"),
+                "shown pxfPoints restores the points field"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pxf-input-sources-input")
+                    .value(),
+                Some("VPROBE, IPROBE"),
+                "shown pxfInputSources restores the inputs field (comma-joined)"
+            );
+        })
+        .unwrap();
+
+        let stored = ExperimentStore::open(root.path(), "pxf-corners").expect("open saved pxf");
+        assert_eq!(
+            stored.spec.get("pxfPeriod").and_then(JsonValue::as_f64),
+            Some(0.001),
+            "saved pxfPeriod: {:?}",
+            stored.spec
+        );
+        let sources = stored
+            .spec
+            .get("pxfInputSources")
+            .and_then(JsonValue::as_array)
+            .expect("saved pxfInputSources array");
+        assert_eq!(sources.len(), 2, "saved pxfInputSources: {:?}", stored.spec);
+        assert_eq!(sources[0].as_str(), Some("VPROBE"));
+        assert_eq!(sources[1].as_str(), Some("IPROBE"));
+        assert!(
+            stored.spec.get("pssPeriod").is_none()
+                && stored.spec.get("pssAutoPeriod").is_none()
+                && stored.spec.get("hbPeriod").is_none()
+                && stored.spec.get("dcSource").is_none()
+                && stored.spec.get("tranStop").is_none()
+                && stored.spec.get("acFreq").is_none()
+                && stored.spec.get("noiseFreq").is_none()
+                && stored.spec.get("pacPeriod").is_none(),
+            "pxf save stores no prior-mode keys: {:?}",
+            stored.spec
+        );
+        let path =
+            icstudio_project::ExperimentStore::path(root.path(), "pxf-corners").expect("path");
+        let text = std::fs::read_to_string(&path).expect("read stored experiment");
+        assert!(
+            text.contains(r#""pxfPeriod":0.001"#)
+                && text.contains(r#""pxfInputSources":["VPROBE","IPROBE"]"#)
+                && text.contains(r#""pxfPoints":3"#),
+            "stored file carries the pxf group: {text}"
+        );
+    }
+
+    /// Queued-path PXF load: a show clicked with no schematic open
+    /// queues the PXF group + toggle, and creating the next form
+    /// seeds the period/harmonics/sweep/inputs fields with the exact
+    /// stored texts and the PXF toggle on.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_pxf_group(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-pxf",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-pxf",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE","IPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-pxf", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-pxf-toggle").selected(),
+                Some(true),
+                "queued pxf group turns the pxf toggle on at form creation"
+            );
+            for chip in [
+                "inspector-experiment-pss-toggle",
+                "inspector-experiment-pss-auto-toggle",
+                "inspector-experiment-hb-toggle",
+                "inspector-experiment-dc-toggle",
+                "inspector-experiment-tran-toggle",
+                "inspector-experiment-ac-toggle",
+                "inspector-experiment-noise-toggle",
+                "inspector-experiment-pac-toggle",
+            ] {
+                assert_eq!(
+                    window.find(chip).selected(),
+                    Some(false),
+                    "queued pxf group keeps {chip} off"
+                );
+            }
+        })
+        .unwrap();
+
+        let (period_text, harmonics_text, start_text, stop_text, points_text, inputs_text, pxf) =
+            cx.update(|app| {
+                let form = content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.simulate_pss_period.read(app).value().to_string(),
+                    form.simulate_hb_harmonics.read(app).value().to_string(),
+                    form.simulate_ac_start.read(app).value().to_string(),
+                    form.simulate_ac_stop.read(app).value().to_string(),
+                    form.simulate_ac_points.read(app).value().to_string(),
+                    form.simulate_pxf_input_sources
+                        .read(app)
+                        .value()
+                        .to_string(),
+                    form.experiment_pxf_measure,
+                )
+            });
+        assert_eq!(period_text, "0.001", "queued pxfPeriod seeds its field");
+        assert_eq!(harmonics_text, "1", "queued pxfHarmonics seeds its field");
+        assert_eq!(
+            start_text, "200",
+            "queued pxfStartFrequency seeds its field"
+        );
+        assert_eq!(
+            stop_text, "20000",
+            "queued pxfStopFrequency seeds its field"
+        );
+        assert_eq!(points_text, "3", "queued pxfPoints seeds its field");
+        assert_eq!(
+            inputs_text, "VPROBE, IPROBE",
+            "queued pxfInputSources seeds its field (comma-joined)"
+        );
+        assert!(pxf, "queued pxf group seeds the pxf toggle on");
+    }
+
+    /// PXF-beside-PAC hand-written spec, via a direct file fixture
+    /// bypassing `save_new` (the setup is seeded valid, the
+    /// workbench lists it, then the file is overwritten with a spec
+    /// carrying both the PAC group and the PXF group): the show
+    /// fails naming the PAC/PXF mutual exclusion (the store
+    /// validator's wording, whether the refusal comes from
+    /// `ExperimentStore::open` or from the panel extraction's
+    /// defensive check -- the bypassing-store unit test above
+    /// covers the latter directly) and leaves every field and
+    /// toggle untouched.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_pxf_beside_pac_names_mutual_exclusion_and_keeps_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-pxf-beside-pac",
+            &[(
+                "corner-both-pxf",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            )],
+        );
+        let (param_state, values_state, measure_state, period_state) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.corners_param.clone(),
+                form.corners_values.clone(),
+                form.corners_measure.clone(),
+                form.simulate_pss_period.clone(),
+            )
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "old-param");
+            set_input_value(window, cx, &values_state, "old-values");
+            set_input_value(window, cx, &measure_state, "old-measure");
+            set_input_value(window, cx, &period_state, "old-period");
+
+            // Overwrite the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "corner-both-pxf")
+                    .expect("experiment path"),
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3}}"#,
+            )
+            .expect("overwrite stored experiment");
+
+            window.click("experiment-show-corner-both-pxf", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "'pacPeriod'/'pxfPeriod' are mutually exclusive; \
+                     pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource and pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not be given together"
+                ),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel, and
+            // no measure toggle moved.
+            assert_eq!(param_state.read(cx).value().to_string(), "old-param");
+            assert_eq!(values_state.read(cx).value().to_string(), "old-values");
+            assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
+            assert_eq!(period_state.read(cx).value().to_string(), "old-period");
+            assert_eq!(
+                window.find("inspector-experiment-pxf-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
                 Some(false)
             );
         })
@@ -101284,6 +104297,8 @@ END LIBRARY
             simulate_ac_points: "".to_string(),
             simulate_pac_input_source: "".to_string(),
             experiment_pac_measure: false,
+            simulate_pxf_input_sources: "".to_string(),
+            experiment_pxf_measure: false,
             simulate_model_package: SimulationModelPackageChoice::Level1,
             simulate_structural_package: SimulationStructuralPackageChoice::Sky130,
             structural_registry: "".to_string(),
