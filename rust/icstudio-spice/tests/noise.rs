@@ -135,6 +135,121 @@ fn flicker_noise_falls_as_one_over_f() {
 }
 
 #[test]
+fn af_negative_with_kf_rejected_by_name_on_mosfet_and_resistor_fixtures() {
+    // OP mirror of the PNoise named rejection: AF < 0 with KF > 0
+    // refused at OP-noise entry on a conducting MOSFET (|Id|^AF
+    // finite but unbounded/inverted as Id -> 0) and on a
+    // resistor-only circuit (parameter-bound refusal, before any
+    // source is stamped). KF*|Id|^AF would be singular (infinite)
+    // at Id = 0 (pre-change probe: off device, densities = inf).
+    let parameters = NoiseParameters {
+        flicker_kf: 1.0e-6,
+        flicker_af: -1.0,
+        ..NoiseParameters::default()
+    };
+    let error = common_source(0.6, 100.0, 1.0e5)
+        .noise_with_parameters("out", "VIN", 1.0, 1.0e3, 3, &parameters)
+        .expect_err("AF<0 with KF>0 must be refused by name (MOSFET fixture)");
+    let message = error.to_string();
+    println!("OP AF<0+KF>0 rejection (MOSFET): {message}");
+    assert!(
+        message.contains("OP noise flicker AF is negative (-1)"),
+        "{message}"
+    );
+    assert!(message.contains("with KF > 0 (0.000001)"), "{message}");
+    assert!(message.contains("KF*|Id|^AF"), "{message}");
+    assert!(message.contains("Id = 0"), "{message}");
+    assert!(message.contains("set KF = 0"), "{message}");
+    assert!(message.contains("AF >= 0"), "{message}");
+
+    // Resistor-only fixture: same entry refusal (no MOSFET needed).
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source_ac("VIN", input, ground, 0.0, Complex::real(1.0));
+    circuit.resistor("R1", input, output, 1000.0);
+    circuit.resistor("R2", output, ground, 1000.0);
+    let error = circuit
+        .noise_with_parameters("out", "VIN", 1.0, 1.0e3, 3, &parameters)
+        .expect_err("AF<0 with KF>0 must be refused by name (resistor fixture)");
+    let message = error.to_string();
+    println!("OP AF<0+KF>0 rejection (resistor): {message}");
+    assert!(
+        message.contains("OP noise flicker AF is negative (-1)"),
+        "{message}"
+    );
+
+    // The default-parameter entry (Circuit::noise, also the
+    // simulate Noise arm's path) is unaffected: AF = 1 by default.
+    let result = common_source(0.6, 100.0, 1.0e5)
+        .noise("out", "VIN", 1.0e3, 1.0e3, 1)
+        .unwrap();
+    assert!(result.output_density[0].is_finite() && result.output_density[0] > 0.0);
+}
+
+#[test]
+fn kf_zero_af_negative_is_exact_legacy_thermal_only() {
+    // KF == 0 with AF < 0 stays admitted and byte-identical:
+    // flicker_density returns 0.0 before any powf, so AF is inert.
+    // Recorded pre-change density for this fixture (common_source
+    // 0.6 V / 100 V / 1e5 ohm, 1 kHz, KF = 0): measured before this
+    // change; the AF = 1 KF = 0 run must match it bit-for-bit too.
+    let recorded = 2.2267189910939988e-13_f64;
+    let circuit = common_source(0.6, 100.0, 1.0e5);
+    let off = NoiseParameters {
+        flicker_kf: 0.0,
+        flicker_af: -1.0,
+        ..NoiseParameters::default()
+    };
+    let result = circuit
+        .noise_with_parameters("out", "VIN", 1.0e3, 1.0e3, 1, &off)
+        .unwrap();
+    assert!(result.output_density[0].is_finite());
+    assert_eq!(
+        result.output_density[0], recorded,
+        "KF=0 AF<0 must reproduce the exact pre-change thermal-only density"
+    );
+    let inert = NoiseParameters {
+        flicker_kf: 0.0,
+        flicker_af: 1.0,
+        ..off
+    };
+    let reference = circuit
+        .noise_with_parameters("out", "VIN", 1.0e3, 1.0e3, 1, &inert)
+        .unwrap();
+    assert_eq!(reference.output_density, result.output_density);
+}
+
+#[test]
+fn af_zero_with_kf_is_valid_finite_flicker_floor() {
+    // AF = 0 with KF > 0: numerator KF/(Cox L^2) independent of Id,
+    // still 1/f in frequency. Finite at 1 Hz and 1 kHz with the
+    // exact 1000x ratio; recorded pre-change 1 kHz density pinned.
+    let circuit = common_source(0.6, 100.0, 1.0e5);
+    let parameters = NoiseParameters {
+        flicker_kf: 1.0e-6,
+        flicker_af: 0.0,
+        ..NoiseParameters::default()
+    };
+    let low = circuit
+        .noise_with_parameters("out", "VIN", 1.0, 1.0, 1, &parameters)
+        .unwrap();
+    let high = circuit
+        .noise_with_parameters("out", "VIN", 1.0e3, 1.0e3, 1, &parameters)
+        .unwrap();
+    assert!(low.output_density[0].is_finite() && low.output_density[0] > 0.0);
+    assert!(high.output_density[0].is_finite() && high.output_density[0] > 0.0);
+    assert_eq!(high.output_density[0], 579.1841371143687_f64);
+    assert!(
+        relative(low.output_density[0] / high.output_density[0], 1000.0) < 1e-9,
+        "AF=0 flicker must still fall as 1/f: {} -> {}",
+        low.output_density[0],
+        high.output_density[0]
+    );
+}
+
+#[test]
 fn input_referred_noise_is_output_over_gain_squared() {
     let mut circuit = Circuit::new();
     let vdd = circuit.node("vdd");

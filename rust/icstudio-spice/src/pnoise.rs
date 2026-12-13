@@ -229,9 +229,11 @@
 //! gate in `tests/pnoise.rs`). `AF < 0` with `KF > 0` is refused
 //! by name in [`PnoiseOptions::validate`]: `|Id|^AF` is singular at
 //! the `Id = 0` crossings every switching trajectory makes (the
-//! same latent issue exists on the OP path, where it is flagged
-//! here but not fixed -- `AF < 0` with `KF == 0` stays admitted
-//! and is the exact legacy flicker-off behaviour).
+//! OP path applies the mirror named rejection at its entry,
+//! [`Circuit::noise_with_parameters`] -- see
+//! [`crate::noise`] "Parameter bounds"; `AF < 0` with `KF == 0`
+//! stays admitted on both paths and is the exact legacy
+//! flicker-off behaviour).
 //!
 //! ### Input referral (D1-PXF pair, phase-1 core)
 //!
@@ -508,8 +510,9 @@ impl PnoiseOptions {
         // PNoise-specific flicker guard (module docs): with
         // KF > 0 the POST numerator KF*|Id|^AF is singular at
         // Id = 0 crossings when AF < 0. NoiseParameters itself
-        // admits any finite AF (the OP latent issue, flagged not
-        // fixed); KF == 0 keeps AF < 0 admitted (legacy off).
+        // admits any finite AF (each analysis adds its own guard:
+        // PNoise here, OP noise in `noise_with_parameters`);
+        // KF == 0 keeps AF < 0 admitted (legacy off).
         if self.noise.flicker_kf > 0.0 && self.noise.flicker_af < 0.0 {
             return Err(invalid(format!(
                 "PNoise flicker AF is negative ({}) with KF > 0 ({}): the POST \

@@ -53,6 +53,25 @@
 //! `integral S df = integral S f d(ln f)`, so a `1/f` spectrum integrates
 //! exactly and a flat spectrum converges as the log-spaced points are refined.
 //! A single frequency point has zero bandwidth and integrates to zero.
+//!
+//! # Parameter bounds (flicker)
+//!
+//! `AF < 0` with `KF > 0` is refused by name at OP-noise entry
+//! ([`Circuit::noise_with_parameters`], which [`Circuit::noise`]
+//! delegates to with the defaults): the flicker numerator
+//! `KF |Id|^AF / (Cox L^2)` is multiplied by `1/f`, and with
+//! `AF < 0`, `|Id|^AF` is singular at `Id = 0` (`0` to a negative
+//! power is infinite), giving an infinite density at every sweep
+//! frequency `f > 0` for an off device and a finite but unbounded,
+//! `Id`-inverted numerator as `Id -> 0` for a conducting one. The
+//! sweep itself never includes `f = 0` (`ac_frequencies` requires
+//! `0 < start`), so `f = 0` is not the mechanism. `AF = 0` with
+//! `KF > 0` stays admitted (the numerator is `KF / (Cox L^2)`
+//! regardless of `Id`, still shaped by `1/f`). `KF == 0` with any
+//! finite `AF` stays admitted and unchanged: [`flicker_density`]
+//! returns exactly `0.0` before any `powf`, the exact legacy
+//! flicker-off behaviour. The periodic-noise path applies the
+//! mirror rejection in [`crate::PnoiseOptions::validate`].
 
 use crate::{
     Circuit, Complex, Element, SimError, ac_frequencies, bsim4_operating_point,
@@ -110,6 +129,13 @@ impl Default for NoiseParameters {
 impl NoiseParameters {
     /// Checks that every parameter is finite and physical: positive
     /// temperature and oxide capacitance, non-negative `gamma` and `KF`.
+    ///
+    /// This shared validator deliberately admits any finite `AF`:
+    /// the `AF < 0` with `KF > 0` combination is refused per
+    /// analysis -- at OP-noise entry in [`Circuit::noise_with_parameters`]
+    /// and in periodic noise by [`crate::PnoiseOptions::validate`] --
+    /// so each analysis names its own convention in its refusal
+    /// (module docs, "Parameter bounds").
     pub fn validate(&self) -> Result<(), SimError> {
         if !self.temperature_k.is_finite() || self.temperature_k <= 0.0 {
             return Err(invalid("noise temperature must be finite and positive"));
@@ -130,6 +156,33 @@ impl NoiseParameters {
         }
         Ok(())
     }
+}
+
+/// OP-noise flicker bound (module docs, "Parameter bounds").
+///
+/// With `KF > 0` and `AF < 0` the flicker numerator
+/// `KF |Id|^AF / (Cox L^2)` is singular at `Id = 0`: `0` to a
+/// negative power is infinite, so an off device stamps an infinite
+/// flicker density at every `f > 0`, and a conducting device gets a
+/// finite numerator that grows without bound (and inverts in `Id`)
+/// as `Id -> 0`. Refused here, once, at OP-noise entry -- the
+/// mirror of the periodic-noise guard in
+/// [`crate::PnoiseOptions::validate`], placed after the shared
+/// [`NoiseParameters::validate`] so each analysis names its own
+/// convention. `KF == 0` keeps any finite `AF` admitted (the exact
+/// legacy flicker-off behaviour: [`flicker_density`] returns `0.0`
+/// before any `powf`), and `AF = 0` with `KF > 0` is admitted.
+fn validate_op_flicker(parameters: &NoiseParameters) -> Result<(), SimError> {
+    if parameters.flicker_kf > 0.0 && parameters.flicker_af < 0.0 {
+        return Err(invalid(format!(
+            "OP noise flicker AF is negative ({}) with KF > 0 ({}): the flicker \
+             numerator KF*|Id|^AF is singular at Id = 0 at the operating \
+             point; refusing AF < 0 with KF > 0 in OP noise (set KF = 0 for \
+             the flicker-off legacy behaviour, or use AF >= 0)",
+            parameters.flicker_af, parameters.flicker_kf
+        )));
+    }
+    Ok(())
 }
 
 /// Output-referred and input-referred noise over a frequency sweep.
@@ -215,6 +268,11 @@ impl Circuit {
     }
 
     /// Noise analysis with explicit noise-model parameters.
+    ///
+    /// Validates `parameters` (shared [`NoiseParameters::validate`],
+    /// then the OP flicker bound [`validate_op_flicker`]: `AF < 0`
+    /// with `KF > 0` is refused by name) before any sweep or
+    /// operating-point work.
     pub fn noise_with_parameters(
         &self,
         output_node: &str,
@@ -225,6 +283,7 @@ impl Circuit {
         parameters: &NoiseParameters,
     ) -> Result<NoiseResult, SimError> {
         parameters.validate()?;
+        validate_op_flicker(parameters)?;
         let frequencies = ac_frequencies(start_frequency, stop_frequency, points)?;
         let output = self
             .node_names()
@@ -448,6 +507,9 @@ pub(crate) fn diode_noise_psd(current_a: f64, conductance_s: f64, temperature_k:
 /// [`crate::pnoise`]), so the OP and periodic-noise flicker numerators
 /// cannot drift. Returns exactly `0.0` when `KF == 0` (including at
 /// `Id == 0`, where a negative `AF` would otherwise be singular).
+/// The `KF > 0` with `AF < 0` combination never reaches here from
+/// either analysis: OP noise refuses it in [`validate_op_flicker`]
+/// and periodic noise in [`crate::PnoiseOptions::validate`].
 pub(crate) fn flicker_density(
     parameters: &NoiseParameters,
     drain_current: f64,
@@ -480,4 +542,50 @@ fn integrate(frequencies: &[f64], density: &[f64]) -> f64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_flicker_bound_rejects_negative_af_with_positive_kf_by_name() {
+        let parameters = NoiseParameters {
+            flicker_kf: 1.0e-25,
+            flicker_af: -1.0,
+            ..NoiseParameters::default()
+        };
+        // The shared validator admits any finite AF (per-analysis
+        // guards name their own convention); the OP guard refuses.
+        parameters
+            .validate()
+            .expect("shared validator admits finite AF");
+        let error = validate_op_flicker(&parameters).expect_err("AF<0 with KF>0 refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("OP noise flicker AF is negative (-1)"),
+            "{message}"
+        );
+        assert!(message.contains("KF*|Id|^AF"), "{message}");
+        assert!(message.contains("Id = 0"), "{message}");
+        assert!(message.contains("set KF = 0"), "{message}");
+        assert!(message.contains("AF >= 0"), "{message}");
+    }
+
+    #[test]
+    fn op_flicker_bound_admits_kf_zero_and_af_zero() {
+        let off = NoiseParameters {
+            flicker_kf: 0.0,
+            flicker_af: -1.0,
+            ..NoiseParameters::default()
+        };
+        validate_op_flicker(&off).expect("AF<0 with KF=0 admitted (legacy flicker-off)");
+        let flat = NoiseParameters {
+            flicker_kf: 1.0e-25,
+            flicker_af: 0.0,
+            ..NoiseParameters::default()
+        };
+        validate_op_flicker(&flat).expect("AF=0 with KF>0 admitted");
+        validate_op_flicker(&NoiseParameters::default()).expect("defaults admitted");
+    }
 }
