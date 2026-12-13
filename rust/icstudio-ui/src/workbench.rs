@@ -2000,8 +2000,8 @@ fn tran_step_default_text() -> String {
 /// [`parse_experiment_pss_choice_with_trajectory`]). The shared
 /// autonomous field (`inspector-simulate-autonomous-input`, label
 /// "autonomous", beside the trajectory-steps field under this chip
-/// and the PXF/PNoise chips only -- never under an experiment
-/// toggle) selects the autonomous PSS shooting trajectory when
+/// and the PXF/PNoise chips and under the experiment PAC/PXF/PNoise
+/// measure toggles) selects the autonomous PSS shooting trajectory when
 /// `true` (see [`parse_simulate_autonomous`]): blank/`false` is
 /// the legacy trajectory byte-identically, parsed LAST in the
 /// handler (after the steps), and `true` with a blank/`0` steps
@@ -2032,7 +2032,8 @@ fn tran_step_default_text() -> String {
 /// sweep/sources (the autonomous field after it, the PAC arm's
 /// rule verbatim) -- and, on the experiment surface, under the
 /// PXF measure toggle (`pxfSteps`, the PAC arm's rule verbatim;
-/// autonomous experiments deferred, no arg).
+/// the shared autonomous field beside it under the toggle too,
+/// `pxfAutonomous` on save).
 ///
 /// The eleventh chip, `Pnoise`, is the bounded periodic-noise
 /// analysis (adjoint formulation, full cross-term mode): the output
@@ -2048,8 +2049,8 @@ fn tran_step_default_text() -> String {
 /// parsed after the output node), exactly as under `Pac`/`Pxf`,
 /// and the shared autonomous field beside it selects the
 /// autonomous trajectory under this chip exactly as under `Pac`
-/// (parsed LAST, after the referral pair below; autonomous
-/// experiments deferred, no arg).
+/// (parsed LAST, after the referral pair below; under the
+/// experiment PNoise toggle too, `pnoiseAutonomous` on save).
 /// The chip's own referral fields render on their own micro-row
 /// under the output row: the pnoise-specific input-source (probe)
 /// field (`inspector-simulate-pnoise-input-source-input`; the PAC
@@ -3817,25 +3818,28 @@ fn parse_experiment_pss_measure(
 /// byte-identically.
 /// The PAC measure group as the descriptor append carries it:
 /// `(period, harmonics, input_source, start, stop, points,
-/// trajectory_steps)` -- the [`ExperimentPssMeasure::Pac`] fields in
-/// descriptor order (the trailing steps ride the shared
-/// trajectory-steps field; `0` is the HB trajectory and folds
-/// nothing into the descriptor).
-type PacMeasureGroup = (f64, usize, String, f64, f64, usize, usize);
+/// trajectory_steps, autonomous)` -- the
+/// [`ExperimentPssMeasure::Pac`] fields in descriptor order (the
+/// autonomous member rides before the trailing steps member; `0`
+/// steps is the HB trajectory and folds nothing into the
+/// descriptor, and `autonomous: false` folds nothing either).
+type PacMeasureGroup = (f64, usize, String, f64, f64, usize, usize, bool);
 
 /// The PXF measure group as the descriptor append carries it:
 /// `(period, harmonics, input_sources, start, stop, points,
-/// trajectory_steps)` -- the [`ExperimentPssMeasure::Pxf`] fields in
-/// descriptor order (steps last, the PAC group's rule verbatim).
-type PxfMeasureGroup = (f64, usize, Vec<String>, f64, f64, usize, usize);
+/// trajectory_steps, autonomous)` -- the
+/// [`ExperimentPssMeasure::Pxf`] fields in descriptor order
+/// (autonomous before steps last, the PAC group's rule verbatim).
+type PxfMeasureGroup = (f64, usize, Vec<String>, f64, f64, usize, usize, bool);
 
 /// The PNoise measure group as the descriptor append carries it:
 /// `(period, harmonics, freq, trajectory_steps, input_source,
-/// conversion_sideband)` -- the [`ExperimentPssMeasure::Pnoise`]
-/// fields in descriptor order (the referral pair after `freq`,
-/// steps last, the PAC group's rule verbatim; `input_source` is
-/// `None` exactly when referral is off).
-type PnoiseMeasureGroup = (f64, usize, f64, usize, Option<String>, i32);
+/// conversion_sideband, autonomous)` -- the
+/// [`ExperimentPssMeasure::Pnoise`] fields in descriptor order
+/// (the referral pair after `freq`, then autonomous, then steps
+/// last, the PAC group's rule verbatim; `input_source` is `None`
+/// exactly when referral is off).
+type PnoiseMeasureGroup = (f64, usize, f64, usize, Option<String>, i32, bool);
 
 #[derive(Debug, Clone, PartialEq)]
 enum ExperimentPssMeasure {
@@ -3976,10 +3980,29 @@ enum ExperimentPssMeasure {
     /// nowhere), `n > 0` is the PSS shooting trajectory folded as
     /// the trailing `pacSteps` descriptor/store member only when
     /// positive on the descriptor. The autonomous trajectory
-    /// selection is deferred for experiments (no autonomous
-    /// toggle/arg in this mode -- the Simulate chip's autonomous
-    /// field is never parsed here; `autonomous` is always `false`
-    /// in [`Self::analysis`]).
+    /// selection rides the SAME shared Simulate autonomous field
+    /// (`inspector-simulate-autonomous-input`, reused verbatim --
+    /// no new form field; see [`parse_simulate_autonomous`]): the
+    /// field parses LAST in this branch (after the steps -- the
+    /// Simulate PAC chip's parse position; the store validator
+    /// checks the autonomous value before the steps values, a
+    /// documented GUI/validator parse-order deviation), `false`
+    /// (blank/`false`) is the HB/driven-PSS selection
+    /// byte-identically, and `true` selects the autonomous PSS
+    /// shooting trajectory at `trajectory_steps` steps (the typed
+    /// `period` is then only the initial-period guess), threaded
+    /// into [`Self::analysis`] verbatim. Steps-required split
+    /// (the landed validator's): `true` with a blank/`0` steps
+    /// count passes this run parser shape-only and names the
+    /// core steps floor at run time per evaluation; on the save
+    /// path the store validator refuses `pacAutonomous:true`
+    /// without a present positive `pacSteps` by name before
+    /// anything is stored (and defers the steps FLOOR to the
+    /// core for autonomous runs). The DC-crossing mirror is
+    /// likewise skipped for autonomous runs (a guess-period
+    /// crossing is meaningless once the core solves the period;
+    /// this run parser never mirrors DC-crossing -- core-at-run,
+    /// the PAC toggle precedent).
     Pac {
         /// LO period in seconds (finite positive; `pacPeriod`).
         period: f64,
@@ -4000,6 +4023,12 @@ enum ExperimentPssMeasure {
         /// PSS trajectory steps per LO period (`pacSteps`; `0` =
         /// HB trajectory, the legacy selection).
         trajectory_steps: usize,
+        /// Autonomous-trajectory selection (`pacAutonomous`; the
+        /// shared Simulate autonomous field text, parsed last in
+        /// this branch): `true` folds the presence-keyed
+        /// `pacAutonomous:true` descriptor/store member before
+        /// `pacSteps`.
+        autonomous: bool,
     },
     /// Periodic transfer-function (PXF) analysis: the FIRST probe's
     /// `k = 0` sideband magnitude at the measure node at the first
@@ -4040,8 +4069,11 @@ enum ExperimentPssMeasure {
     /// selected by the shared trajectory-steps field exactly as in
     /// the PAC mode above (`pxfSteps`, last in the PXF branch):
     /// `0` is the HB trajectory, `n > 0` the PSS shooting
-    /// trajectory. Autonomous experiments are deferred exactly as
-    /// in the PAC mode above (no autonomous toggle/arg).
+    /// trajectory. The autonomous selection rides the shared
+    /// Simulate autonomous field exactly as in the PAC mode above
+    /// (parsed last in this branch; the steps-required and
+    /// DC-crossing-skipped validator split verbatim, `pxfPeriod`
+    /// then the period guess).
     Pxf {
         /// LO period in seconds (finite positive; `pxfPeriod`).
         period: f64,
@@ -4064,6 +4096,12 @@ enum ExperimentPssMeasure {
         /// PSS trajectory steps per LO period (`pxfSteps`; `0` =
         /// HB trajectory, the legacy selection).
         trajectory_steps: usize,
+        /// Autonomous-trajectory selection (`pxfAutonomous`; the
+        /// shared Simulate autonomous field text, parsed last in
+        /// this branch): `true` folds the presence-keyed
+        /// `pxfAutonomous:true` descriptor/store member before
+        /// `pxfSteps`.
+        autonomous: bool,
     },
     /// Periodic noise (PNoise): the output-referred periodic noise
     /// density at the measure node at the typed frequency, in
@@ -4119,9 +4157,17 @@ enum ExperimentPssMeasure {
     /// parser's documented split), so over-cap/derived-axis and
     /// work-cap refusals surface at run time by name through each
     /// arm's usual routing, exactly like the output-axis
-    /// DC-crossing above. Autonomous experiments are deferred
-    /// exactly as in the PAC mode above (no autonomous toggle/arg;
-    /// the Simulate chip's autonomous field is never parsed here).
+    /// DC-crossing above. The autonomous selection rides the
+    /// shared Simulate autonomous field exactly as in the PAC
+    /// mode above (parsed LAST in this branch, after the referral
+    /// pair -- the Simulate PNoise chip's parse position; the
+    /// validator order is referral -> autonomous -> steps, a
+    /// documented GUI/validator parse-order deviation for the
+    /// steps position, whose GUI parse stays before the referral
+    /// pair exactly as landed). The steps-required split and the
+    /// skipped DC mirrors (output-axis and, with referral on,
+    /// derived-axis; derived positivity unchanged) verbatim, the
+    /// typed `period` then the period guess.
     Pnoise {
         /// LO period in seconds (finite positive; `pnoisePeriod`).
         period: f64,
@@ -4140,6 +4186,12 @@ enum ExperimentPssMeasure {
         /// `0`/carrier with referral off or a blank sideband field
         /// under a typed probe).
         conversion_sideband: i32,
+        /// Autonomous-trajectory selection (`pnoiseAutonomous`;
+        /// the shared Simulate autonomous field text, parsed last
+        /// in this branch): `true` folds the presence-keyed
+        /// `pnoiseAutonomous:true` descriptor/store member after
+        /// the referral pair and before `pnoiseSteps`.
+        autonomous: bool,
     },
 }
 
@@ -4272,11 +4324,12 @@ impl ExperimentPssMeasure {
     }
 
     /// The PAC `(period, harmonics, input_source, start, stop,
-    /// points, trajectory_steps)` group, or `None` under any
-    /// PSS/HB/DC/tran/AC/noise mode (whose descriptor/store keys are
-    /// its pair/quad/frequency). The `input_source` half is the
-    /// caller-typed (trimmed) name exactly as the descriptor/store
-    /// carry it (empty = the core default).
+    /// points, trajectory_steps, autonomous)` group, or `None`
+    /// under any PSS/HB/DC/tran/AC/noise mode (whose
+    /// descriptor/store keys are its pair/quad/frequency). The
+    /// `input_source` half is the caller-typed (trimmed) name
+    /// exactly as the descriptor/store carry it (empty = the
+    /// core default).
     fn pac_group(&self) -> Option<PacMeasureGroup> {
         match self {
             ExperimentPssMeasure::Pac {
@@ -4287,6 +4340,7 @@ impl ExperimentPssMeasure {
                 stop,
                 points,
                 trajectory_steps,
+                autonomous,
             } => Some((
                 *period,
                 *harmonics,
@@ -4295,6 +4349,7 @@ impl ExperimentPssMeasure {
                 *stop,
                 *points,
                 *trajectory_steps,
+                *autonomous,
             )),
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Autonomous { .. }
@@ -4309,13 +4364,13 @@ impl ExperimentPssMeasure {
     }
 
     /// The PXF `(period, harmonics, input_sources, start, stop,
-    /// points, trajectory_steps)` group, or `None` under any
-    /// PSS/HB/DC/tran/AC/noise/PAC mode (whose descriptor/store keys
-    /// are its pair/quad/frequency/group). The `input_sources` half
-    /// is the caller-typed (trimmed) names exactly as the
-    /// descriptor/store carry them (at least one entry; the core
-    /// grades duplicates/count at run time, the store validator at
-    /// save time).
+    /// points, trajectory_steps, autonomous)` group, or `None`
+    /// under any PSS/HB/DC/tran/AC/noise/PAC mode (whose
+    /// descriptor/store keys are its pair/quad/frequency/group).
+    /// The `input_sources` half is the caller-typed (trimmed)
+    /// names exactly as the descriptor/store carry them (at least
+    /// one entry; the core grades duplicates/count at run time,
+    /// the store validator at save time).
     fn pxf_group(&self) -> Option<PxfMeasureGroup> {
         match self {
             ExperimentPssMeasure::Pxf {
@@ -4326,6 +4381,7 @@ impl ExperimentPssMeasure {
                 stop,
                 points,
                 trajectory_steps,
+                autonomous,
             } => Some((
                 *period,
                 *harmonics,
@@ -4334,6 +4390,7 @@ impl ExperimentPssMeasure {
                 *stop,
                 *points,
                 *trajectory_steps,
+                *autonomous,
             )),
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Autonomous { .. }
@@ -4348,12 +4405,13 @@ impl ExperimentPssMeasure {
     }
 
     /// The PNoise `(period, harmonics, freq, trajectory_steps,
-    /// input_source, conversion_sideband)` group, or `None` under
-    /// any PSS/HB/DC/tran/AC/noise/PAC/PXF mode (whose
-    /// descriptor/store keys are its pair/quad/frequency/group).
-    /// The referral half is the caller-typed (trimmed) probe and
-    /// parsed sideband exactly as the descriptor/store carry them
-    /// (`None`/`0` = referral off).
+    /// input_source, conversion_sideband, autonomous)` group, or
+    /// `None` under any PSS/HB/DC/tran/AC/noise/PAC/PXF mode
+    /// (whose descriptor/store keys are its
+    /// pair/quad/frequency/group). The referral half is the
+    /// caller-typed (trimmed) probe and parsed sideband exactly
+    /// as the descriptor/store carry them (`None`/`0` = referral
+    /// off).
     fn pnoise_group(&self) -> Option<PnoiseMeasureGroup> {
         match self {
             ExperimentPssMeasure::Pnoise {
@@ -4363,6 +4421,7 @@ impl ExperimentPssMeasure {
                 trajectory_steps,
                 input_source,
                 conversion_sideband,
+                autonomous,
             } => Some((
                 *period,
                 *harmonics,
@@ -4370,6 +4429,7 @@ impl ExperimentPssMeasure {
                 *trajectory_steps,
                 input_source.clone(),
                 *conversion_sideband,
+                *autonomous,
             )),
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Autonomous { .. }
@@ -4448,6 +4508,7 @@ impl ExperimentPssMeasure {
                 stop,
                 points,
                 trajectory_steps,
+                autonomous,
             } => icstudio_spice::Analysis::Pac {
                 period: *period,
                 harmonics: *harmonics,
@@ -4459,10 +4520,11 @@ impl ExperimentPssMeasure {
                 // this mode (`0` = HB trajectory, the legacy run):
                 // see the variant docs.
                 trajectory_steps: *trajectory_steps,
-                // Autonomous experiments are deferred (no autonomous
-                // toggle/arg in this mode): always the legacy
-                // driven trajectory here.
-                autonomous: false,
+                // The shared autonomous-field selection parsed for
+                // this mode (`false` = legacy driven/HB run
+                // byte-identically; `true` = autonomous shooting
+                // at `trajectory_steps`, the period the guess).
+                autonomous: *autonomous,
             },
             // Each typed probe passes verbatim here; the measure
             // stage resolves every name to its bound element name
@@ -4476,6 +4538,7 @@ impl ExperimentPssMeasure {
                 stop,
                 points,
                 trajectory_steps,
+                autonomous,
             } => icstudio_spice::Analysis::Pxf {
                 period: *period,
                 harmonics: *harmonics,
@@ -4486,8 +4549,9 @@ impl ExperimentPssMeasure {
                 // The shared trajectory-steps selection, exactly
                 // like the PAC arm above.
                 trajectory_steps: *trajectory_steps,
-                // Autonomous experiments deferred, like the PAC arm.
-                autonomous: false,
+                // The shared autonomous-field selection, exactly
+                // like the PAC arm above.
+                autonomous: *autonomous,
             },
             // The empty output node (`""`): the core `resolve` step
             // fills it (first non-ground node). The measure stage
@@ -4502,6 +4566,7 @@ impl ExperimentPssMeasure {
                 trajectory_steps,
                 input_source,
                 conversion_sideband,
+                autonomous,
             } => icstudio_spice::Analysis::Pnoise {
                 period: *period,
                 harmonics: *harmonics,
@@ -4519,9 +4584,9 @@ impl ExperimentPssMeasure {
                 // `measure_op_with_overrides_persisted`).
                 input_source: input_source.clone(),
                 conversion_sideband: *conversion_sideband,
-                // Autonomous experiments deferred, like the PAC/PXF
-                // arms above.
-                autonomous: false,
+                // The shared autonomous-field selection, exactly
+                // like the PAC/PXF arms above.
+                autonomous: *autonomous,
             },
         }
     }
@@ -5124,19 +5189,22 @@ fn parse_experiment_pac_measure(
 }
 
 /// [`parse_experiment_pac_measure`] with the shared trajectory-steps
-/// field text: the steps parse LAST in the PAC branch (after the
-/// sweep and the points cap -- the Simulate PAC chip's parse
-/// position), through [`parse_simulate_trajectory_steps`] verbatim
-/// at the parsed harmonics (blank/`0` is the HB trajectory; a
-/// positive count pre-checks BOTH pure bounds by name -- the floor
-/// `4*harmonics + 1` and the `20_000` cap -- mirroring the chip
-/// parser and the landed store validator's
+/// field text: the steps parse after the sweep and the points cap
+/// (the Simulate PAC chip's parse position, before the autonomous
+/// field below), through [`parse_simulate_trajectory_steps`]
+/// verbatim at the parsed harmonics (blank/`0` is the HB
+/// trajectory; a positive count pre-checks BOTH pure bounds by
+/// name -- the floor `4*harmonics + 1` and the `20_000` cap --
+/// mirroring the chip parser and the landed store validator's
 /// `experiment_validate_trajectory_steps` split: cap refusal
 /// wording there, floor refusal wording here, both bounds mirrored
 /// in both places; the graded work cap and DC-crossing stay
 /// core-at-run). Toggle off parses no field at all, this one
 /// included. The legacy entry above delegates with a blank steps
 /// text, so its landed callers and tests keep the HB selection.
+/// This entry delegates to
+/// [`parse_experiment_pac_measure_with_autonomous`] with a blank
+/// autonomous text (autonomous off, the legacy selection).
 #[allow(clippy::too_many_arguments)]
 fn parse_experiment_pac_measure_with_trajectory(
     pac_on: bool,
@@ -5147,6 +5215,54 @@ fn parse_experiment_pac_measure_with_trajectory(
     points_text: &str,
     input_text: &str,
     trajectory_steps_text: &str,
+) -> Result<Option<PacMeasureGroup>, String> {
+    parse_experiment_pac_measure_with_autonomous(
+        pac_on,
+        period_text,
+        harmonics_text,
+        start_text,
+        stop_text,
+        points_text,
+        input_text,
+        trajectory_steps_text,
+        "",
+    )
+}
+
+/// [`parse_experiment_pac_measure_with_trajectory`] with the
+/// shared Simulate autonomous field text (reused verbatim -- no
+/// new form field): the autonomous selection parses LAST in the
+/// PAC branch (after the trajectory steps -- the Simulate PAC
+/// chip's parse position), through [`parse_simulate_autonomous`]
+/// verbatim (blank/`false` is off, byte-identical legacy;
+/// `true` selects the autonomous PSS shooting trajectory at the
+/// parsed steps count, the typed period then only the guess).
+///
+/// Parse-order note (deviation, documented): the landed store
+/// validator checks the autonomous value BEFORE the steps values
+/// (`pacAutonomous` before `pacSteps`) and skips its DC-crossing
+/// mirror when autonomous is `true`; this GUI run parser keeps
+/// the chip order (steps, then autonomous last) exactly as
+/// landed for the Simulate chip, so a bad steps text names
+/// itself before a bad autonomous text here. The
+/// steps-required split mirrors the validator's: shape only --
+/// `true` with blank/`0` steps passes `0` through to the core
+/// steps floor at run time (the chip precedent); the save path
+/// refuses it by name in the store validator (see the variant
+/// docs). DC-crossing is never mirrored here (core-at-run; the
+/// autonomous rho guard owns it at the solved period). Toggle
+/// off parses no field at all, this one included.
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pac_measure_with_autonomous(
+    pac_on: bool,
+    period_text: &str,
+    harmonics_text: &str,
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+    input_text: &str,
+    trajectory_steps_text: &str,
+    autonomous_text: &str,
 ) -> Result<Option<PacMeasureGroup>, String> {
     if !pac_on {
         return Ok(None);
@@ -5161,9 +5277,12 @@ fn parse_experiment_pac_measure_with_trajectory(
             points_text.trim()
         ));
     }
-    // Trajectory steps parse LAST (after the points cap).
+    // Trajectory steps parse after the points cap (the chip's
+    // position, before the autonomous field).
     let trajectory_steps =
         parse_simulate_trajectory_steps("PAC", trajectory_steps_text, harmonics)?;
+    // Autonomous parses LAST (after the steps).
+    let autonomous = parse_simulate_autonomous("PAC", autonomous_text)?;
     Ok(Some((
         period,
         harmonics,
@@ -5172,6 +5291,7 @@ fn parse_experiment_pac_measure_with_trajectory(
         stop,
         points,
         trajectory_steps,
+        autonomous,
     )))
 }
 
@@ -5239,15 +5359,17 @@ fn parse_experiment_pxf_measure(
 }
 
 /// [`parse_experiment_pxf_measure`] with the shared
-/// trajectory-steps field text: the steps parse LAST in the PXF
-/// branch (after the sweep and the probe sources -- the Simulate
-/// PXF chip's parse position), through
+/// trajectory-steps field text: the steps parse after the sweep
+/// and the probe sources (the Simulate PXF chip's parse position,
+/// before the autonomous field below), through
 /// [`parse_simulate_trajectory_steps`] verbatim at the parsed
 /// harmonics (the PAC arm's bounds and wording split verbatim:
 /// both pure bounds pre-checked by name, the graded TOTAL work cap
 /// and DC-crossing core-at-run). Toggle off parses no field at
 /// all, this one included. The legacy entry above delegates with a
-/// blank steps text.
+/// blank steps text. This entry delegates to
+/// [`parse_experiment_pxf_measure_with_autonomous`] with a blank
+/// autonomous text (autonomous off, the legacy selection).
 #[allow(clippy::too_many_arguments)]
 fn parse_experiment_pxf_measure_with_trajectory(
     pxf_on: bool,
@@ -5259,6 +5381,45 @@ fn parse_experiment_pxf_measure_with_trajectory(
     inputs_text: &str,
     trajectory_steps_text: &str,
 ) -> Result<Option<PxfMeasureGroup>, String> {
+    parse_experiment_pxf_measure_with_autonomous(
+        pxf_on,
+        period_text,
+        harmonics_text,
+        start_text,
+        stop_text,
+        points_text,
+        inputs_text,
+        trajectory_steps_text,
+        "",
+    )
+}
+
+/// [`parse_experiment_pxf_measure_with_trajectory`] with the
+/// shared Simulate autonomous field text (reused verbatim -- no
+/// new form field): the autonomous selection parses LAST in the
+/// PXF branch (after the trajectory steps -- the Simulate PXF
+/// chip's parse position; the PAC autonomous arm's
+/// parse-order deviation and steps-required/DC-crossing split
+/// verbatim: shape only here, the core floor and rho guard own
+/// `true`-with-blank-steps and guess-crossings at run time, the
+/// store validator refuses the save by name), through
+/// [`parse_simulate_autonomous`] verbatim (blank/`false` is off,
+/// byte-identical legacy; `true` selects the autonomous PSS
+/// shooting trajectory at the parsed steps count for every
+/// probe, the typed period then only the guess). Toggle off
+/// parses no field at all, this one included.
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pxf_measure_with_autonomous(
+    pxf_on: bool,
+    period_text: &str,
+    harmonics_text: &str,
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+    inputs_text: &str,
+    trajectory_steps_text: &str,
+    autonomous_text: &str,
+) -> Result<Option<PxfMeasureGroup>, String> {
     if !pxf_on {
         return Ok(None);
     }
@@ -5266,9 +5427,12 @@ fn parse_experiment_pxf_measure_with_trajectory(
     let harmonics = parse_simulate_hb_harmonics(harmonics_text)?;
     let (start, stop, points, input_sources) =
         parse_simulate_pxf_sweep(start_text, stop_text, points_text, inputs_text)?;
-    // Trajectory steps parse LAST (after the sweep and sources).
+    // Trajectory steps parse after the sweep and sources (the
+    // chip's position, before the autonomous field).
     let trajectory_steps =
         parse_simulate_trajectory_steps("PXF", trajectory_steps_text, harmonics)?;
+    // Autonomous parses LAST (after the steps).
+    let autonomous = parse_simulate_autonomous("PXF", autonomous_text)?;
     Ok(Some((
         period,
         harmonics,
@@ -5277,6 +5441,7 @@ fn parse_experiment_pxf_measure_with_trajectory(
         stop,
         points,
         trajectory_steps,
+        autonomous,
     )))
 }
 
@@ -5392,6 +5557,9 @@ fn parse_experiment_pnoise_measure_with_trajectory(
 /// parse because its usage-error contract differs -- the GUI
 /// panel's readout-kept parse failures are the shapes/pairing
 /// only). Toggle off parses no field at all, referral included.
+/// This entry delegates to
+/// [`parse_experiment_pnoise_measure_with_autonomous`] with a
+/// blank autonomous text (autonomous off, the legacy selection).
 #[allow(clippy::too_many_arguments)]
 fn parse_experiment_pnoise_measure_with_referral(
     pnoise_on: bool,
@@ -5402,6 +5570,58 @@ fn parse_experiment_pnoise_measure_with_referral(
     input_source_text: &str,
     conversion_sideband_text: &str,
 ) -> Result<Option<PnoiseMeasureGroup>, String> {
+    parse_experiment_pnoise_measure_with_autonomous(
+        pnoise_on,
+        period_text,
+        harmonics_text,
+        freq_text,
+        trajectory_steps_text,
+        input_source_text,
+        conversion_sideband_text,
+        "",
+    )
+}
+
+/// [`parse_experiment_pnoise_measure_with_referral`] with the
+/// shared Simulate autonomous field text (reused verbatim -- no
+/// new form field): the autonomous selection parses LAST in the
+/// PNoise branch (after the freq, the trajectory steps, and the
+/// referral pair -- the Simulate PNoise chip's parse position:
+/// sweep -> steps -> probe/sideband -> autonomous), through
+/// [`parse_simulate_autonomous`] verbatim (blank/`false` is off,
+/// byte-identical legacy; `true` selects the autonomous PSS
+/// shooting trajectory at the parsed steps count, composing with
+/// the referral pair exactly as on the chip, the typed period
+/// then only the guess).
+///
+/// Parse-order note (deviation, documented): the landed store
+/// validator order within the group is referral -> autonomous ->
+/// steps (its steps value last); this GUI run parser keeps the
+/// landed chip order (steps before the referral pair, autonomous
+/// last), so a bad steps or referral text names itself before a
+/// bad autonomous text here -- exactly the pre-autonomous GUI
+/// order, with the new field appended last. The
+/// steps-required split mirrors the validator's: shape only --
+/// `true` with blank/`0` steps passes `0` through to the core
+/// steps floor at run time; the save path refuses it by name in
+/// the store validator. The DC-crossing mirrors (output-axis
+/// and, with referral on, derived-axis) are skipped for
+/// autonomous runs in the validator and never mirrored by this
+/// run parser (core-at-run rho guard at the solved period;
+/// derived positivity stays core-at-run here exactly as landed,
+/// the shape/pairing split above). Toggle off parses no field
+/// at all, this one included.
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pnoise_measure_with_autonomous(
+    pnoise_on: bool,
+    period_text: &str,
+    harmonics_text: &str,
+    freq_text: &str,
+    trajectory_steps_text: &str,
+    input_source_text: &str,
+    conversion_sideband_text: &str,
+    autonomous_text: &str,
+) -> Result<Option<PnoiseMeasureGroup>, String> {
     if !pnoise_on {
         return Ok(None);
     }
@@ -5411,9 +5631,11 @@ fn parse_experiment_pnoise_measure_with_referral(
     // Trajectory steps parse after the freq (the chip's position).
     let trajectory_steps =
         parse_simulate_trajectory_steps("PNoise", trajectory_steps_text, harmonics)?;
-    // Referral pair parses LAST (after the steps).
+    // Referral pair parses after the steps (the chip's position).
     let (input_source, conversion_sideband) =
         parse_simulate_pnoise_referral(input_source_text, conversion_sideband_text)?;
+    // Autonomous parses LAST (after the referral pair).
+    let autonomous = parse_simulate_autonomous("PNoise", autonomous_text)?;
     Ok(Some((
         period,
         harmonics,
@@ -5421,6 +5643,7 @@ fn parse_experiment_pnoise_measure_with_referral(
         trajectory_steps,
         input_source,
         conversion_sideband,
+        autonomous,
     )))
 }
 
@@ -5895,7 +6118,8 @@ fn parse_simulate_trajectory_steps(
 
 /// Parses the shared Simulate autonomous field
 /// (`inspector-simulate-autonomous-input`, shown under the PAC, PXF,
-/// and PNoise chips only): blank/whitespace or `false` is `false`
+/// and PNoise chips and the experiment PAC/PXF/PNoise toggles --
+/// one field, both surfaces): blank/whitespace or `false` is `false`
 /// (the legacy HB/driven-PSS trajectory selection -- a blank field
 /// keeps every legacy PAC/PXF/PNoise run byte-identical); `true`
 /// selects the autonomous PSS shooting trajectory at the already
@@ -6696,7 +6920,11 @@ fn parse_experiment_pss_choice_with_trajectory(
 /// for the shape/pairing split).
 /// [`parse_experiment_pss_choice_with_pxf`] /
 /// [`parse_experiment_pss_choice_with_pac`] keep delegating through
-/// the legacy ten-mode entry with blank steps/referral texts.
+/// the legacy ten-mode entry with blank steps/referral texts. This
+/// entry delegates to
+/// [`parse_experiment_pss_choice_with_autonomous`] with a blank
+/// autonomous text (autonomous off), so its landed callers and
+/// tests keep their exact behaviour.
 #[allow(clippy::too_many_arguments)]
 fn parse_experiment_pss_choice_with_referral(
     driven_on: bool,
@@ -6730,6 +6958,95 @@ fn parse_experiment_pss_choice_with_referral(
     pnoise_input_source_text: &str,
     pnoise_conversion_sideband_text: &str,
 ) -> Result<Option<ExperimentPssMeasure>, String> {
+    parse_experiment_pss_choice_with_autonomous(
+        driven_on,
+        auto_on,
+        hb_on,
+        dc_on,
+        tran_on,
+        ac_on,
+        noise_on,
+        pac_on,
+        pxf_on,
+        pnoise_on,
+        period_text,
+        time_step_text,
+        hb_harmonics_text,
+        dc_source_text,
+        dc_start_text,
+        dc_stop_text,
+        dc_step_text,
+        tran_stop_text,
+        tran_step_text,
+        ac_freq_text,
+        noise_freq_text,
+        pac_start_text,
+        pac_stop_text,
+        pac_points_text,
+        pac_input_source_text,
+        pxf_input_sources_text,
+        pnoise_freq_text,
+        trajectory_steps_text,
+        pnoise_input_source_text,
+        pnoise_conversion_sideband_text,
+        "",
+    )
+}
+
+/// Parses the shared Simulate fields for one experiment-arm run
+/// under ANY of the ten mutually exclusive measure toggles, with
+/// the shared trajectory-steps field, the shared PNoise referral
+/// fields, and the shared autonomous field
+/// (`autonomous_text`, the Simulate PAC/PXF/PNoise chips' field,
+/// reused verbatim -- no new form field): the ten-mode body of
+/// [`parse_experiment_pss_choice_with_referral`] (which delegates
+/// through this wrapper with a blank autonomous text, keeping its
+/// landed callers and tests on the HB/driven, autonomous-off
+/// selection), extended so the autonomous selection parses LAST
+/// within the PAC, PXF, and PNoise branches respectively (after
+/// the steps in PAC/PXF, after the referral pair in PNoise -- the
+/// Simulate chips' parse positions; see the per-mode
+/// `with_autonomous` parsers for the documented GUI/validator
+/// parse-order deviation and the steps-required split). The
+/// autonomous text is parsed only when the branch that wins its
+/// mode toggle is PAC, PXF, or PNoise (a higher-precedence mode
+/// winning, or every toggle off, never parses it, exactly like
+/// every other mode-field text); the precedence chain is
+/// unchanged.
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pss_choice_with_autonomous(
+    driven_on: bool,
+    auto_on: bool,
+    hb_on: bool,
+    dc_on: bool,
+    tran_on: bool,
+    ac_on: bool,
+    noise_on: bool,
+    pac_on: bool,
+    pxf_on: bool,
+    pnoise_on: bool,
+    period_text: &str,
+    time_step_text: &str,
+    hb_harmonics_text: &str,
+    dc_source_text: &str,
+    dc_start_text: &str,
+    dc_stop_text: &str,
+    dc_step_text: &str,
+    tran_stop_text: &str,
+    tran_step_text: &str,
+    ac_freq_text: &str,
+    noise_freq_text: &str,
+    pac_start_text: &str,
+    pac_stop_text: &str,
+    pac_points_text: &str,
+    pac_input_source_text: &str,
+    pxf_input_sources_text: &str,
+    pnoise_freq_text: &str,
+    trajectory_steps_text: &str,
+    pnoise_input_source_text: &str,
+    pnoise_conversion_sideband_text: &str,
+    autonomous_text: &str,
+) -> Result<Option<ExperimentPssMeasure>, String> {
     if let Some(measure) = parse_experiment_pss_choice_with_ac(
         driven_on,
         auto_on,
@@ -6753,7 +7070,7 @@ fn parse_experiment_pss_choice_with_referral(
     if let Some(freq) = parse_experiment_noise_measure(noise_on, noise_freq_text)? {
         return Ok(Some(ExperimentPssMeasure::Noise { freq }));
     }
-    if let Some(pac) = parse_experiment_pac_measure_with_trajectory(
+    if let Some(pac) = parse_experiment_pac_measure_with_autonomous(
         pac_on,
         period_text,
         hb_harmonics_text,
@@ -6762,8 +7079,10 @@ fn parse_experiment_pss_choice_with_referral(
         pac_points_text,
         pac_input_source_text,
         trajectory_steps_text,
+        autonomous_text,
     )? {
-        let (period, harmonics, input_source, start, stop, points, trajectory_steps) = pac;
+        let (period, harmonics, input_source, start, stop, points, trajectory_steps, autonomous) =
+            pac;
         return Ok(Some(ExperimentPssMeasure::Pac {
             period,
             harmonics,
@@ -6772,9 +7091,10 @@ fn parse_experiment_pss_choice_with_referral(
             stop,
             points,
             trajectory_steps,
+            autonomous,
         }));
     }
-    if let Some(pxf) = parse_experiment_pxf_measure_with_trajectory(
+    if let Some(pxf) = parse_experiment_pxf_measure_with_autonomous(
         pxf_on,
         period_text,
         hb_harmonics_text,
@@ -6783,8 +7103,10 @@ fn parse_experiment_pss_choice_with_referral(
         pac_points_text,
         pxf_input_sources_text,
         trajectory_steps_text,
+        autonomous_text,
     )? {
-        let (period, harmonics, input_sources, start, stop, points, trajectory_steps) = pxf;
+        let (period, harmonics, input_sources, start, stop, points, trajectory_steps, autonomous) =
+            pxf;
         return Ok(Some(ExperimentPssMeasure::Pxf {
             period,
             harmonics,
@@ -6793,9 +7115,10 @@ fn parse_experiment_pss_choice_with_referral(
             stop,
             points,
             trajectory_steps,
+            autonomous,
         }));
     }
-    Ok(parse_experiment_pnoise_measure_with_referral(
+    Ok(parse_experiment_pnoise_measure_with_autonomous(
         pnoise_on,
         period_text,
         hb_harmonics_text,
@@ -6803,17 +7126,25 @@ fn parse_experiment_pss_choice_with_referral(
         trajectory_steps_text,
         pnoise_input_source_text,
         pnoise_conversion_sideband_text,
+        autonomous_text,
     )?
     .map(
-        |(period, harmonics, freq, trajectory_steps, input_source, conversion_sideband)| {
-            ExperimentPssMeasure::Pnoise {
-                period,
-                harmonics,
-                freq,
-                trajectory_steps,
-                input_source,
-                conversion_sideband,
-            }
+        |(
+            period,
+            harmonics,
+            freq,
+            trajectory_steps,
+            input_source,
+            conversion_sideband,
+            autonomous,
+        )| ExperimentPssMeasure::Pnoise {
+            period,
+            harmonics,
+            freq,
+            trajectory_steps,
+            input_source,
+            conversion_sideband,
+            autonomous,
         },
     ))
 }
@@ -7102,7 +7433,16 @@ fn append_noise_to_descriptor(legacy: String, noise: Option<f64>) -> String {
 fn append_pac_to_descriptor(legacy: String, pac: Option<PacMeasureGroup>) -> String {
     match pac {
         None => legacy,
-        Some((period, harmonics, input_source, start, stop, points, trajectory_steps)) => {
+        Some((
+            period,
+            harmonics,
+            input_source,
+            start,
+            stop,
+            points,
+            trajectory_steps,
+            autonomous,
+        )) => {
             // The shared builders always end with the closing brace of
             // their one compact object; append the PAC members after
             // the last member (the noiseFreq when present), before
@@ -7116,6 +7456,17 @@ fn append_pac_to_descriptor(legacy: String, pac: Option<PacMeasureGroup>) -> Str
                     experiment_json_string(&input_source)
                 )
             };
+            // The autonomous member rides the mode fragment after
+            // `pacPoints` and BEFORE the steps member, only when
+            // `true` (the landed validator's key position:
+            // absent/`false` is byte-identical to the legacy
+            // descriptor and its `inputHash` -- presence-keyed
+            // exactly like `persist` on the save path).
+            let autonomous_member = if autonomous {
+                ",\"pacAutonomous\":true".to_string()
+            } else {
+                String::new()
+            };
             // The steps member rides the mode fragment LAST, after
             // `pacPoints`, only when positive (the landed
             // descriptor/store decision the task mirrors: absent/`0`
@@ -7128,7 +7479,7 @@ fn append_pac_to_descriptor(legacy: String, pac: Option<PacMeasureGroup>) -> Str
             };
             format!(
                 "{body},\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{input},\
-                 \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{steps}}}",
+                 \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{autonomous_member}{steps}}}",
                 experiment_history_number(period),
                 experiment_history_number(start),
                 experiment_history_number(stop)
@@ -7166,7 +7517,16 @@ fn append_pac_to_descriptor(legacy: String, pac: Option<PacMeasureGroup>) -> Str
 fn append_pxf_to_descriptor(legacy: String, pxf: Option<PxfMeasureGroup>) -> String {
     match pxf {
         None => legacy,
-        Some((period, harmonics, input_sources, start, stop, points, trajectory_steps)) => {
+        Some((
+            period,
+            harmonics,
+            input_sources,
+            start,
+            stop,
+            points,
+            trajectory_steps,
+            autonomous,
+        )) => {
             // The shared builders always end with the closing brace of
             // their one compact object; append the PXF members after
             // the last member (the pac group when present), before
@@ -7177,6 +7537,15 @@ fn append_pxf_to_descriptor(legacy: String, pxf: Option<PxfMeasureGroup>) -> Str
                 .map(|source| experiment_json_string(source))
                 .collect::<Vec<_>>()
                 .join(",");
+            // The autonomous member rides the mode fragment after
+            // `pxfPoints` and BEFORE the steps member, only when
+            // `true` (the PAC arm's rule verbatim: absent/`false`
+            // is byte-identical legacy).
+            let autonomous_member = if autonomous {
+                ",\"pxfAutonomous\":true".to_string()
+            } else {
+                String::new()
+            };
             // The steps member rides the mode fragment LAST, after
             // `pxfPoints`, only when positive (the PAC arm's rule
             // verbatim: absent/`0` is byte-identical legacy).
@@ -7188,7 +7557,7 @@ fn append_pxf_to_descriptor(legacy: String, pxf: Option<PxfMeasureGroup>) -> Str
             format!(
                 "{body},\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                  \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                 \"pxfStopFrequency\":{},\"pxfPoints\":{points}{steps}}}",
+                 \"pxfStopFrequency\":{},\"pxfPoints\":{points}{autonomous_member}{steps}}}",
                 experiment_history_number(period),
                 experiment_history_number(start),
                 experiment_history_number(stop)
@@ -7221,7 +7590,15 @@ fn append_pxf_to_descriptor(legacy: String, pxf: Option<PxfMeasureGroup>) -> Str
 fn append_pnoise_to_descriptor(legacy: String, pnoise: Option<PnoiseMeasureGroup>) -> String {
     match pnoise {
         None => legacy,
-        Some((period, harmonics, freq, trajectory_steps, input_source, conversion_sideband)) => {
+        Some((
+            period,
+            harmonics,
+            freq,
+            trajectory_steps,
+            input_source,
+            conversion_sideband,
+            autonomous,
+        )) => {
             // The shared builders always end with the closing brace of
             // their one compact object; append the PNoise members after
             // the last member (the pxf group when present), before
@@ -7243,6 +7620,17 @@ fn append_pnoise_to_descriptor(legacy: String, pnoise: Option<PnoiseMeasureGroup
                 ),
                 _ => String::new(),
             };
+            // The autonomous member rides the mode fragment after
+            // the referral members (when referral is on) and
+            // BEFORE the steps member, only when `true` (the PAC
+            // arm's rule verbatim: absent/`false` is
+            // byte-identical legacy; the landed validator's key
+            // position referral -> autonomous -> steps).
+            let autonomous_member = if autonomous {
+                ",\"pnoiseAutonomous\":true".to_string()
+            } else {
+                String::new()
+            };
             // The steps member rides the mode fragment LAST, after
             // `pnoiseFreq` (and after the referral members when
             // referral is on), only when positive (the PAC arm's
@@ -7254,7 +7642,7 @@ fn append_pnoise_to_descriptor(legacy: String, pnoise: Option<PnoiseMeasureGroup
             };
             format!(
                 "{body},\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                 \"pnoiseFreq\":{}{referral}{steps}}}",
+                 \"pnoiseFreq\":{}{referral}{autonomous_member}{steps}}}",
                 experiment_history_number(period),
                 experiment_history_number(freq)
             )
@@ -11260,6 +11648,7 @@ fn measure_op_with_overrides_persisted(
             stop,
             points,
             trajectory_steps,
+            autonomous,
         }) => {
             // The caller-typed input source (a schematic instance
             // name, or the bound name directly) resolves to the bound
@@ -11288,8 +11677,9 @@ fn measure_op_with_overrides_persisted(
                 // this mode (`0` = HB trajectory, the legacy run --
                 // see `ExperimentPssMeasure::analysis`).
                 trajectory_steps: *trajectory_steps,
-                // Autonomous experiments deferred (always off here).
-                autonomous: false,
+                // The shared autonomous-field selection, exactly
+                // like the steps selection above.
+                autonomous: *autonomous,
             }
         }
         Some(ExperimentPssMeasure::Pxf {
@@ -11300,6 +11690,7 @@ fn measure_op_with_overrides_persisted(
             stop,
             points,
             trajectory_steps,
+            autonomous,
         }) => {
             // Each caller-typed input source (a schematic instance
             // name, or the bound name directly) resolves to the
@@ -11332,8 +11723,9 @@ fn measure_op_with_overrides_persisted(
                 // The shared trajectory-steps selection, exactly
                 // like the PAC arm above.
                 trajectory_steps: *trajectory_steps,
-                // Autonomous experiments deferred, like the PAC arm.
-                autonomous: false,
+                // The shared autonomous-field selection, like the
+                // PAC arm above.
+                autonomous: *autonomous,
             }
         }
         Some(ExperimentPssMeasure::Pnoise {
@@ -11343,6 +11735,7 @@ fn measure_op_with_overrides_persisted(
             trajectory_steps,
             input_source,
             conversion_sideband,
+            autonomous,
         }) => {
             // The measure node becomes the run's output node (the
             // only node with a defined density -- the core computes
@@ -11380,8 +11773,9 @@ fn measure_op_with_overrides_persisted(
                 trajectory_steps: *trajectory_steps,
                 input_source: bound_referral_source,
                 conversion_sideband: *conversion_sideband,
-                // Autonomous experiments deferred, like the PAC arm.
-                autonomous: false,
+                // The shared autonomous-field selection, like the
+                // PAC/PXF arms above.
+                autonomous: *autonomous,
             }
         }
         Some(mode) => mode.analysis(),
@@ -15029,23 +15423,34 @@ struct SchematicForm {
     /// Run-only shared PAC/PXF/PNoise autonomous selection
     /// (`inspector-simulate-autonomous-input`, label "autonomous"):
     /// ONE field shared by the Simulate `Pac`, `Pxf`, and `Pnoise`
-    /// chips only (beside the trajectory-steps field in
-    /// `trajectory_fields_row`, rendered exactly once per chip --
-    /// never under an experiment measure toggle, whose autonomous
-    /// surface is deferred: no experiment toggle, descriptor/store
-    /// key, or runner parses this field), parsed by the Simulate
-    /// button under those chips LAST in each branch (after the
-    /// trajectory steps, and after the referral pair for PNoise --
-    /// see [`parse_simulate_autonomous`]). Blank or `false` is off
-    /// (the legacy HB/driven-PSS behaviour, byte-identical runs);
-    /// `true` selects the autonomous PSS shooting trajectory with
-    /// `trajectory_steps` steps (required `> 0` by the core steps
-    /// floor at run time -- the GUI passes `0` through and the core
-    /// names the refusal, never a GUI pre-check), where the shared
-    /// period field is only the initial-period guess and the solved
-    /// period echoes in the readout/summary. Prefilled blank: never
-    /// applied to the schematic and never saved/loaded with an
-    /// experiment spec (deferred, above).
+    /// chips AND the experiment PAC/PXF/PNoise measure toggles
+    /// (beside the trajectory-steps field in
+    /// `trajectory_fields_row`, rendered exactly once under either
+    /// surface -- the steps field's chip||toggle precedent), parsed
+    /// by the Simulate button under those chips LAST in each branch
+    /// (after the trajectory steps, and after the referral pair for
+    /// PNoise -- see [`parse_simulate_autonomous`]) and by every
+    /// experiment runner/save builder under the corresponding
+    /// toggle in the same last position (through the
+    /// `parse_experiment_*_with_autonomous` wrappers). Blank or
+    /// `false` is off (the legacy HB/driven-PSS behaviour,
+    /// byte-identical runs); `true` selects the autonomous PSS
+    /// shooting trajectory with `trajectory_steps` steps, where
+    /// the shared period field is only the initial-period guess
+    /// and the solved period echoes in the readout/summary.
+    /// Steps-required split (both surfaces): required `> 0` --
+    /// the GUI run parser passes `0` through shape-only and the
+    /// core steps floor names the refusal at run time; the
+    /// experiment save path refuses `true` without a present
+    /// positive steps key in the store validator by name.
+    /// Prefilled blank: never applied to the schematic. On the
+    /// experiment surface a saved spec's `pacAutonomous`/
+    /// `pxfAutonomous`/`pnoiseAutonomous` member (present only
+    /// when `true` was saved -- explicit `false` stores no key,
+    /// the persist precedent) loads back into this field through
+    /// [`SimulationPanelField::SimulateAutonomous`] (a present
+    /// explicit `false` in a hand-written spec restores the text
+    /// `false`); an absent key leaves the field untouched.
     simulate_autonomous: Entity<InputState>,
     /// Run-only PNoise output node
     /// (`inspector-simulate-pnoise-output-node-input`): rendered
@@ -26384,6 +26789,7 @@ impl Workbench {
             pxf_input_sources_text,
             pnoise_freq_text,
             trajectory_steps_text,
+            autonomous_text,
             pnoise_measure,
             pnoise_input_source_text,
             pnoise_sideband_text,
@@ -26434,6 +26840,7 @@ impl Workbench {
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 form.simulate_pnoise_freq.read(cx).value().to_string(),
                 form.simulate_trajectory_steps.read(cx).value().to_string(),
+                form.simulate_autonomous.read(cx).value().to_string(),
                 form.experiment_pnoise_measure,
                 form.simulate_pnoise_input_source
                     .read(cx)
@@ -26556,7 +26963,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_referral(
+        let pss = match parse_experiment_pss_choice_with_autonomous(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -26587,6 +26994,7 @@ impl Workbench {
             &trajectory_steps_text,
             &pnoise_input_source_text,
             &pnoise_sideband_text,
+            &autonomous_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -26914,6 +27322,7 @@ impl Workbench {
             pxf_input_sources_text,
             pnoise_freq_text,
             trajectory_steps_text,
+            autonomous_text,
             pnoise_measure,
             pnoise_input_source_text,
             pnoise_sideband_text,
@@ -26967,6 +27376,7 @@ impl Workbench {
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 form.simulate_pnoise_freq.read(cx).value().to_string(),
                 form.simulate_trajectory_steps.read(cx).value().to_string(),
+                form.simulate_autonomous.read(cx).value().to_string(),
                 form.experiment_pnoise_measure,
                 form.simulate_pnoise_input_source
                     .read(cx)
@@ -27124,7 +27534,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_referral(
+        let pss = match parse_experiment_pss_choice_with_autonomous(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -27155,6 +27565,7 @@ impl Workbench {
             &trajectory_steps_text,
             &pnoise_input_source_text,
             &pnoise_sideband_text,
+            &autonomous_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -27490,6 +27901,7 @@ impl Workbench {
             pxf_input_sources_text,
             pnoise_freq_text,
             trajectory_steps_text,
+            autonomous_text,
             pnoise_measure,
             pnoise_input_source_text,
             pnoise_sideband_text,
@@ -27545,6 +27957,7 @@ impl Workbench {
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 form.simulate_pnoise_freq.read(cx).value().to_string(),
                 form.simulate_trajectory_steps.read(cx).value().to_string(),
+                form.simulate_autonomous.read(cx).value().to_string(),
                 form.experiment_pnoise_measure,
                 form.simulate_pnoise_input_source
                     .read(cx)
@@ -27681,7 +28094,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_referral(
+        let pss = match parse_experiment_pss_choice_with_autonomous(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -27712,6 +28125,7 @@ impl Workbench {
             &trajectory_steps_text,
             &pnoise_input_source_text,
             &pnoise_sideband_text,
+            &autonomous_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -28051,6 +28465,7 @@ impl Workbench {
             pxf_input_sources_text,
             pnoise_freq_text,
             trajectory_steps_text,
+            autonomous_text,
             pnoise_measure,
             pnoise_input_source_text,
             pnoise_sideband_text,
@@ -28105,6 +28520,7 @@ impl Workbench {
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 form.simulate_pnoise_freq.read(cx).value().to_string(),
                 form.simulate_trajectory_steps.read(cx).value().to_string(),
+                form.simulate_autonomous.read(cx).value().to_string(),
                 form.experiment_pnoise_measure,
                 form.simulate_pnoise_input_source
                     .read(cx)
@@ -28250,7 +28666,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_referral(
+        let pss = match parse_experiment_pss_choice_with_autonomous(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -28281,6 +28697,7 @@ impl Workbench {
             &trajectory_steps_text,
             &pnoise_input_source_text,
             &pnoise_sideband_text,
+            &autonomous_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -28613,6 +29030,7 @@ impl Workbench {
             pxf_input_sources_text,
             pnoise_freq_text,
             trajectory_steps_text,
+            autonomous_text,
             pnoise_measure,
             pnoise_input_source_text,
             pnoise_sideband_text,
@@ -28665,6 +29083,7 @@ impl Workbench {
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 form.simulate_pnoise_freq.read(cx).value().to_string(),
                 form.simulate_trajectory_steps.read(cx).value().to_string(),
+                form.simulate_autonomous.read(cx).value().to_string(),
                 form.experiment_pnoise_measure,
                 form.simulate_pnoise_input_source
                     .read(cx)
@@ -28816,7 +29235,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_referral(
+        let pss = match parse_experiment_pss_choice_with_autonomous(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -28847,6 +29266,7 @@ impl Workbench {
             &trajectory_steps_text,
             &pnoise_input_source_text,
             &pnoise_sideband_text,
+            &autonomous_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -29764,6 +30184,8 @@ impl Workbench {
             pending_fields,
             SimulationPanelField::SimulateTrajectorySteps,
         );
+        let simulate_autonomous =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateAutonomous);
         // The queued load's PSS measure restoration (see
         // `LoadedExperimentProvenance::pss_measure`): `Some(true)`
         // when the spec carried the paired keys, `None` when it did
@@ -30122,10 +30544,18 @@ impl Workbench {
             }),
             // The shared autonomous field likewise starts blank:
             // blank is off (the legacy trajectory selection; see the
-            // form-field docs). No saved-experiment load ever seeds
-            // it -- autonomous experiments are deferred, so the
-            // field is Simulate-chip form state alone.
-            simulate_autonomous: cx.new(|cx| InputState::new(window, cx)),
+            // form-field docs). A queued saved-experiment load
+            // naming a mode's autonomous key
+            // (`pacAutonomous`/`pxfAutonomous`/`pnoiseAutonomous`)
+            // seeds it with the canonical stored text (and turns
+            // that mode's toggle on, below), exactly as the
+            // immediate `apply_experiment_panel_load` path fills it
+            // with `set_value` on an existing form; an absent
+            // autonomous key leaves the blank untouched.
+            simulate_autonomous: cx.new(|cx| match simulate_autonomous {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             // The PNoise output-node field likewise starts blank:
             // its blank semantics are the landed core `resolve`
             // contract (see the form-field docs). No queued
@@ -38692,6 +39122,7 @@ impl Workbench {
             experiment_pxf_measure: form.experiment_pxf_measure,
             simulate_pnoise_freq: form.simulate_pnoise_freq.read(cx).value().to_string(),
             simulate_trajectory_steps: form.simulate_trajectory_steps.read(cx).value().to_string(),
+            simulate_autonomous: form.simulate_autonomous.read(cx).value().to_string(),
             experiment_pnoise_measure: form.experiment_pnoise_measure,
             simulate_pnoise_input_source: form
                 .simulate_pnoise_input_source
@@ -43166,6 +43597,18 @@ enum SimulationPanelField {
     /// field untouched, so legacy saved specs keep whatever text
     /// the field already held).
     SimulateTrajectorySteps,
+    /// Shared autonomous field (loaded only when the spec sets a
+    /// `pacAutonomous`/`pxfAutonomous`/`pnoiseAutonomous` key
+    /// within its mode group; every kind -- the Simulate-chip
+    /// field's provenance, exactly like the trajectory-steps
+    /// field beside it; no chip provenance existed before the
+    /// experiment surface reused this field, so this variant is
+    /// new with that reuse. A present key pushes its canonical
+    /// `true`/`false` text (an explicit `false` included, the
+    /// persist-false precedent: it restores the field's off
+    /// text); an absent key leaves the field untouched, so
+    /// legacy saved specs keep whatever text it already held).
+    SimulateAutonomous,
     /// Shared structural registry directory (loaded only when the
     /// spec sets the `devicePackage`+`pdkRegistry` pair; every
     /// kind).
@@ -43229,6 +43672,7 @@ impl SimulationPanelField {
             }
             SimulationPanelField::SimulatePnoiseSideband => form.simulate_pnoise_sideband.clone(),
             SimulationPanelField::SimulateTrajectorySteps => form.simulate_trajectory_steps.clone(),
+            SimulationPanelField::SimulateAutonomous => form.simulate_autonomous.clone(),
             SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
             SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
@@ -43627,6 +44071,7 @@ fn experiment_load_trajectory_steps(
     label: &str,
     harmonics_label: &str,
     harmonics: u64,
+    enforce_floor: bool,
 ) -> Result<u64, String> {
     let steps_value = experiment_integer_value(steps, label)?;
     // `experiment_integer_value` already proved the value is a
@@ -43641,7 +44086,11 @@ fn experiment_load_trajectory_steps(
             "'{label}' must be between 0 and 20000, found '{found}'"
         ));
     }
-    if steps_value > 0 {
+    // The `4*H + 1` floor mirrors the validator when the mode is
+    // not autonomous; for an autonomous run the validator defers
+    // the floor to the core at the solved period (`enforce_floor`
+    // false -- the integer/range checks above still run).
+    if enforce_floor && steps_value > 0 {
         let minimum = 4 * harmonics + 1;
         if steps_value < minimum {
             return Err(format!(
@@ -43651,6 +44100,53 @@ fn experiment_load_trajectory_steps(
         }
     }
     Ok(steps_value)
+}
+
+/// The optional per-mode autonomous key's load mirror of the
+/// landed validator's `experiment_validate_autonomous_steps_required`
+/// (in `icstudio-project`): absent and explicit `false` are valid
+/// legacy (`false` is still presence-keyed for the field text --
+/// the caller pushes its canonical text when the key is present);
+/// a present value must be a JSON boolean through
+/// [`experiment_optional_bool`] (`'<key>' must be a boolean`, the
+/// `persist` wording); `true` requires the mode's steps key
+/// present and positive -- absent or `0` is the validator's
+/// named requires error, and a present steps value is read
+/// through [`experiment_integer_value`] first (a wrong-typed
+/// steps value names the usual unsigned-integer refusal here,
+/// identical to the steps stage's wording). Returns the parsed
+/// flag (`None` = absent) so the caller can push the field text
+/// and defer the steps floor to the core when `Some(true)`.
+fn experiment_load_autonomous(
+    stored: &StoredExperiment,
+    autonomous_key: &str,
+    steps_key: &str,
+) -> Result<Option<bool>, String> {
+    let flag = experiment_optional_bool(&stored.spec, autonomous_key)
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+    if flag != Some(true) {
+        return Ok(flag);
+    }
+    let required = || {
+        experiment_load_error(
+            stored,
+            format!(
+                "'{autonomous_key}' requires '{steps_key}'; \
+                 {autonomous_key} is true while {steps_key} is absent or 0, \
+                 {steps_key} must be present and positive when \
+                 {autonomous_key} is true"
+            ),
+        )
+    };
+    let Some(steps) = stored.spec.get(steps_key) else {
+        return Err(required());
+    };
+    let steps_value = experiment_integer_value(steps, steps_key)
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+    if steps_value == 0 {
+        return Err(required());
+    }
+    Ok(flag)
 }
 
 fn experiment_push_pss_load(
@@ -44158,6 +44654,7 @@ fn experiment_push_pss_load(
         "pacStopFrequency",
         "pacPoints",
         "pacInputSource",
+        "pacAutonomous",
         "pacSteps",
     ];
     let pac_present = pac_keys.iter().any(|key| stored.spec.get(key).is_some());
@@ -44300,15 +44797,83 @@ fn experiment_push_pss_load(
                 ),
             ));
         }
+        // The DC-crossing rejection, mirrored exactly (see the
+        // validator's docs) -- SKIPPED when `pacAutonomous` is
+        // `true` (the lenient flag read here only gates the skip,
+        // the strict boolean validation below still names a
+        // wrong-typed value after this stage, the validator's
+        // precedence): reconstruct the core's log-spaced
+        // input-frequency vector (endpoints exact; a single point
+        // is the start), then refuse any frequency landing on
+        // `f_in + k*f0 = 0` within relative tolerance 1e-9.
+        let pac_autonomous_true = matches!(
+            stored.spec.get("pacAutonomous"),
+            Some(JsonValue::Bool(true))
+        );
+        if !pac_autonomous_true {
+            let points_count = points_value as usize;
+            let frequencies: Vec<f64> = if points_count == 1 {
+                vec![sweep_values[0]]
+            } else {
+                let ratio = sweep_values[1] / sweep_values[0];
+                (0..points_count)
+                    .map(|index| {
+                        if index == 0 {
+                            sweep_values[0]
+                        } else if index == points_count - 1 {
+                            sweep_values[1]
+                        } else {
+                            sweep_values[0] * ratio.powf(index as f64 / (points_count - 1) as f64)
+                        }
+                    })
+                    .collect()
+            };
+            let f0 = 1.0 / period_value;
+            let rel_tol = 1.0e-9_f64;
+            for frequency in &frequencies {
+                for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+                    let crossing = -(k as f64) * f0;
+                    let tolerance = rel_tol * frequency.abs().max(crossing.abs());
+                    if (frequency - crossing).abs() <= tolerance {
+                        return Err(experiment_load_error(
+                            stored,
+                            format!(
+                                "'pacStartFrequency'/'pacStopFrequency' must not cross \
+                                 DC at a sideband, found pacPeriod '{period_text}', \
+                                 pacStartFrequency '{}' and pacStopFrequency '{}': \
+                                 input frequency {frequency:e} Hz crosses DC at \
+                                 sideband k = {k} (f_in + k*f0 = 0 within relative \
+                                 tolerance {rel_tol:e}, f0 = {f0:e} Hz, harmonics = \
+                                 {harmonics_value})",
+                                sweep_texts[0], sweep_texts[1]
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        // The optional `pacAutonomous` key, after the PAC values
+        // and before the steps values (the landed validator's
+        // order): the boolean/steps-required mirror of
+        // [`experiment_load_autonomous`].
+        let pac_autonomous = experiment_load_autonomous(stored, "pacAutonomous", "pacSteps")?;
         // The optional `pacSteps` key, LAST within the PAC group
         // (after the progression bound -- the landed validator's
         // `experiment_validate_optional_pac_keys` order): the
         // unsigned-integer/cap/floor refusals of
-        // [`experiment_load_trajectory_steps`], wrapped here.
+        // [`experiment_load_trajectory_steps`], wrapped here; the
+        // floor is deferred to the core when autonomous is `true`
+        // (the validator's `enforce_floor` split verbatim).
         let pac_steps_value = match stored.spec.get("pacSteps") {
             Some(raw) => Some(
-                experiment_load_trajectory_steps(raw, "pacSteps", "pacHarmonics", harmonics_value)
-                    .map_err(|reason| experiment_load_error(stored, reason))?,
+                experiment_load_trajectory_steps(
+                    raw,
+                    "pacSteps",
+                    "pacHarmonics",
+                    harmonics_value,
+                    pac_autonomous != Some(true),
+                )
+                .map_err(|reason| experiment_load_error(stored, reason))?,
             ),
             None => None,
         };
@@ -44341,6 +44906,13 @@ fn experiment_push_pss_load(
                 SimulationPanelField::SimulateTrajectorySteps,
                 steps_value.to_string(),
             ));
+        }
+        // The autonomous text rides the shared autonomous field
+        // (canonical `true`/`false` -- a present explicit `false`
+        // included, the persist-false precedent); an absent key
+        // pushes nothing, leaving the field untouched.
+        if let Some(flag) = pac_autonomous {
+            load.push((SimulationPanelField::SimulateAutonomous, flag.to_string()));
         }
     }
     // The PXF group, checked after the PAC group exactly as the
@@ -44384,10 +44956,11 @@ fn experiment_push_pss_load(
         "pxfStopFrequency",
         "pxfPoints",
     ];
-    // `pxfSteps` counts as PXF presence exactly like a required
-    // key (the landed validator's keys list); it joins no required
-    // group below.
+    // `pxfAutonomous` and `pxfSteps` count as PXF presence exactly
+    // like a required key (the landed validator's keys list);
+    // neither joins the required group below.
     let pxf_present = pxf_keys.iter().any(|key| stored.spec.get(key).is_some())
+        || stored.spec.get("pxfAutonomous").is_some()
         || stored.spec.get("pxfSteps").is_some();
     if pxf_present {
         if driven_present {
@@ -44418,6 +44991,7 @@ fn experiment_push_pss_load(
             "pacStopFrequency",
             "pacPoints",
             "pacInputSource",
+            "pacAutonomous",
             "pacSteps",
         ]
         .iter()
@@ -44429,7 +45003,7 @@ fn experiment_push_pss_load(
             let first_present = pxf_keys
                 .iter()
                 .copied()
-                .chain(std::iter::once("pxfSteps"))
+                .chain(["pxfAutonomous", "pxfSteps"])
                 .find(|key| stored.spec.get(key).is_some())
                 .expect("some PXF key present");
             let first_missing = pxf_keys
@@ -44574,58 +45148,82 @@ fn experiment_push_pss_load(
             ));
         }
         // The DC-crossing rejection, mirrored exactly (see the
-        // validator's docs): reconstruct the core's log-spaced
+        // validator's docs) -- SKIPPED when `pxfAutonomous` is
+        // `true` (a guess-period crossing is meaningless once the
+        // core solves the period; the lenient flag read here only
+        // gates the skip, the strict boolean validation below
+        // still names a wrong-typed value after the DC stage, the
+        // validator's precedence): reconstruct the core's log-spaced
         // input-frequency vector (endpoints exact; a single point
         // is the start), then refuse any frequency landing on
         // `f_in + k*f0 = 0` within relative tolerance 1e-9.
-        let points_count = points_value as usize;
-        let frequencies: Vec<f64> = if points_count == 1 {
-            vec![sweep_values[0]]
-        } else {
-            let ratio = sweep_values[1] / sweep_values[0];
-            (0..points_count)
-                .map(|index| {
-                    if index == 0 {
-                        sweep_values[0]
-                    } else if index == points_count - 1 {
-                        sweep_values[1]
-                    } else {
-                        sweep_values[0] * ratio.powf(index as f64 / (points_count - 1) as f64)
-                    }
-                })
-                .collect()
-        };
-        let f0 = 1.0 / period_value;
-        let rel_tol = 1.0e-9_f64;
-        for frequency in &frequencies {
-            for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
-                let crossing = -(k as f64) * f0;
-                let tolerance = rel_tol * frequency.abs().max(crossing.abs());
-                if (frequency - crossing).abs() <= tolerance {
-                    return Err(experiment_load_error(
-                        stored,
-                        format!(
-                            "'pxfStartFrequency'/'pxfStopFrequency' must not cross \
+        let pxf_autonomous_true = matches!(
+            stored.spec.get("pxfAutonomous"),
+            Some(JsonValue::Bool(true))
+        );
+        if !pxf_autonomous_true {
+            let points_count = points_value as usize;
+            let frequencies: Vec<f64> = if points_count == 1 {
+                vec![sweep_values[0]]
+            } else {
+                let ratio = sweep_values[1] / sweep_values[0];
+                (0..points_count)
+                    .map(|index| {
+                        if index == 0 {
+                            sweep_values[0]
+                        } else if index == points_count - 1 {
+                            sweep_values[1]
+                        } else {
+                            sweep_values[0] * ratio.powf(index as f64 / (points_count - 1) as f64)
+                        }
+                    })
+                    .collect()
+            };
+            let f0 = 1.0 / period_value;
+            let rel_tol = 1.0e-9_f64;
+            for frequency in &frequencies {
+                for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+                    let crossing = -(k as f64) * f0;
+                    let tolerance = rel_tol * frequency.abs().max(crossing.abs());
+                    if (frequency - crossing).abs() <= tolerance {
+                        return Err(experiment_load_error(
+                            stored,
+                            format!(
+                                "'pxfStartFrequency'/'pxfStopFrequency' must not cross \
                              DC at a sideband, found pxfPeriod '{period_text}', \
                              pxfStartFrequency '{}' and pxfStopFrequency '{}': \
                              input frequency {frequency:e} Hz crosses DC at \
                              sideband k = {k} (f_in + k*f0 = 0 within relative \
                              tolerance {rel_tol:e}, f0 = {f0:e} Hz, harmonics = \
                              {harmonics_value})",
-                            sweep_texts[0], sweep_texts[1]
-                        ),
-                    ));
+                                sweep_texts[0], sweep_texts[1]
+                            ),
+                        ));
+                    }
                 }
             }
         }
+        // The optional `pxfAutonomous` key, after the PXF values
+        // (including the DC mirror above when not autonomous) and
+        // before the steps values (the landed validator's order):
+        // the boolean/steps-required mirror of
+        // [`experiment_load_autonomous`].
+        let pxf_autonomous = experiment_load_autonomous(stored, "pxfAutonomous", "pxfSteps")?;
         // The optional `pxfSteps` key, LAST within the PXF group
         // (after the DC-crossing rejection -- the landed
         // validator's `experiment_validate_optional_pxf_keys`
-        // order).
+        // order); the floor is deferred to the core when
+        // autonomous is `true` (the validator's split verbatim).
         let pxf_steps_value = match stored.spec.get("pxfSteps") {
             Some(raw) => Some(
-                experiment_load_trajectory_steps(raw, "pxfSteps", "pxfHarmonics", harmonics_value)
-                    .map_err(|reason| experiment_load_error(stored, reason))?,
+                experiment_load_trajectory_steps(
+                    raw,
+                    "pxfSteps",
+                    "pxfHarmonics",
+                    harmonics_value,
+                    pxf_autonomous != Some(true),
+                )
+                .map_err(|reason| experiment_load_error(stored, reason))?,
             ),
             None => None,
         };
@@ -44655,6 +45253,9 @@ fn experiment_push_pss_load(
                 SimulationPanelField::SimulateTrajectorySteps,
                 steps_value.to_string(),
             ));
+        }
+        if let Some(flag) = pxf_autonomous {
+            load.push((SimulationPanelField::SimulateAutonomous, flag.to_string()));
         }
     }
     // The PNoise group, checked after the PXF group exactly as the
@@ -44686,11 +45287,13 @@ fn experiment_push_pss_load(
     // canonical integer like the HB pair's; the run-time PNoise
     // parsers trim and re-validate).
     let pnoise_keys = ["pnoisePeriod", "pnoiseHarmonics", "pnoiseFreq"];
-    // `pnoiseSteps` and the referral keys (`pnoiseInputSource`,
-    // `pnoiseConversionSideband`) count as PNoise presence exactly
-    // like a required key (the landed validator's keys list); none
-    // of them joins the required trio group below.
+    // `pnoiseAutonomous`, `pnoiseSteps`, and the referral keys
+    // (`pnoiseInputSource`, `pnoiseConversionSideband`) count as
+    // PNoise presence exactly like a required key (the landed
+    // validator's keys list); none of them joins the required
+    // trio group below.
     let pnoise_present = pnoise_keys.iter().any(|key| stored.spec.get(key).is_some())
+        || stored.spec.get("pnoiseAutonomous").is_some()
         || stored.spec.get("pnoiseSteps").is_some()
         || stored.spec.get("pnoiseInputSource").is_some()
         || stored.spec.get("pnoiseConversionSideband").is_some();
@@ -44723,6 +45326,7 @@ fn experiment_push_pss_load(
             "pacStopFrequency",
             "pacPoints",
             "pacInputSource",
+            "pacAutonomous",
             "pacSteps",
         ]
         .iter()
@@ -44737,6 +45341,7 @@ fn experiment_push_pss_load(
             "pxfStartFrequency",
             "pxfStopFrequency",
             "pxfPoints",
+            "pxfAutonomous",
             "pxfSteps",
         ]
         .iter()
@@ -44753,6 +45358,7 @@ fn experiment_push_pss_load(
                 .chain([
                     "pnoiseInputSource",
                     "pnoiseConversionSideband",
+                    "pnoiseAutonomous",
                     "pnoiseSteps",
                 ])
                 .find(|key| stored.spec.get(key).is_some())
@@ -44826,26 +45432,36 @@ fn experiment_push_pss_load(
             ));
         }
         // The DC-crossing rejection for the single output frequency,
-        // mirrored exactly (see the validator's docs): refuse when
-        // the frequency lands on `f + k*f0 = 0` for some `|k| <= H`
-        // within relative tolerance 1e-9.
+        // mirrored exactly (see the validator's docs) -- SKIPPED
+        // when `pnoiseAutonomous` is `true` (the lenient flag read
+        // here only gates the skip; the strict boolean validation
+        // below, after the referral values, still names a
+        // wrong-typed value -- the validator's precedence):
+        // refuse when the frequency lands on `f + k*f0 = 0` for
+        // some `|k| <= H` within relative tolerance 1e-9.
+        let pnoise_autonomous_true = matches!(
+            stored.spec.get("pnoiseAutonomous"),
+            Some(JsonValue::Bool(true))
+        );
         let f0 = 1.0 / period_value;
         let rel_tol = 1.0e-9_f64;
-        for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
-            let crossing = -(k as f64) * f0;
-            let tolerance = rel_tol * freq_value.abs().max(crossing.abs());
-            if (freq_value - crossing).abs() <= tolerance {
-                return Err(experiment_load_error(
-                    stored,
-                    format!(
-                        "'pnoiseFreq' must not cross DC at a sideband, found \
+        if !pnoise_autonomous_true {
+            for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+                let crossing = -(k as f64) * f0;
+                let tolerance = rel_tol * freq_value.abs().max(crossing.abs());
+                if (freq_value - crossing).abs() <= tolerance {
+                    return Err(experiment_load_error(
+                        stored,
+                        format!(
+                            "'pnoiseFreq' must not cross DC at a sideband, found \
                          pnoisePeriod '{period_text}' and pnoiseFreq '{freq_text}': \
                          output frequency {freq_value:e} Hz crosses DC at \
                          sideband k = {k} (f_in + k*f0 = 0 within relative \
                          tolerance {rel_tol:e}, f0 = {f0:e} Hz, harmonics = \
                          {harmonics_value})"
-                    ),
-                ));
+                        ),
+                    ));
+                }
             }
         }
         // The referral keys, after the trio values (including the
@@ -44947,14 +45563,19 @@ fn experiment_push_pss_load(
                     ),
                 ));
             }
-            for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
-                let crossing = -(k as f64) * f0;
-                let tolerance = rel_tol * derived.abs().max(crossing.abs());
-                if (derived - crossing).abs() <= tolerance {
-                    return Err(experiment_load_error(
-                        stored,
-                        format!(
-                            "'pnoiseConversionSideband' derived input frequency \
+            // The derived-axis DC-crossing bound is SKIPPED when
+            // autonomous is `true` (the solved `f0` owns it at run
+            // time; the derived positivity bound above is
+            // unchanged -- the validator's split verbatim).
+            if !pnoise_autonomous_true {
+                for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+                    let crossing = -(k as f64) * f0;
+                    let tolerance = rel_tol * derived.abs().max(crossing.abs());
+                    if (derived - crossing).abs() <= tolerance {
+                        return Err(experiment_load_error(
+                            stored,
+                            format!(
+                                "'pnoiseConversionSideband' derived input frequency \
                              must not cross DC at a sideband, found \
                              pnoisePeriod '{period_text}', pnoiseFreq \
                              '{freq_text}' and pnoiseConversionSideband \
@@ -44963,14 +45584,22 @@ fn experiment_push_pss_load(
                              (f_in + k*f0 = 0 within relative tolerance \
                              {rel_tol:e}, f0 = {f0:e} Hz, harmonics = \
                              {harmonics_value})"
-                        ),
-                    ));
+                            ),
+                        ));
+                    }
                 }
             }
         }
+        // The optional `pnoiseAutonomous` key, after the referral
+        // values and before the steps values (the landed
+        // validator's order): the boolean/steps-required mirror
+        // of [`experiment_load_autonomous`].
+        let pnoise_autonomous =
+            experiment_load_autonomous(stored, "pnoiseAutonomous", "pnoiseSteps")?;
         // The optional `pnoiseSteps` key, LAST within the PNoise
         // group (after the referral values -- the validator's
-        // landed order verbatim).
+        // landed order verbatim); the floor is deferred to the
+        // core when autonomous is `true` (the validator's split).
         let pnoise_steps_value = match stored.spec.get("pnoiseSteps") {
             Some(raw) => Some(
                 experiment_load_trajectory_steps(
@@ -44978,6 +45607,7 @@ fn experiment_push_pss_load(
                     "pnoiseSteps",
                     "pnoiseHarmonics",
                     harmonics_value,
+                    pnoise_autonomous != Some(true),
                 )
                 .map_err(|reason| experiment_load_error(stored, reason))?,
             ),
@@ -45009,6 +45639,9 @@ fn experiment_push_pss_load(
                 SimulationPanelField::SimulateTrajectorySteps,
                 steps_value.to_string(),
             ));
+        }
+        if let Some(flag) = pnoise_autonomous {
+            load.push((SimulationPanelField::SimulateAutonomous, flag.to_string()));
         }
     }
     Ok(())
@@ -45219,13 +45852,16 @@ fn experiment_noise_both_pairs_error(stored: &StoredExperiment, mode: &str) -> S
 fn experiment_pac_both_pairs_error(stored: &StoredExperiment, mode: &str) -> String {
     // The landed validator's spelling rule: the legacy key list,
     // gaining `/pacSteps` only when the spec carries that key.
-    let pac_keys = if stored.spec.get("pacSteps").is_some() {
-        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
-         pacPoints/pacInputSource/pacSteps"
-    } else {
-        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+    let mut pac_keys = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
          pacPoints/pacInputSource"
-    };
+        .to_string();
+    if stored.spec.get("pacAutonomous").is_some() {
+        pac_keys.push_str("/pacAutonomous");
+    }
+    if stored.spec.get("pacSteps").is_some() {
+        pac_keys.push_str("/pacSteps");
+    }
+    let pac_keys = pac_keys.as_str();
     let (lead, pairs) = match mode {
         "autonomous" => (
             "'pssAutoPeriod'/'pacPeriod'",
@@ -45279,20 +45915,26 @@ fn experiment_pxf_both_pairs_error(stored: &StoredExperiment, mode: &str) -> Str
     // The landed validator's spelling rule for both groups: the
     // legacy lists, each gaining its `/…Steps` suffix only when
     // the spec carries that steps key.
-    let pxf_keys = if stored.spec.get("pxfSteps").is_some() {
-        "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
-         pxfStopFrequency/pxfPoints/pxfSteps"
-    } else {
-        "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+    let mut pxf_keys = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
          pxfStopFrequency/pxfPoints"
-    };
-    let pac_keys = if stored.spec.get("pacSteps").is_some() {
-        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
-         pacPoints/pacInputSource/pacSteps"
-    } else {
-        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+        .to_string();
+    if stored.spec.get("pxfAutonomous").is_some() {
+        pxf_keys.push_str("/pxfAutonomous");
+    }
+    if stored.spec.get("pxfSteps").is_some() {
+        pxf_keys.push_str("/pxfSteps");
+    }
+    let pxf_keys = pxf_keys.as_str();
+    let mut pac_keys = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
          pacPoints/pacInputSource"
-    };
+        .to_string();
+    if stored.spec.get("pacAutonomous").is_some() {
+        pac_keys.push_str("/pacAutonomous");
+    }
+    if stored.spec.get("pacSteps").is_some() {
+        pac_keys.push_str("/pacSteps");
+    }
+    let pac_keys = pac_keys.as_str();
     let (lead, pairs) = match mode {
         "autonomous" => (
             "'pssAutoPeriod'/'pxfPeriod'",
@@ -45360,24 +46002,33 @@ fn experiment_pnoise_both_pairs_error(stored: &StoredExperiment, mode: &str) -> 
     if stored.spec.get("pnoiseConversionSideband").is_some() {
         pnoise_keys.push_str("/pnoiseConversionSideband");
     }
+    if stored.spec.get("pnoiseAutonomous").is_some() {
+        pnoise_keys.push_str("/pnoiseAutonomous");
+    }
     if stored.spec.get("pnoiseSteps").is_some() {
         pnoise_keys.push_str("/pnoiseSteps");
     }
     let pnoise_keys = pnoise_keys.as_str();
-    let pac_keys = if stored.spec.get("pacSteps").is_some() {
-        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
-         pacPoints/pacInputSource/pacSteps"
-    } else {
-        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+    let mut pac_keys = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
          pacPoints/pacInputSource"
-    };
-    let pxf_keys = if stored.spec.get("pxfSteps").is_some() {
-        "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
-         pxfStopFrequency/pxfPoints/pxfSteps"
-    } else {
-        "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+        .to_string();
+    if stored.spec.get("pacAutonomous").is_some() {
+        pac_keys.push_str("/pacAutonomous");
+    }
+    if stored.spec.get("pacSteps").is_some() {
+        pac_keys.push_str("/pacSteps");
+    }
+    let pac_keys = pac_keys.as_str();
+    let mut pxf_keys = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
          pxfStopFrequency/pxfPoints"
-    };
+        .to_string();
+    if stored.spec.get("pxfAutonomous").is_some() {
+        pxf_keys.push_str("/pxfAutonomous");
+    }
+    if stored.spec.get("pxfSteps").is_some() {
+        pxf_keys.push_str("/pxfSteps");
+    }
+    let pxf_keys = pxf_keys.as_str();
     let (lead, pairs) = match mode {
         "autonomous" => (
             "'pssAutoPeriod'/'pnoisePeriod'",
@@ -45625,6 +46276,18 @@ struct ExperimentSaveTexts {
     /// time. Toggle off (or a higher-precedence mode winning)
     /// never parses it here.
     simulate_trajectory_steps: String,
+    /// Shared Simulate autonomous field text (the Simulate
+    /// PAC/PXF/PNoise chips' field, reused verbatim by the
+    /// experiment PAC/PXF/PNoise modes): stored as
+    /// `"pacAutonomous":true` / `"pxfAutonomous":true` /
+    /// `"pnoiseAutonomous":true` only under the respective mode
+    /// toggle and only when this text parses `true` (blank or
+    /// explicit `false` stores no key -- presence-keyed exactly
+    /// like `persist`); parsed last within the mode branch by
+    /// [`parse_experiment_pss_choice_with_autonomous`] at save
+    /// time. Toggle off (or a higher-precedence mode winning)
+    /// never parses it here.
+    simulate_autonomous: String,
     /// PNoise measure toggle state at save time (the form's
     /// `experiment_pnoise_measure`, set by the "PNoise measure"
     /// chip): a save of any kind stores the PNoise group
@@ -45974,7 +46637,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
     // (the harmonics field included) and store no keys, even over
     // garbage field texts.
     let pss_choice = || -> Result<Option<ExperimentPssMeasure>, String> {
-        parse_experiment_pss_choice_with_referral(
+        parse_experiment_pss_choice_with_autonomous(
             texts.experiment_pss_measure,
             texts.experiment_pss_auto_measure,
             texts.experiment_hb_measure,
@@ -46005,6 +46668,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             &texts.simulate_trajectory_steps,
             &texts.simulate_pnoise_input_source,
             &texts.simulate_pnoise_sideband,
+            &texts.simulate_autonomous,
         )
     };
     let text = match kind {
@@ -46132,6 +46796,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     stop,
                     points,
                     trajectory_steps,
+                    autonomous,
                 }) => {
                     // `pacInputSource` only when typed non-empty
                     // (the blank-field/core-default decision; see
@@ -46148,6 +46813,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     // text is non-blank at save time (blank = absent
                     // key = HB; explicit `0` stores `0` verbatim --
                     // the landed validator accepts both).
+                    let pac_autonomous = if autonomous {
+                        ",\"pacAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pac_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46155,7 +46825,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     };
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
-                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_steps}",
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_autonomous}{pac_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -46169,6 +46839,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     stop,
                     points,
                     trajectory_steps,
+                    autonomous,
                 }) => {
                     let sources = input_sources
                         .iter()
@@ -46177,6 +46848,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         .join(",");
                     // `pxfSteps` only when the shared steps field
                     // text is non-blank (the PAC arm's rule verbatim).
+                    let pxf_autonomous = if autonomous {
+                        ",\"pxfAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pxf_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46185,7 +46861,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                          \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_steps}",
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_autonomous}{pxf_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -46198,9 +46874,15 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     trajectory_steps,
                     input_source,
                     conversion_sideband,
+                    autonomous,
                 }) => {
                     // `pnoiseSteps` only when the shared steps field
                     // text is non-blank (the PAC arm's rule verbatim).
+                    let pnoise_autonomous = if autonomous {
+                        ",\"pnoiseAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pnoise_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46226,7 +46908,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     };
                     text.push_str(&format!(
                         ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                         \"pnoiseFreq\":{}{pnoise_referral}{pnoise_steps}",
+                         \"pnoiseFreq\":{}{pnoise_referral}{pnoise_autonomous}{pnoise_steps}",
                         experiment_json_number(period),
                         experiment_json_number(freq)
                     ));
@@ -46360,6 +47042,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     stop,
                     points,
                     trajectory_steps,
+                    autonomous,
                 }) => {
                     // `pacInputSource` only when typed non-empty
                     // (the blank-field/core-default decision; see
@@ -46376,6 +47059,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     // text is non-blank at save time (blank = absent
                     // key = HB; explicit `0` stores `0` verbatim --
                     // the landed validator accepts both).
+                    let pac_autonomous = if autonomous {
+                        ",\"pacAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pac_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46383,7 +47071,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     };
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
-                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_steps}",
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_autonomous}{pac_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -46397,6 +47085,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     stop,
                     points,
                     trajectory_steps,
+                    autonomous,
                 }) => {
                     let sources = input_sources
                         .iter()
@@ -46405,6 +47094,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         .join(",");
                     // `pxfSteps` only when the shared steps field
                     // text is non-blank (the PAC arm's rule verbatim).
+                    let pxf_autonomous = if autonomous {
+                        ",\"pxfAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pxf_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46413,7 +47107,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                          \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_steps}",
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_autonomous}{pxf_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -46426,9 +47120,15 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     trajectory_steps,
                     input_source,
                     conversion_sideband,
+                    autonomous,
                 }) => {
                     // `pnoiseSteps` only when the shared steps field
                     // text is non-blank (the PAC arm's rule verbatim).
+                    let pnoise_autonomous = if autonomous {
+                        ",\"pnoiseAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pnoise_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46454,7 +47154,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     };
                     text.push_str(&format!(
                         ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                         \"pnoiseFreq\":{}{pnoise_referral}{pnoise_steps}",
+                         \"pnoiseFreq\":{}{pnoise_referral}{pnoise_autonomous}{pnoise_steps}",
                         experiment_json_number(period),
                         experiment_json_number(freq)
                     ));
@@ -46592,6 +47292,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     stop,
                     points,
                     trajectory_steps,
+                    autonomous,
                 }) => {
                     // `pacInputSource` only when typed non-empty
                     // (the blank-field/core-default decision; see
@@ -46608,6 +47309,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     // text is non-blank at save time (blank = absent
                     // key = HB; explicit `0` stores `0` verbatim --
                     // the landed validator accepts both).
+                    let pac_autonomous = if autonomous {
+                        ",\"pacAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pac_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46615,7 +47321,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     };
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
-                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_steps}",
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_autonomous}{pac_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -46629,6 +47335,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     stop,
                     points,
                     trajectory_steps,
+                    autonomous,
                 }) => {
                     let sources = input_sources
                         .iter()
@@ -46637,6 +47344,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         .join(",");
                     // `pxfSteps` only when the shared steps field
                     // text is non-blank (the PAC arm's rule verbatim).
+                    let pxf_autonomous = if autonomous {
+                        ",\"pxfAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pxf_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46645,7 +47357,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                          \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_steps}",
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_autonomous}{pxf_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -46658,9 +47370,15 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     trajectory_steps,
                     input_source,
                     conversion_sideband,
+                    autonomous,
                 }) => {
                     // `pnoiseSteps` only when the shared steps field
                     // text is non-blank (the PAC arm's rule verbatim).
+                    let pnoise_autonomous = if autonomous {
+                        ",\"pnoiseAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pnoise_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46686,7 +47404,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     };
                     text.push_str(&format!(
                         ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                         \"pnoiseFreq\":{}{pnoise_referral}{pnoise_steps}",
+                         \"pnoiseFreq\":{}{pnoise_referral}{pnoise_autonomous}{pnoise_steps}",
                         experiment_json_number(period),
                         experiment_json_number(freq)
                     ));
@@ -46858,6 +47576,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     stop,
                     points,
                     trajectory_steps,
+                    autonomous,
                 }) => {
                     // `pacInputSource` only when typed non-empty
                     // (the blank-field/core-default decision; see
@@ -46874,6 +47593,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     // text is non-blank at save time (blank = absent
                     // key = HB; explicit `0` stores `0` verbatim --
                     // the landed validator accepts both).
+                    let pac_autonomous = if autonomous {
+                        ",\"pacAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pac_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46881,7 +47605,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     };
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
-                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_steps}",
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_autonomous}{pac_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -46895,6 +47619,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     stop,
                     points,
                     trajectory_steps,
+                    autonomous,
                 }) => {
                     let sources = input_sources
                         .iter()
@@ -46903,6 +47628,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         .join(",");
                     // `pxfSteps` only when the shared steps field
                     // text is non-blank (the PAC arm's rule verbatim).
+                    let pxf_autonomous = if autonomous {
+                        ",\"pxfAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pxf_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46911,7 +47641,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                          \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_steps}",
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_autonomous}{pxf_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -46924,9 +47654,15 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     trajectory_steps,
                     input_source,
                     conversion_sideband,
+                    autonomous,
                 }) => {
                     // `pnoiseSteps` only when the shared steps field
                     // text is non-blank (the PAC arm's rule verbatim).
+                    let pnoise_autonomous = if autonomous {
+                        ",\"pnoiseAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pnoise_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -46952,7 +47688,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     };
                     text.push_str(&format!(
                         ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                         \"pnoiseFreq\":{}{pnoise_referral}{pnoise_steps}",
+                         \"pnoiseFreq\":{}{pnoise_referral}{pnoise_autonomous}{pnoise_steps}",
                         experiment_json_number(period),
                         experiment_json_number(freq)
                     ));
@@ -47100,6 +47836,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     stop,
                     points,
                     trajectory_steps,
+                    autonomous,
                 }) => {
                     // `pacInputSource` only when typed non-empty
                     // (the blank-field/core-default decision; see
@@ -47116,6 +47853,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     // text is non-blank at save time (blank = absent
                     // key = HB; explicit `0` stores `0` verbatim --
                     // the landed validator accepts both).
+                    let pac_autonomous = if autonomous {
+                        ",\"pacAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pac_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -47123,7 +47865,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     };
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
-                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_steps}",
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_autonomous}{pac_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -47137,6 +47879,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     stop,
                     points,
                     trajectory_steps,
+                    autonomous,
                 }) => {
                     let sources = input_sources
                         .iter()
@@ -47145,6 +47888,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                         .join(",");
                     // `pxfSteps` only when the shared steps field
                     // text is non-blank (the PAC arm's rule verbatim).
+                    let pxf_autonomous = if autonomous {
+                        ",\"pxfAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pxf_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -47153,7 +47901,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     text.push_str(&format!(
                         ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                          \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_steps}",
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_autonomous}{pxf_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -47166,9 +47914,15 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     trajectory_steps,
                     input_source,
                     conversion_sideband,
+                    autonomous,
                 }) => {
                     // `pnoiseSteps` only when the shared steps field
                     // text is non-blank (the PAC arm's rule verbatim).
+                    let pnoise_autonomous = if autonomous {
+                        ",\"pnoiseAutonomous\":true"
+                    } else {
+                        ""
+                    };
                     let pnoise_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
                         String::new()
                     } else {
@@ -47194,7 +47948,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     };
                     text.push_str(&format!(
                         ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                         \"pnoiseFreq\":{}{pnoise_referral}{pnoise_steps}",
+                         \"pnoiseFreq\":{}{pnoise_referral}{pnoise_autonomous}{pnoise_steps}",
                         experiment_json_number(period),
                         experiment_json_number(freq)
                     ));
@@ -48395,6 +49149,7 @@ fn experiment_pac_measure(stored: &StoredExperiment) -> Result<Option<bool>, Str
         "pacStopFrequency",
         "pacPoints",
         "pacInputSource",
+        "pacAutonomous",
         "pacSteps",
     ];
     if !pac_keys.iter().any(|key| stored.spec.get(key).is_some()) {
@@ -48496,6 +49251,7 @@ fn experiment_pxf_measure(stored: &StoredExperiment) -> Result<Option<bool>, Str
         "pxfPoints",
     ];
     if !pxf_keys.iter().any(|key| stored.spec.get(key).is_some())
+        && stored.spec.get("pxfAutonomous").is_none()
         && stored.spec.get("pxfSteps").is_none()
     {
         return Ok(None);
@@ -48532,6 +49288,7 @@ fn experiment_pxf_measure(stored: &StoredExperiment) -> Result<Option<bool>, Str
         "pacStopFrequency",
         "pacPoints",
         "pacInputSource",
+        "pacAutonomous",
         "pacSteps",
     ]
     .iter()
@@ -48543,7 +49300,7 @@ fn experiment_pxf_measure(stored: &StoredExperiment) -> Result<Option<bool>, Str
         let first_present = pxf_keys
             .iter()
             .copied()
-            .chain(std::iter::once("pxfSteps"))
+            .chain(["pxfAutonomous", "pxfSteps"])
             .find(|key| stored.spec.get(key).is_some())
             .expect("some PXF key present");
         let first_missing = pxf_keys
@@ -48605,6 +49362,7 @@ fn experiment_pnoise_measure(stored: &StoredExperiment) -> Result<Option<bool>, 
     let _ = experiment_pxf_measure(stored)?;
     let pnoise_keys = ["pnoisePeriod", "pnoiseHarmonics", "pnoiseFreq"];
     if !pnoise_keys.iter().any(|key| stored.spec.get(key).is_some())
+        && stored.spec.get("pnoiseAutonomous").is_none()
         && stored.spec.get("pnoiseSteps").is_none()
         && stored.spec.get("pnoiseInputSource").is_none()
         && stored.spec.get("pnoiseConversionSideband").is_none()
@@ -48643,6 +49401,7 @@ fn experiment_pnoise_measure(stored: &StoredExperiment) -> Result<Option<bool>, 
         "pacStopFrequency",
         "pacPoints",
         "pacInputSource",
+        "pacAutonomous",
         "pacSteps",
     ]
     .iter()
@@ -48657,6 +49416,7 @@ fn experiment_pnoise_measure(stored: &StoredExperiment) -> Result<Option<bool>, 
         "pxfStartFrequency",
         "pxfStopFrequency",
         "pxfPoints",
+        "pxfAutonomous",
         "pxfSteps",
     ]
     .iter()
@@ -48673,6 +49433,7 @@ fn experiment_pnoise_measure(stored: &StoredExperiment) -> Result<Option<bool>, 
             .chain([
                 "pnoiseInputSource",
                 "pnoiseConversionSideband",
+                "pnoiseAutonomous",
                 "pnoiseSteps",
             ])
             .find(|key| stored.spec.get(key).is_some())
@@ -58411,11 +59172,14 @@ fn pnoise_measure_fields_row(
 /// directly under the chip fields (the PAC input-source row's
 /// placement). The shared autonomous field
 /// (`inspector-simulate-autonomous-input`, label "autonomous")
-/// joins it on the same micro-row ONLY under a Simulate
-/// `Pac`/`Pxf`/`Pnoise` chip (`show_autonomous`): autonomous
-/// experiments are deferred (no experiment toggle/arg), so under
-/// an experiment toggle alone the row carries the steps field
-/// alone exactly as before. Two equal-share fields fit the 288 px
+/// joins it on the same micro-row under a Simulate
+/// `Pac`/`Pxf`/`Pnoise` chip (`show_autonomous`, the chip half)
+/// OR under an experiment PAC/PXF/PNoise measure toggle (the
+/// toggle half, computed here from the form's toggle state --
+/// mirroring the steps field's own chip||toggle render
+/// condition at the single call site, so the field renders
+/// exactly once either way and never twice when a chip and a
+/// same-mode toggle are both on). Two equal-share fields fit the 288 px
 /// inspector (the period+harmonics rows' measurement), so the
 /// row gains no height under the chips.
 /// Placement measurement at the 288 px inspector: the field takes
@@ -58437,12 +59201,23 @@ fn pnoise_measure_fields_row(
 /// row's construction must not grow either caller's stack frame (the
 /// chop test at the default stack is the regressor that pins it).
 #[inline(never)]
-fn trajectory_fields_row(form: &SchematicForm, show_autonomous: bool) -> impl IntoElement {
+fn trajectory_fields_row(form: &SchematicForm, chip_autonomous: bool) -> impl IntoElement {
     let mut fields = vec![text_field(
         "inspector-simulate-trajectory-steps-input",
         "trajectory steps",
         &form.simulate_trajectory_steps,
     )];
+    // The autonomous field's full render condition: the chip half
+    // (passed in) OR any experiment PAC/PXF/PNoise toggle (the
+    // steps field's toggle half, read here inside this
+    // `#[inline(never)]` helper so no new render code lands in
+    // `inspector`). The row itself renders once under
+    // chip||toggle at its single call site, so the field renders
+    // exactly once.
+    let show_autonomous = chip_autonomous
+        || form.experiment_pac_measure
+        || form.experiment_pxf_measure
+        || form.experiment_pnoise_measure;
     if show_autonomous {
         fields.push(text_field(
             "inspector-simulate-autonomous-input",
@@ -59669,11 +60444,11 @@ fn simulation_section(
             // `inspector`); the row carries no period/harmonics
             // field, so the one-period-field suppression above is
             // untouched. The autonomous field beside the steps
-            // field renders only under a Simulate Pac/Pxf/Pnoise
-            // chip (never under an experiment toggle alone --
-            // autonomous experiments are deferred), so it appears
-            // exactly once per chip even when a same-mode measure
-            // toggle is also on.
+            // field renders under a Simulate Pac/Pxf/Pnoise chip
+            // OR an experiment PAC/PXF/PNoise toggle (the toggle
+            // half is computed inside `trajectory_fields_row`
+            // itself), so it appears exactly once even when a
+            // same-mode measure toggle is also on.
             if controls.analysis.is_pac()
                 || controls.analysis.is_pxf()
                 || controls.analysis.is_pnoise()
@@ -74691,7 +75466,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn simulate_autonomous_field_renders_only_under_pac_pxf_pnoise_chips(cx: &mut TestAppContext) {
+    fn simulate_autonomous_field_renders_under_pac_pxf_pnoise_chips_and_experiment_toggles(
+        cx: &mut TestAppContext,
+    ) {
         let (_root, window, _content) =
             pac_rc_workbench(cx, "simulate-autonomous-field-placement-demo");
 
@@ -74750,24 +75527,35 @@ mod tests {
                 "no autonomous field under AC"
             );
 
-            // Absent under an experiment measure toggle alone
-            // (autonomous experiments deferred): the steps field
-            // renders under the toggle, the autonomous field does
-            // not.
-            window.click("inspector-experiment-pac-toggle", cx);
-            assert!(
-                window
-                    .find("inspector-simulate-trajectory-steps-input")
-                    .visible(),
-                "trajectory-steps field visible under the experiment PAC toggle"
-            );
-            assert!(
-                window
-                    .try_find("inspector-simulate-autonomous-input")
-                    .is_none(),
-                "no autonomous field under the experiment PAC toggle (deferred)"
-            );
-            window.click("inspector-experiment-pac-toggle", cx);
+            // Visible under each experiment PAC/PXF/PNoise toggle
+            // alone too (the shared field reused by the experiment
+            // surface, beside the steps field which renders there
+            // already): exactly one field, label "autonomous".
+            for toggle in [
+                "inspector-experiment-pac-toggle",
+                "inspector-experiment-pxf-toggle",
+                "inspector-experiment-pnoise-toggle",
+            ] {
+                window.click(toggle, cx);
+                assert!(
+                    window
+                        .find("inspector-simulate-trajectory-steps-input")
+                        .visible(),
+                    "trajectory-steps field visible under {toggle}"
+                );
+                assert!(
+                    window.find("inspector-simulate-autonomous-input").visible(),
+                    "autonomous field visible under {toggle}"
+                );
+                assert_eq!(
+                    window
+                        .find("inspector-simulate-autonomous-input-label")
+                        .value(),
+                    Some("autonomous"),
+                    "{toggle}"
+                );
+                window.click(toggle, cx);
+            }
         })
         .unwrap();
     }
@@ -87696,6 +88484,7 @@ mod tests {
                 stop: 20000.0,
                 points: 3,
                 trajectory_steps: 0,
+                autonomous: false,
             })),
             "pac on parses the shared fields (input trimmed, other fields ignored)"
         );
@@ -87703,7 +88492,7 @@ mod tests {
         // an error (the landed Simulate PAC chip contract).
         assert_eq!(
             parse_experiment_pac_measure(true, "0.001", "1", "200", "20000", "3", "  "),
-            Ok(Some((0.001, 1, String::new(), 200.0, 20000.0, 3, 0))),
+            Ok(Some((0.001, 1, String::new(), 200.0, 20000.0, 3, 0, false))),
             "blank pac input source passes empty (core default)"
         );
         // Multi-on precedence: pac last (after noise).
@@ -87803,10 +88592,11 @@ mod tests {
             stop: 20000.0,
             points: 3,
             trajectory_steps: 0,
+            autonomous: false,
         };
         assert_eq!(
             pac.pac_group(),
-            Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0))
+            Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0, false))
         );
         assert_eq!(pac.driven_pair(), None);
         assert_eq!(pac.auto_pair(), None);
@@ -87840,7 +88630,7 @@ mod tests {
             legacy,
             "pac toggle off leaves the descriptor byte-identical"
         );
-        let group = (0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0);
+        let group = (0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0, false);
         let extended = append_pac_to_descriptor(
             append_noise_to_descriptor(
                 append_ac_to_descriptor(legacy.to_string(), Some(440.0)),
@@ -87861,7 +88651,7 @@ mod tests {
         );
         let blank_input = append_pac_to_descriptor(
             legacy.to_string(),
-            Some((0.001, 1, String::new(), 200.0, 20000.0, 3, 0)),
+            Some((0.001, 1, String::new(), 200.0, 20000.0, 3, 0, false)),
         );
         assert!(
             blank_input.ends_with(
@@ -87938,6 +88728,7 @@ mod tests {
                 stop: 20000.0,
                 points: 3,
                 trajectory_steps: 0,
+                autonomous: false,
             })),
             "pxf on parses the shared fields (entries trimmed, pac input ignored)"
         );
@@ -87952,7 +88743,8 @@ mod tests {
                 200.0,
                 20000.0,
                 3,
-                0
+                0,
+                false
             ))),
             "duplicate probes pass the GUI shape parse verbatim (core-at-run)"
         );
@@ -87993,6 +88785,7 @@ mod tests {
                 stop: 20000.0,
                 points: 3,
                 trajectory_steps: 0,
+                autonomous: false,
             })),
             "pac+pxf resolves to pac (pxf last)"
         );
@@ -88035,6 +88828,7 @@ mod tests {
                 stop: 20000.0,
                 points: 3,
                 trajectory_steps: 0,
+                autonomous: false,
             })),
             "legacy with_pac still resolves pac (delegating, pxf off)"
         );
@@ -88106,6 +88900,7 @@ mod tests {
             stop: 20000.0,
             points: 3,
             trajectory_steps: 0,
+            autonomous: false,
         };
         assert_eq!(
             pxf.pxf_group(),
@@ -88116,7 +88911,8 @@ mod tests {
                 200.0,
                 20000.0,
                 3,
-                0
+                0,
+                false
             ))
         );
         assert_eq!(pxf.driven_pair(), None);
@@ -88159,11 +88955,12 @@ mod tests {
             20000.0,
             3,
             0,
+            false,
         );
         let extended = append_pxf_to_descriptor(
             append_pac_to_descriptor(
                 legacy.to_string(),
-                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0)),
+                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0, false)),
             ),
             Some(group),
         );
@@ -88436,6 +89233,7 @@ mod tests {
                 trajectory_steps: 0,
                 input_source: None,
                 conversion_sideband: 0,
+                autonomous: false,
             })),
             "pnoise on parses the shared fields + freq (others ignored)"
         );
@@ -88454,6 +89252,7 @@ mod tests {
                 stop: 20000.0,
                 points: 3,
                 trajectory_steps: 0,
+                autonomous: false,
             })),
             "pxf+pnoise resolves to pxf (pnoise last)"
         );
@@ -88485,6 +89284,7 @@ mod tests {
                 stop: 20000.0,
                 points: 3,
                 trajectory_steps: 0,
+                autonomous: false,
             })),
             "legacy with_pxf still resolves pxf (delegating, pnoise off)"
         );
@@ -88523,7 +89323,7 @@ mod tests {
         // H = 1 parses here and refuses in the core at run time.
         assert_eq!(
             parse_experiment_pnoise_measure(true, "0.001", "1", "1000"),
-            Ok(Some((0.001, 1, 1000.0, 0, None, 0))),
+            Ok(Some((0.001, 1, 1000.0, 0, None, 0, false))),
             "dc-crossing freq passes the GUI shape parse (core-at-run)"
         );
         // Accessors + analysis mapping (empty output node here; the
@@ -88535,8 +89335,12 @@ mod tests {
             trajectory_steps: 0,
             input_source: None,
             conversion_sideband: 0,
+            autonomous: false,
         };
-        assert_eq!(pnoise.pnoise_group(), Some((0.001, 1, 200.0, 0, None, 0)));
+        assert_eq!(
+            pnoise.pnoise_group(),
+            Some((0.001, 1, 200.0, 0, None, 0, false))
+        );
         assert_eq!(pnoise.driven_pair(), None);
         assert_eq!(pnoise.auto_pair(), None);
         assert_eq!(pnoise.hb_pair(), None);
@@ -88576,9 +89380,18 @@ mod tests {
         let extended = append_pnoise_to_descriptor(
             append_pxf_to_descriptor(
                 legacy.to_string(),
-                Some((0.001, 1, vec!["VPROBE".to_string()], 200.0, 20000.0, 3, 0)),
+                Some((
+                    0.001,
+                    1,
+                    vec!["VPROBE".to_string()],
+                    200.0,
+                    20000.0,
+                    3,
+                    0,
+                    false,
+                )),
             ),
-            Some((0.001, 1, 200.0, 0, None, 0)),
+            Some((0.001, 1, 200.0, 0, None, 0, false)),
         );
         assert!(
             extended.ends_with(
@@ -88622,7 +89435,7 @@ mod tests {
         .expect("pnoise measure");
         assert_eq!(
             referred,
-            (0.001, 1, 200.0, 0, Some("VPROBE".to_string()), 0)
+            (0.001, 1, 200.0, 0, Some("VPROBE".to_string()), 0, false)
         );
         let measure = ExperimentPssMeasure::Pnoise {
             period: 0.001,
@@ -88631,6 +89444,7 @@ mod tests {
             trajectory_steps: 0,
             input_source: Some("VPROBE".to_string()),
             conversion_sideband: 0,
+            autonomous: false,
         };
         assert_eq!(measure.pnoise_group(), Some(referred.clone()));
         assert_eq!(
@@ -88661,14 +89475,30 @@ mod tests {
             parse_experiment_pnoise_measure_with_referral(
                 true, "0.001", "1", "200", "", "VPROBE", " -1 ",
             ),
-            Ok(Some((0.001, 1, 200.0, 0, Some("VPROBE".to_string()), -1)))
+            Ok(Some((
+                0.001,
+                1,
+                200.0,
+                0,
+                Some("VPROBE".to_string()),
+                -1,
+                false
+            )))
         );
         // |κ| > H passes the GUI shape parse (core-at-run split).
         assert_eq!(
             parse_experiment_pnoise_measure_with_referral(
                 true, "0.001", "1", "200", "", "VPROBE", "2",
             ),
-            Ok(Some((0.001, 1, 200.0, 0, Some("VPROBE".to_string()), 2))),
+            Ok(Some((
+                0.001,
+                1,
+                200.0,
+                0,
+                Some("VPROBE".to_string()),
+                2,
+                false
+            ))),
             "|κ| > H is core-at-run here (mirrored on save/load)"
         );
         // Blank == off byte-identical: blank/0 sideband with a
@@ -88678,12 +89508,14 @@ mod tests {
                 parse_experiment_pnoise_measure_with_referral(
                     true, "0.001", "1", "200", "", "  ", sideband,
                 ),
-                Ok(Some((0.001, 1, 200.0, 0, None, 0))),
+                Ok(Some((0.001, 1, 200.0, 0, None, 0, false))),
                 "blank probe + sideband {sideband:?} is referral off"
             );
         }
-        let off_desc =
-            append_pnoise_to_descriptor(legacy.to_string(), Some((0.001, 1, 200.0, 0, None, 0)));
+        let off_desc = append_pnoise_to_descriptor(
+            legacy.to_string(),
+            Some((0.001, 1, 200.0, 0, None, 0, false)),
+        );
         assert!(
             off_desc.ends_with(r#","pnoiseFreq":200}"#) && !off_desc.contains("pnoiseInputSource"),
             "referral-off descriptor is the legacy pnoise fragment: {off_desc}"
@@ -88710,6 +89542,7 @@ mod tests {
                 trajectory_steps: 1000,
                 input_source: Some("VPROBE".to_string()),
                 conversion_sideband: 0,
+                autonomous: false,
             }
         );
         let stepped_desc = append_pnoise_to_descriptor(legacy.to_string(), stepped.pnoise_group());
@@ -88789,13 +89622,14 @@ mod tests {
                 stop: 20000.0,
                 points: 3,
                 trajectory_steps: 0,
+                autonomous: false,
             })),
             "pxf wins over pnoise: referral texts never parsed (steps parse in the pxf branch)"
         );
         // Legacy entries delegate referral-off (blank texts).
         assert_eq!(
             parse_experiment_pnoise_measure_with_trajectory(true, "0.001", "1", "200", "1000"),
-            Ok(Some((0.001, 1, 200.0, 1000, None, 0))),
+            Ok(Some((0.001, 1, 200.0, 1000, None, 0, false))),
             "legacy trajectory entry keeps referral off"
         );
     }
@@ -89056,12 +89890,22 @@ mod tests {
                 stop: 20000.0,
                 points: 3,
                 trajectory_steps: 1000,
+                autonomous: false,
             })
         );
         let pac = pac.expect("pac measure");
         assert_eq!(
             pac.pac_group(),
-            Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 1000))
+            Some((
+                0.001,
+                1,
+                "VPROBE".to_string(),
+                200.0,
+                20000.0,
+                3,
+                1000,
+                false
+            ))
         );
         assert_eq!(
             pac.analysis(),
@@ -89083,7 +89927,7 @@ mod tests {
         );
         let pac_hb_desc = append_pac_to_descriptor(
             legacy.to_string(),
-            Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0)),
+            Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0, false)),
         );
         assert_ne!(
             experiment_history_input_hash(&pac_desc),
@@ -89360,6 +90204,7 @@ mod tests {
                 stop: 20000.0,
                 points: 3,
                 trajectory_steps: 0,
+                autonomous: false,
             })),
             "legacy with_pnoise keeps the HB selection (blank steps)"
         );
@@ -89544,6 +90389,618 @@ mod tests {
             let error = experiment_panel_load(&stored).expect_err("bad pacSteps load");
             assert!(error.contains(needle), "pacSteps={steps}: {error}");
         }
+    }
+
+    /// Autonomous choice parse (the
+    /// `parse_experiment_*_with_autonomous` extension): the shared
+    /// Simulate autonomous text parses LAST within the PAC/PXF/
+    /// PNoise branches (after the steps, and after the referral
+    /// pair for PNoise -- the Simulate chips' parse positions),
+    /// through [`parse_simulate_autonomous`] verbatim (blank/
+    /// `false` = off, byte-identical legacy group/descriptor;
+    /// `true` threads into the variant, the group, and the
+    /// `Analysis`, folding `pacAutonomous`/`pxfAutonomous`/
+    /// `pnoiseAutonomous` only when true, at the validator's
+    /// position before the steps member); invalid bool text is
+    /// the named per-branch error; `true` with blank steps passes
+    /// shape-only (`0` through to the core floor at run time --
+    /// the landed validator split); the text is never parsed when
+    /// its toggle is off or a higher-precedence mode wins. The
+    /// legacy referral/trajectory entries delegate autonomous-off.
+    #[test]
+    fn experiment_autonomous_choice_parses_last_threads_and_folds_only_when_true() {
+        let legacy = r#"{"schematic":"divider"}"#;
+        // PAC on with steps 1000 + autonomous true.
+        let pac = parse_experiment_pac_measure_with_autonomous(
+            true, "0.001", "1", "200", "20000", "3", " VPROBE ", "1000", "true",
+        )
+        .expect("pac autonomous parse")
+        .expect("pac measure");
+        assert_eq!(
+            pac,
+            (
+                0.001,
+                1,
+                "VPROBE".to_string(),
+                200.0,
+                20000.0,
+                3,
+                1000,
+                true
+            )
+        );
+        let pac_measure = ExperimentPssMeasure::Pac {
+            period: 0.001,
+            harmonics: 1,
+            input_source: "VPROBE".to_string(),
+            start: 200.0,
+            stop: 20000.0,
+            points: 3,
+            trajectory_steps: 1000,
+            autonomous: true,
+        };
+        assert_eq!(pac_measure.pac_group(), Some(pac.clone()));
+        assert_eq!(
+            pac_measure.analysis(),
+            icstudio_spice::Analysis::Pac {
+                period: 0.001,
+                harmonics: 1,
+                input_source: "VPROBE".to_string(),
+                start_frequency: 200.0,
+                stop_frequency: 20000.0,
+                points: 3,
+                trajectory_steps: 1000,
+                autonomous: true,
+            }
+        );
+        let pac_desc = append_pac_to_descriptor(legacy.to_string(), Some(pac));
+        assert!(
+            pac_desc.ends_with(r#","pacPoints":3,"pacAutonomous":true,"pacSteps":1000}"#),
+            "pacAutonomous rides before pacSteps: {pac_desc}"
+        );
+        // Blank == off == explicit false, byte-identical.
+        let off_group = (
+            0.001,
+            1,
+            "VPROBE".to_string(),
+            200.0,
+            20000.0,
+            3,
+            1000,
+            false,
+        );
+        let off_desc = append_pac_to_descriptor(legacy.to_string(), Some(off_group.clone()));
+        assert!(
+            off_desc.ends_with(r#","pacPoints":3,"pacSteps":1000}"#),
+            "autonomous-off descriptor is the legacy fragment: {off_desc}"
+        );
+        assert_ne!(
+            experiment_history_input_hash(&pac_desc),
+            experiment_history_input_hash(&off_desc),
+            "autonomous true hashes distinctly from off"
+        );
+        for text in ["", "  ", "false", " FALSE "] {
+            assert_eq!(
+                parse_experiment_pac_measure_with_autonomous(
+                    true, "0.001", "1", "200", "20000", "3", "VPROBE", "1000", text,
+                ),
+                Ok(Some(off_group.clone())),
+                "autonomous text {text:?} is off"
+            );
+        }
+        // Case-insensitive true.
+        assert!(
+            parse_experiment_pac_measure_with_autonomous(
+                true, "0.001", "1", "200", "20000", "3", "VPROBE", "1000", " TRUE ",
+            )
+            .expect("upper true parse")
+            .expect("pac measure")
+            .7,
+        );
+        // True with blank steps: shape-only pass-through (the
+        // core steps floor owns it at run time -- the split).
+        let stepped_zero = parse_experiment_pac_measure_with_autonomous(
+            true, "0.001", "1", "200", "20000", "3", "VPROBE", "", "true",
+        )
+        .expect("autonomous-without-steps parse passes shape-only")
+        .expect("pac measure");
+        assert_eq!(stepped_zero.6, 0, "blank steps pass through as 0");
+        assert!(stepped_zero.7, "autonomous true rides along");
+        // PXF spot: variant group, analysis, descriptor position.
+        let pxf = parse_experiment_pxf_measure_with_autonomous(
+            true,
+            "0.001",
+            "1",
+            "200",
+            "20000",
+            "3",
+            "VPROBE,IPROBE",
+            "1000",
+            "true",
+        )
+        .expect("pxf autonomous parse")
+        .expect("pxf measure");
+        let pxf_measure = ExperimentPssMeasure::Pxf {
+            period: 0.001,
+            harmonics: 1,
+            input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+            start: 200.0,
+            stop: 20000.0,
+            points: 3,
+            trajectory_steps: 1000,
+            autonomous: true,
+        };
+        assert_eq!(pxf_measure.pxf_group(), Some(pxf));
+        assert!(matches!(
+            pxf_measure.analysis(),
+            icstudio_spice::Analysis::Pxf {
+                trajectory_steps: 1000,
+                autonomous: true,
+                ..
+            }
+        ));
+        let pxf_desc = append_pxf_to_descriptor(legacy.to_string(), pxf_measure.pxf_group());
+        assert!(
+            pxf_desc.ends_with(r#","pxfPoints":3,"pxfAutonomous":true,"pxfSteps":1000}"#),
+            "pxfAutonomous rides before pxfSteps: {pxf_desc}"
+        );
+        // PNoise spot composing with referral (choice level):
+        // referral pair, then autonomous, then steps last.
+        let pnoise = parse_experiment_pss_choice_with_autonomous(
+            false, false, false, false, false, false, false, false, false, true, "0.001", "def",
+            "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "abc", "def", "abc", "",
+            "", "200", "1000", "VPROBE", "-1", "true",
+        )
+        .expect("pnoise autonomous+referral parse")
+        .expect("pnoise measure");
+        assert_eq!(
+            pnoise,
+            ExperimentPssMeasure::Pnoise {
+                period: 0.001,
+                harmonics: 1,
+                freq: 200.0,
+                trajectory_steps: 1000,
+                input_source: Some("VPROBE".to_string()),
+                conversion_sideband: -1,
+                autonomous: true,
+            }
+        );
+        assert!(matches!(
+            pnoise.analysis(),
+            icstudio_spice::Analysis::Pnoise {
+                trajectory_steps: 1000,
+                autonomous: true,
+                ..
+            }
+        ));
+        let pnoise_desc = append_pnoise_to_descriptor(legacy.to_string(), pnoise.pnoise_group());
+        assert!(
+            pnoise_desc.ends_with(
+                r#","pnoiseFreq":200,"pnoiseInputSource":"VPROBE","pnoiseConversionSideband":-1,"pnoiseAutonomous":true,"pnoiseSteps":1000}"#
+            ),
+            "referral -> autonomous -> steps: {pnoise_desc}"
+        );
+        // Invalid bool text names itself per branch, echoing text.
+        for (analysis, error) in [
+            (
+                "PAC",
+                parse_experiment_pac_measure_with_autonomous(
+                    true, "0.001", "1", "200", "20000", "3", "", "1000", "yes",
+                )
+                .expect_err("bad pac autonomous"),
+            ),
+            (
+                "PXF",
+                parse_experiment_pxf_measure_with_autonomous(
+                    true, "0.001", "1", "200", "20000", "3", "VPROBE", "1000", "yes",
+                )
+                .expect_err("bad pxf autonomous"),
+            ),
+            (
+                "PNoise",
+                parse_experiment_pnoise_measure_with_autonomous(
+                    true, "0.001", "1", "200", "1000", "", "", "yes",
+                )
+                .expect_err("bad pnoise autonomous"),
+            ),
+        ] {
+            assert!(
+                error.contains(&format!(
+                    "simulate {analysis} autonomous must be true or false"
+                )) && error.contains("'yes'"),
+                "{analysis}: {error}"
+            );
+        }
+        // Parse order deviation pin: a bad steps text names itself
+        // before a bad autonomous text (the chip order -- steps,
+        // then autonomous last; the validator checks autonomous
+        // before steps).
+        let error = parse_experiment_pac_measure_with_autonomous(
+            true, "0.001", "1", "200", "20000", "3", "", "abc", "yes",
+        )
+        .expect_err("bad steps and autonomous");
+        assert!(
+            error.contains("simulate PAC trajectory steps must be a non-negative integer"),
+            "steps error wins in GUI parse order: {error}"
+        );
+        // Never parsed when the toggle is off / a higher mode wins.
+        assert_eq!(
+            parse_experiment_pss_choice_with_autonomous(
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                "abc",
+                "def",
+                "abc",
+                "abc",
+                "def",
+                "ghi",
+                "jkl",
+                "abc",
+                "def",
+                "abc",
+                "def",
+                "abc",
+                "def",
+                "abc",
+                "",
+                "",
+                "abc",
+                "not-a-number",
+                "garbage",
+                "also-bad",
+                "yes",
+            ),
+            Ok(None),
+            "all toggles off never parses the autonomous field"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_autonomous(
+                true, false, false, false, false, false, false, true, false, false, "1e-3", "2e-6",
+                "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000", "3",
+                "", "", "abc", "1000", "", "", "yes",
+            ),
+            Ok(Some(ExperimentPssMeasure::Driven {
+                period: 1e-3,
+                time_step: 2e-6,
+            })),
+            "driven wins over pac: autonomous text never parsed"
+        );
+        // Legacy entries delegate autonomous-off.
+        assert_eq!(
+            parse_experiment_pac_measure_with_trajectory(
+                true, "0.001", "1", "200", "20000", "3", "", "1000",
+            ),
+            Ok(Some((
+                0.001,
+                1,
+                String::new(),
+                200.0,
+                20000.0,
+                3,
+                1000,
+                false
+            ))),
+            "legacy trajectory entry keeps autonomous off"
+        );
+        assert_eq!(
+            parse_experiment_pnoise_measure_with_referral(
+                true, "0.001", "1", "200", "1000", "", "",
+            ),
+            Ok(Some((0.001, 1, 200.0, 1000, None, 0, false))),
+            "legacy referral entry keeps autonomous off"
+        );
+    }
+
+    /// Autonomous save emission and load restoration (bypassing
+    /// the store for the load half): the saved spec emits the
+    /// mode's autonomous key (`true` only -- explicit `false`
+    /// stores no key, the persist precedent) iff its toggle is on
+    /// AND the shared autonomous text parses `true`, at the
+    /// validator's position before the steps member; invalid bool
+    /// text under the toggle is the named save refusal, under no
+    /// toggle it is never parsed. `true` with blank steps emits
+    /// the autonomous key alone (the store validator refuses the
+    /// save by name; the load mirror below refuses it identically).
+    /// The load pushes the canonical text (`true`/`false` --
+    /// explicit `false` included) onto the shared autonomous
+    /// field, mirrors the validator's boolean/steps-required
+    /// refusals, defers the steps floor to the core when
+    /// autonomous, and skips the DC-crossing mirrors when
+    /// autonomous.
+    #[test]
+    fn experiment_autonomous_save_emission_and_load_restoration() {
+        // PAC emission, every kind.
+        let mut texts = experiment_save_texts_for_tests();
+        texts.experiment_pac_measure = true;
+        texts.simulate_pss_period = "0.001".to_string();
+        texts.simulate_hb_harmonics = "1".to_string();
+        texts.simulate_ac_start = "200".to_string();
+        texts.simulate_ac_stop = "20000".to_string();
+        texts.simulate_ac_points = "3".to_string();
+        texts.simulate_pac_input_source = "VPROBE".to_string();
+        texts.simulate_trajectory_steps = "1000".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            texts.simulate_autonomous = "true".to_string();
+            let spec = experiment_save_spec(kind, &texts).expect("autonomous pac spec");
+            assert_eq!(
+                spec.get("pacAutonomous"),
+                Some(&JsonValue::Bool(true)),
+                "{kind} pacAutonomous true stored: {spec:?}"
+            );
+            let debug = format!("{spec:?}");
+            assert!(
+                debug.find("pacAutonomous").unwrap() < debug.find("pacSteps").unwrap(),
+                "{kind} pacAutonomous stored before pacSteps: {debug}"
+            );
+            for off in ["", "false", " FALSE "] {
+                texts.simulate_autonomous = off.to_string();
+                let spec = experiment_save_spec(kind, &texts).expect("autonomous-off spec");
+                assert!(
+                    spec.get("pacAutonomous").is_none(),
+                    "{kind} autonomous text {off:?} stores no key: {spec:?}"
+                );
+            }
+        }
+        // Invalid bool text under the toggle: named save refusal.
+        texts.simulate_autonomous = "yes".to_string();
+        let error = experiment_save_spec("corners", &texts).expect_err("bad autonomous save");
+        assert!(
+            error.contains("simulate PAC autonomous must be true or false")
+                && error.contains("'yes'"),
+            "{error}"
+        );
+        // Toggle off over garbage autonomous text: never parsed.
+        texts.experiment_pac_measure = false;
+        let spec = experiment_save_spec("corners", &texts).expect("toggle-off spec");
+        assert!(
+            spec.get("pacAutonomous").is_none() && spec.get("pacPeriod").is_none(),
+            "toggle-off save never parses or stores autonomous: {spec:?}"
+        );
+        texts.experiment_pac_measure = true;
+        // True with blank steps: the builder emits the autonomous
+        // key alone (the steps-required refusal is the store
+        // validator's save-time half -- see the load mirror).
+        texts.simulate_autonomous = "true".to_string();
+        texts.simulate_trajectory_steps = "".to_string();
+        let spec = experiment_save_spec("corners", &texts).expect("autonomous-no-steps spec");
+        assert_eq!(
+            spec.get("pacAutonomous"),
+            Some(&JsonValue::Bool(true)),
+            "pacAutonomous emitted: {spec:?}"
+        );
+        assert!(
+            spec.get("pacSteps").is_none(),
+            "blank steps stores no pacSteps key: {spec:?}"
+        );
+        texts.simulate_trajectory_steps = "1000".to_string();
+        // PXF / PNoise emission spots (corners + position).
+        let mut texts = experiment_save_texts_for_tests();
+        texts.experiment_pxf_measure = true;
+        texts.simulate_pss_period = "0.001".to_string();
+        texts.simulate_hb_harmonics = "1".to_string();
+        texts.simulate_ac_start = "200".to_string();
+        texts.simulate_ac_stop = "20000".to_string();
+        texts.simulate_ac_points = "3".to_string();
+        texts.simulate_pxf_input_sources = "VPROBE".to_string();
+        texts.simulate_trajectory_steps = "1000".to_string();
+        texts.simulate_autonomous = "true".to_string();
+        let spec = experiment_save_spec("corners", &texts).expect("pxf autonomous spec");
+        assert_eq!(spec.get("pxfAutonomous"), Some(&JsonValue::Bool(true)));
+        let debug = format!("{spec:?}");
+        assert!(
+            debug.find("pxfAutonomous").unwrap() < debug.find("pxfSteps").unwrap(),
+            "pxfAutonomous stored before pxfSteps: {debug}"
+        );
+        let mut texts = experiment_save_texts_for_tests();
+        texts.experiment_pnoise_measure = true;
+        texts.simulate_pss_period = "0.001".to_string();
+        texts.simulate_hb_harmonics = "1".to_string();
+        texts.simulate_pnoise_freq = "200".to_string();
+        texts.simulate_pnoise_input_source = "VPROBE".to_string();
+        texts.simulate_pnoise_sideband = "-1".to_string();
+        texts.simulate_trajectory_steps = "1000".to_string();
+        texts.simulate_autonomous = "true".to_string();
+        let spec = experiment_save_spec("corners", &texts).expect("pnoise autonomous spec");
+        assert_eq!(spec.get("pnoiseAutonomous"), Some(&JsonValue::Bool(true)));
+        let debug = format!("{spec:?}");
+        assert!(
+            debug.find("pnoiseConversionSideband").unwrap()
+                < debug.find("pnoiseAutonomous").unwrap()
+                && debug.find("pnoiseAutonomous").unwrap() < debug.find("pnoiseSteps").unwrap(),
+            "referral -> autonomous -> steps stored order: {debug}"
+        );
+        // Load restoration, per mode (canonical text; explicit
+        // `false` included; absent key pushes nothing).
+        let stored = stored_experiment_for_load(
+            "pac-autonomous-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacInputSource":"VPROBE","pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pacAutonomous":true,"pacSteps":1000}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("pacAutonomous load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateAutonomous).as_deref(),
+            Some("true"),
+            "pacAutonomous rides the shared autonomous field"
+        );
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateTrajectorySteps).as_deref(),
+            Some("1000")
+        );
+        let stored = stored_experiment_for_load(
+            "pac-autonomous-false-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pacAutonomous":false}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("explicit false load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateAutonomous).as_deref(),
+            Some("false"),
+            "explicit pacAutonomous:false restores the off text"
+        );
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateTrajectorySteps),
+            None,
+            "absent pacSteps pushes nothing beside explicit false"
+        );
+        let stored = stored_experiment_for_load(
+            "pac-no-autonomous-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("legacy pac load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateAutonomous),
+            None,
+            "absent pacAutonomous pushes nothing (field untouched)"
+        );
+        let stored = stored_experiment_for_load(
+            "pxf-autonomous-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3,"pxfAutonomous":true,"pxfSteps":1000}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("pxfAutonomous load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateAutonomous).as_deref(),
+            Some("true")
+        );
+        let stored = stored_experiment_for_load(
+            "pnoise-autonomous-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":200,"pnoiseAutonomous":true,"pnoiseSteps":1000}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("pnoiseAutonomous load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateAutonomous).as_deref(),
+            Some("true")
+        );
+        // Wrong-typed bool, true-without-steps (absent and `0`),
+        // and lone-key grouping: the validator's wordings.
+        for (spec_text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pacAutonomous":"true","pacSteps":1000}"#,
+                "'pacAutonomous' must be a boolean",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pacAutonomous":true}"#,
+                "'pacAutonomous' requires 'pacSteps'; pacAutonomous is true while pacSteps is absent or 0, pacSteps must be present and positive when pacAutonomous is true",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pacAutonomous":true,"pacSteps":0}"#,
+                "'pacAutonomous' requires 'pacSteps'; pacAutonomous is true while pacSteps is absent or 0, pacSteps must be present and positive when pacAutonomous is true",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacAutonomous":true}"#,
+                "'pacAutonomous' requires 'pacPeriod'",
+            ),
+        ] {
+            let stored = stored_experiment_for_load("bad-autonomous-load", "corners", spec_text);
+            let error = experiment_panel_load(&stored).expect_err("bad autonomous load");
+            assert!(error.contains(needle), "{spec_text}: {error}");
+        }
+        // Steps floor deferred when autonomous (positive steps
+        // below the floor loads; the core names it at run time),
+        // enforced when not.
+        let stored = stored_experiment_for_load(
+            "pac-autonomous-below-floor-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2,"pacAutonomous":true,"pacSteps":3}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("below-floor autonomous load passes");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateTrajectorySteps).as_deref(),
+            Some("3"),
+            "below-floor steps text still rides the field"
+        );
+        let stored = stored_experiment_for_load(
+            "pac-driven-below-floor-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2,"pacSteps":3}"#,
+        );
+        let error = experiment_panel_load(&stored).expect_err("below-floor driven load");
+        assert!(
+            error.contains("'pacSteps' must be 0 or at least 9 (4*pacHarmonics + 1), found '3'"),
+            "{error}"
+        );
+        // DC-crossing mirrors skipped when autonomous (PAC sweep,
+        // PXF sweep, PNoise output, PNoise derived); refused when
+        // not.
+        let pac_crossing = |extra: &str| {
+            stored_experiment_for_load(
+                "pac-crossing-load",
+                "corners",
+                &format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":1000,"pacStopFrequency":2000,"pacPoints":2{extra}}}"#
+                ),
+            )
+        };
+        let error = experiment_panel_load(&pac_crossing("")).expect_err("pac DC crossing load");
+        assert!(error.contains("must not cross DC"), "pac crossing: {error}");
+        let _load =
+            experiment_panel_load(&pac_crossing(r#","pacAutonomous":true,"pacSteps":1000"#))
+                .expect("pac crossing skipped when autonomous");
+        let pxf_crossing = |extra: &str| {
+            stored_experiment_for_load(
+                "pxf-crossing-load",
+                "corners",
+                &format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1000,"pxfStopFrequency":2000,"pxfPoints":2{extra}}}"#
+                ),
+            )
+        };
+        let error = experiment_panel_load(&pxf_crossing("")).expect_err("pxf DC crossing load");
+        assert!(error.contains("must not cross DC"), "pxf crossing: {error}");
+        let load = experiment_panel_load(&pxf_crossing(r#","pxfAutonomous":true,"pxfSteps":1000"#))
+            .expect("pxf crossing skipped when autonomous");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateAutonomous).as_deref(),
+            Some("true")
+        );
+        let pnoise_crossing = |extra: &str| {
+            stored_experiment_for_load(
+                "pnoise-crossing-load",
+                "corners",
+                &format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":1000{extra}}}"#
+                ),
+            )
+        };
+        let error =
+            experiment_panel_load(&pnoise_crossing("")).expect_err("pnoise DC crossing load");
+        assert!(
+            error.contains("must not cross DC"),
+            "pnoise crossing: {error}"
+        );
+        let _load = experiment_panel_load(&pnoise_crossing(
+            r#","pnoiseAutonomous":true,"pnoiseSteps":1000"#,
+        ))
+        .expect("pnoise output crossing skipped when autonomous");
+        // Derived-axis crossing (f_in = 2000 - 1*1000 = 1000 Hz):
+        // skipped when autonomous with referral on; refused when not.
+        let derived = |extra: &str| {
+            stored_experiment_for_load(
+                "pnoise-derived-crossing-load",
+                "corners",
+                &format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":2000,"pnoiseInputSource":"VPROBE","pnoiseConversionSideband":1{extra}}}"#
+                ),
+            )
+        };
+        let error = experiment_panel_load(&derived("")).expect_err("derived DC crossing load");
+        assert!(
+            error.contains("derived input frequency must not cross DC"),
+            "derived crossing: {error}"
+        );
+        let _load =
+            experiment_panel_load(&derived(r#","pnoiseAutonomous":true,"pnoiseSteps":1000"#))
+                .expect("derived crossing skipped when autonomous");
     }
 
     /// Save-builder PNoise emission (every kind): toggle on stores
@@ -90300,7 +91757,7 @@ mod tests {
                     "out",
                     None,
                 ),
-                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0)),
+                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0, false)),
             ));
             assert_eq!(
                 records[0].get("inputHash").and_then(JsonValue::as_str),
@@ -91374,6 +92831,7 @@ mod tests {
                     20000.0,
                     3,
                     0,
+                    false,
                 )),
             ));
             assert_eq!(
@@ -92520,7 +93978,7 @@ mod tests {
                     "out",
                     None,
                 ),
-                Some((0.001, 1, 200.0, 0, None, 0)),
+                Some((0.001, 1, 200.0, 0, None, 0, false)),
             ));
             assert_eq!(
                 records[0].get("inputHash").and_then(JsonValue::as_str),
@@ -92662,11 +94120,20 @@ mod tests {
                 simulate_corners_descriptor("rcpac", "rval", &["1k".to_string()], "out", None);
             let hb_hash = experiment_history_input_hash(&append_pac_to_descriptor(
                 base.clone(),
-                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0)),
+                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0, false)),
             ));
             let pss_hash = experiment_history_input_hash(&append_pac_to_descriptor(
                 base,
-                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 1000)),
+                Some((
+                    0.001,
+                    1,
+                    "VPROBE".to_string(),
+                    200.0,
+                    20000.0,
+                    3,
+                    1000,
+                    false,
+                )),
             ));
             assert_eq!(
                 records[0].get("inputHash").and_then(JsonValue::as_str),
@@ -92768,6 +94235,7 @@ mod tests {
                     20000.0,
                     3,
                     1000,
+                    false,
                 )),
             ));
             assert_eq!(
@@ -92858,7 +94326,7 @@ mod tests {
                     "out",
                     None,
                 ),
-                Some((0.001, 1, 200.0, 1000, None, 0)),
+                Some((0.001, 1, 200.0, 1000, None, 0, false)),
             ));
             assert_eq!(
                 records[0].get("inputHash").and_then(JsonValue::as_str),
@@ -92971,6 +94439,802 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    /// Types the shared autonomous-PAC ring fields for one
+    /// experiment-arm run (or the Simulate PAC chip run):
+    /// deliberately off period guess (`estimated * 1.15`, passed
+    /// in), H = 2, the zero-DC current probe `IPROBE`, frequencies
+    /// far above the solved harmonics (the core rho guard clears
+    /// them), 200 autonomous steps, autonomous `true` -- the
+    /// Simulate autonomous ring test's exact field set, so the
+    /// corners/MC/optimize/sensitivity values are directly
+    /// comparable to that chip run's k = 0.
+    fn fill_pac_autonomous_ring_fields(window: &mut Window, cx: &mut gpui_kit::App, guess: f64) {
+        type_into(
+            window,
+            cx,
+            "inspector-simulate-pss-period-input",
+            &format!("{guess:e}"),
+        );
+        type_into(window, cx, "inspector-simulate-hb-harmonics-input", "2");
+        type_into(
+            window,
+            cx,
+            "inspector-simulate-pac-input-source-input",
+            "IPROBE",
+        );
+        type_into(
+            window,
+            cx,
+            "inspector-simulate-ac-start-input",
+            "1000000000",
+        );
+        type_into(window, cx, "inspector-simulate-ac-stop-input", "2000000000");
+        type_into(window, cx, "inspector-simulate-ac-points-input", "2");
+        type_into(
+            window,
+            cx,
+            "inspector-simulate-trajectory-steps-input",
+            "200",
+        );
+        type_into(window, cx, "inspector-simulate-autonomous-input", "true");
+    }
+
+    /// Corners with PAC measure on the autonomous trajectory
+    /// (ring fixture): the shared autonomous field renders under
+    /// the experiment PAC toggle, the corner value matches the
+    /// Simulate PAC chip's autonomous k = 0 on the same fixture
+    /// (the analytic reference -- same guess/steps/probe, the
+    /// core's solved period echoing in the chip summary), typed
+    /// `IPROBE` == flattened bound `I_IPROBE` (identical corner
+    /// values and persisted run ids), the history descriptor
+    /// hashes with `pacAutonomous:true` before `pacSteps`
+    /// (typed verbatim, so the bound spelling hashes distinctly),
+    /// and the persisted run's manifest is a `pac` run.
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pac_autonomous_on_ring_matches_simulate_persists_and_hashes(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content, estimated) =
+            autonomous_ring_workbench(cx, "experiment-pac-autonomous-ring-demo");
+        let results_dir = root.path().join(".icstudio/results");
+        let guess = estimated * 1.15;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, input_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_pac_input_source.clone(),
+                )
+            };
+            // Analytic reference: the Simulate PAC chip's
+            // autonomous run on the same fixture/fields.
+            window.click("inspector-simulate-analysis-pac", cx);
+            fill_pac_autonomous_ring_fields(window, cx, guess);
+            window.click("simulate-schematic", cx);
+            assert!(
+                window.try_find("inspector-error").is_none(),
+                "autonomous pac ring chip run must succeed"
+            );
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored autonomous pac summary");
+            let counters = summary.pac().expect("autonomous pac counters");
+            assert_eq!(
+                counters.trajectory,
+                icstudio_spice::PacTrajectory::PssAutonomous {
+                    steps_per_period: 200
+                }
+            );
+            assert!(
+                ((counters.period - estimated) / estimated).abs() < 0.2,
+                "solved period {} vs crossing estimate {estimated}",
+                counters.period
+            );
+            let chip_k0 =
+                icstudio_spice::pac_k0_node_magnitude(&summary, "n1").expect("chip k0 at n1");
+            assert!(chip_k0.is_finite() && chip_k0 > 0.0, "chip k0 {chip_k0:e}");
+
+            // Corners under the experiment PAC toggle (the same
+            // shared fields, autonomous included), persisted.
+            set_input_value(window, cx, &param_state, "cload");
+            set_input_value(window, cx, &values_state, "10p");
+            set_input_value(window, cx, &measure_state, "n1");
+            window.click("inspector-experiment-pac-toggle", cx);
+            window.render_frame(cx);
+            assert!(
+                window.find("inspector-simulate-autonomous-input").visible(),
+                "autonomous field renders under the experiment PAC toggle"
+            );
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("autonomous pac corners readout");
+            let value = *readout.corners[0].1.as_ref().expect("autonomous corner ok");
+            let rel = (value - chip_k0).abs() / chip_k0;
+            assert!(
+                rel <= 1.0e-6,
+                "corners autonomous k0 {value:e} vs chip analytic {chip_k0:e} (rel {rel:e})"
+            );
+            let typed_id = readout.persisted_runs[0]
+                .clone()
+                .expect("typed persisted run id");
+            assert!(
+                typed_id.starts_with("ring-pac-"),
+                "persisted autonomous run id names pac: {typed_id}"
+            );
+
+            // Typed instance name == flattened bound name.
+            set_input_value(window, cx, &input_state, "I_IPROBE");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let bound_readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("bound-spelling corners readout");
+            assert_eq!(
+                bound_readout.corners, readout.corners,
+                "typed and bound probes measure identically"
+            );
+            let bound_id = bound_readout.persisted_runs[0]
+                .clone()
+                .expect("bound persisted run id");
+            assert_eq!(
+                bound_id, typed_id,
+                "typed instance and flattened bound names persist identical run ids"
+            );
+
+            // History hashes: autonomous member before steps,
+            // typed verbatim (the bound spelling hashes distinctly
+            // at the descriptor level, like the referral precedent).
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 2, "two recorded corners runs: {records:?}");
+            let base =
+                simulate_corners_descriptor("ring", "cload", &["10p".to_string()], "n1", None);
+            let typed_hash = experiment_history_input_hash(&append_pac_to_descriptor(
+                base.clone(),
+                Some((guess, 2, "IPROBE".to_string(), 1e9, 2e9, 2, 200, true)),
+            ));
+            let bound_hash = experiment_history_input_hash(&append_pac_to_descriptor(
+                base,
+                Some((guess, 2, "I_IPROBE".to_string(), 1e9, 2e9, 2, 200, true)),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(typed_hash.as_str()),
+                "autonomous run hashes with pacAutonomous before pacSteps"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(bound_hash.as_str()),
+                "bound spelling hashes with its typed-verbatim descriptor"
+            );
+            assert_ne!(typed_hash, bound_hash);
+        })
+        .unwrap();
+        let set = ResultStore::open(
+            &results_dir.join(cx.update(|app| content.read(app).waveform_family_runs[0].clone())),
+        )
+        .expect("open persisted autonomous pac run");
+        assert_eq!(set.manifest().analysis, "pac");
+    }
+
+    /// Monte Carlo with PAC measure on the autonomous trajectory
+    /// (spot-check): every sample measures a finite positive
+    /// k = 0 at its drawn load (the ring autonomous run behind
+    /// each draw).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_montecarlo_pac_autonomous_finite_on_ring(cx: &mut TestAppContext) {
+        let (_root, window, content, estimated) =
+            autonomous_ring_workbench(cx, "experiment-pac-autonomous-mc-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (seed_state, samples_state, variations_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.monte_carlo_seed.clone(),
+                    form.monte_carlo_samples.clone(),
+                    form.monte_carlo_variations.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &seed_state, "42");
+            set_input_value(window, cx, &samples_state, "2");
+            set_input_value(window, cx, &variations_state, "cload=uniform(1e-11,2e-11)");
+            set_input_value(window, cx, &measure_state, "n1");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_autonomous_ring_fields(window, cx, estimated * 1.15);
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_monte_carlo
+                .clone()
+                .expect("autonomous pac monte carlo readout");
+            assert_eq!(readout.samples.len(), 2);
+            assert!(
+                readout.summary.is_some(),
+                "autonomous pac samples summarise: {readout:?}"
+            );
+            for (draw, result) in &readout.samples {
+                let value = *result.as_ref().expect("autonomous pac sample ok");
+                assert!(
+                    value.is_finite() && value > 0.0,
+                    "draw cload={} autonomous k0 finite positive: {value:e}",
+                    draw["cload"]
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Optimize with PAC measure on the autonomous trajectory
+    /// (spot-check): the search reaches a finite objective at a
+    /// finite in-bounds best load for the target (the corners
+    /// autonomous value at the declared 10 pF -- every objective
+    /// evaluation is an autonomous shooting run).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_optimize_pac_autonomous_finite_on_ring(cx: &mut TestAppContext) {
+        let (_root, window, content, estimated) =
+            autonomous_ring_workbench(cx, "experiment-pac-autonomous-opt-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (
+                param_state,
+                values_state,
+                measure_state,
+                params_state,
+                target_state,
+                maxiter_state,
+            ) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.optimize_params.clone(),
+                    form.optimize_target.clone(),
+                    form.optimize_max_iterations.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "cload");
+            set_input_value(window, cx, &values_state, "10p");
+            set_input_value(window, cx, &measure_state, "n1");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_autonomous_ring_fields(window, cx, estimated * 1.15);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let target = *content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("corners readout for optimize target")
+                .corners[0]
+                .1
+                .as_ref()
+                .expect("target corner ok");
+            set_input_value(window, cx, &params_state, "cload=5e-12:20e-12:10e-12");
+            set_input_value(window, cx, &target_state, &format!("{target:.10e}"));
+            set_input_value(window, cx, &maxiter_state, "10");
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_optimize
+                .clone()
+                .expect("autonomous pac optimize readout");
+            assert!(
+                readout.objective.is_finite(),
+                "autonomous pac objective is finite: {readout:?}"
+            );
+            let best = readout.parameters["cload"];
+            assert!(
+                best.is_finite() && (5.0e-12..=20.0e-12).contains(&best),
+                "autonomous pac best cload {best:e} finite and in bounds: {readout:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Sensitivity with PAC measure on the autonomous trajectory
+    /// (spot-check): the nominal output and the central-difference
+    /// gradient/sensitivity at the declared load are finite (each
+    /// evaluation is an autonomous shooting run).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_sensitivity_pac_autonomous_finite_on_ring(cx: &mut TestAppContext) {
+        let (_root, window, content, estimated) =
+            autonomous_ring_workbench(cx, "experiment-pac-autonomous-sens-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (params_state, measure_state, step_scale_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.sensitivity_params.clone(),
+                    form.corners_measure.clone(),
+                    form.sensitivity_step_scale.clone(),
+                )
+            };
+            set_input_value(window, cx, &params_state, "cload");
+            set_input_value(window, cx, &measure_state, "n1");
+            // The default step (`1e-6 * (1 + |x|)`) would move the
+            // 10 pF load to ~1 uF, where the ring decays instead
+            // of oscillating; `1e-7` keeps the perturbation at
+            // ~1% of the nominal load.
+            set_input_value(window, cx, &step_scale_state, "1e-7");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_autonomous_ring_fields(window, cx, estimated * 1.15);
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(
+                window.try_find("inspector-error").is_none(),
+                "autonomous pac sensitivity must succeed (step-scale keeps the perturbation at ~1% of the load)"
+            );
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("autonomous pac sensitivity readout");
+            assert!(
+                readout.nominal_output.is_finite() && readout.nominal_output > 0.0,
+                "autonomous pac nominal finite positive: {}",
+                readout.nominal_output
+            );
+            assert!(
+                readout.gradient["cload"].is_finite(),
+                "autonomous pac cload gradient finite: {}",
+                readout.gradient["cload"]
+            );
+            assert!(
+                readout.sensitivities["cload"].is_finite(),
+                "autonomous pac cload sensitivity finite: {}",
+                readout.sensitivities["cload"]
+            );
+        })
+        .unwrap();
+    }
+
+    /// PAC toggle on with invalid autonomous bool text (`yes`):
+    /// the named parser error lands in the inspector error slot,
+    /// the previous (valid HB) corners readout is kept verbatim,
+    /// and no history line is recorded.
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pac_autonomous_invalid_bool_keeps_readout_and_no_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) =
+            pac_rc_workbench(cx, "experiment-pac-autonomous-invalid-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, autonomous_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_autonomous.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_experiment_fields(window, cx, "VPROBE");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline pac corners readout");
+            set_input_value(window, cx, &autonomous_state, "yes");
+            window.click("inspector-simulate-corners-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("bad autonomous error")
+                .to_string();
+            assert!(
+                error.contains("simulate PAC autonomous must be true or false")
+                    && error.contains("'yes'"),
+                "{error}"
+            );
+            assert_eq!(
+                content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+                    .expect("kept pac corners readout"),
+                baseline,
+                "invalid autonomous text keeps the previous readout verbatim"
+            );
+            let records =
+                ExperimentStore::read_history(root.path()).expect("history after failure");
+            assert_eq!(
+                records.len(),
+                1,
+                "invalid autonomous records no history: {records:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    /// PAC toggle on with autonomous `true` and a blank steps
+    /// field: the GUI run parser passes shape-only (steps `0`
+    /// through -- the landed validator split), so the refusal is
+    /// the CORE steps floor, named per corner in the readout
+    /// (never an inspector parse error keeping the old readout).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pac_autonomous_without_steps_names_core_floor_per_corner(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content, estimated) =
+            autonomous_ring_workbench(cx, "experiment-pac-autonomous-nosteps-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "cload");
+            set_input_value(window, cx, &values_state, "10p");
+            set_input_value(window, cx, &measure_state, "n1");
+            window.click("inspector-experiment-pac-toggle", cx);
+            // The ring fields minus the steps text (blank = 0
+            // through the shape-only GUI parse).
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pss-period-input",
+                &format!("{estimated:e}"),
+            );
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "2");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-pac-input-source-input",
+                "IPROBE",
+            );
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-ac-start-input",
+                "1000000000",
+            );
+            type_into(window, cx, "inspector-simulate-ac-stop-input", "2000000000");
+            type_into(window, cx, "inspector-simulate-ac-points-input", "2");
+            type_into(window, cx, "inspector-simulate-autonomous-input", "true");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(
+                window.try_find("inspector-error").is_none(),
+                "autonomous-without-steps is core-at-run, not a GUI parse error"
+            );
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("autonomous-no-steps corners readout");
+            let error = readout.corners[0]
+                .1
+                .as_ref()
+                .expect_err("core steps floor refusal per corner");
+            assert!(
+                error.contains("steps_per_period 0") && error.contains("below the minimum"),
+                "core floor names the corner failure: {error}"
+            );
+        })
+        .unwrap();
+    }
+
+    /// GUI save round-trip (corners, PAC autonomous): with the PAC
+    /// toggle on, steps text `1000`, and autonomous text `true`,
+    /// Save stores `pacAutonomous:true` before `pacSteps`;
+    /// scrambling both fields + toggle off and Showing the setup
+    /// restores the toggle, the autonomous text `true`, and the
+    /// steps text `1000` (immediate path).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_pac_autonomous_save_then_show_restores_autonomous_and_steps_text(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pac-autonomous-save-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, steps_state, autonomous_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_trajectory_steps.clone(),
+                    form.simulate_autonomous.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_experiment_fields(window, cx, "VPROBE");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-trajectory-steps-input",
+                "1000",
+            );
+            type_into(window, cx, "inspector-simulate-autonomous-input", "true");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-experiment-name-input",
+                "pac-autonomous-corners",
+            );
+            window.click("inspector-simulate-corners-save-button", cx);
+            assert!(
+                window.try_find("experiment-save-confirmation").is_some(),
+                "pac-autonomous corners save confirms"
+            );
+            assert!(window.try_find("experiment-error").is_none());
+            // Scramble, then show: the stored texts restore.
+            set_input_value(window, cx, &steps_state, "7");
+            set_input_value(window, cx, &autonomous_state, "false");
+            window.click("inspector-experiment-pac-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(false)
+            );
+            window.click("experiment-show-pac-autonomous-corners", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(true),
+                "shown pac-autonomous setup restores the toggle on"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-autonomous-input").value(),
+                Some("true"),
+                "shown pacAutonomous restores the shared autonomous field"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input")
+                    .value(),
+                Some("1000"),
+                "shown pacSteps restores the shared steps field"
+            );
+        })
+        .unwrap();
+        let stored = ExperimentStore::open(root.path(), "pac-autonomous-corners")
+            .expect("open saved pac-autonomous");
+        assert_eq!(
+            stored.spec.get("pacAutonomous"),
+            Some(&JsonValue::Bool(true)),
+            "saved pacAutonomous: {:?}",
+            stored.spec
+        );
+        assert_eq!(
+            stored.spec.get("pacSteps").and_then(JsonValue::as_f64),
+            Some(1000.0),
+            "saved pacSteps: {:?}",
+            stored.spec
+        );
+        let path = icstudio_project::ExperimentStore::path(root.path(), "pac-autonomous-corners")
+            .expect("path");
+        let text = std::fs::read_to_string(&path).expect("read stored experiment");
+        assert!(
+            text.contains(r#""pacAutonomous":true"#)
+                && text.find("pacAutonomous").unwrap() < text.find("pacSteps").unwrap(),
+            "stored file carries pacAutonomous before pacSteps: {text}"
+        );
+    }
+
+    /// Queued-path PAC load with an explicit
+    /// `pacAutonomous:false`: a show clicked with no schematic
+    /// open queues the PAC group + toggle + autonomous text, and
+    /// creating the next form seeds the shared autonomous field
+    /// with the canonical text `false` (the explicit-false
+    /// round-trip -- an absent key would leave the blank
+    /// untouched).
+    ///
+    /// Tall-window rationale: `open_tall_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_pac_autonomous_false(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-pac-autonomous",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-pac-autonomous",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacInputSource":"VPROBE","pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pacAutonomous":false}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-pac-autonomous", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(true),
+                "queued pac group turns the pac toggle on at form creation"
+            );
+        })
+        .unwrap();
+
+        let (autonomous_text, steps_text, pac) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.simulate_autonomous.read(app).value().to_string(),
+                form.simulate_trajectory_steps.read(app).value().to_string(),
+                form.experiment_pac_measure,
+            )
+        });
+        assert_eq!(
+            autonomous_text, "false",
+            "queued explicit pacAutonomous:false seeds its field"
+        );
+        assert_eq!(
+            steps_text, "",
+            "absent pacSteps leaves the steps field blank"
+        );
+        assert!(pac, "queued pac group seeds the pac toggle on");
     }
 
     /// GUI save round-trip (corners, PAC PSS steps): with the PAC
@@ -94095,12 +96359,12 @@ mod tests {
             let referred_hash = |probe: &str| {
                 experiment_history_input_hash(&append_pnoise_to_descriptor(
                     legacy_desc.clone(),
-                    Some((0.001, 1, 200.0, 0, Some(probe.to_string()), 0)),
+                    Some((0.001, 1, 200.0, 0, Some(probe.to_string()), 0, false)),
                 ))
             };
             let legacy_hash = experiment_history_input_hash(&append_pnoise_to_descriptor(
                 legacy_desc.clone(),
-                Some((0.001, 1, 200.0, 0, None, 0)),
+                Some((0.001, 1, 200.0, 0, None, 0, false)),
             ));
             assert_eq!(
                 records[0].get("inputHash").and_then(JsonValue::as_str),
@@ -116786,6 +119050,7 @@ END LIBRARY
             experiment_pxf_measure: false,
             simulate_pnoise_freq: "".to_string(),
             simulate_trajectory_steps: "".to_string(),
+            simulate_autonomous: "".to_string(),
             experiment_pnoise_measure: false,
             simulate_pnoise_input_source: "".to_string(),
             simulate_pnoise_sideband: "".to_string(),
