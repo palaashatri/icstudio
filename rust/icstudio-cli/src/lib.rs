@@ -22,7 +22,7 @@ use icstudio_platform::{
 use icstudio_project::{
     EXPERIMENT_SETUP_KINDS, ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore,
     LibraryTechnologies, LinkKind, ObjectId, Revision, StoredExperiment, ViewLink, ViewLinks,
-    experiment_canonical_json, experiment_history_corners_descriptor,
+    experiment_array_value, experiment_canonical_json, experiment_history_corners_descriptor,
     experiment_history_input_hash, experiment_history_montecarlo_descriptor,
     experiment_history_optimize_descriptor, experiment_history_sensitivity_descriptor,
     experiment_history_yield_descriptor, experiment_integer_value, experiment_number_value,
@@ -60,11 +60,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1950,7 +1950,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -2324,6 +2324,57 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// [`append_pss_to_history_descriptor`], where the source member
 /// appears only when the typed source is non-empty); the printed
 /// output gains no PAC member.
+/// Alternatively, the PXF sextet `--pxf-period S --pxf-harmonics
+/// N --pxf-input-source NAME... --pxf-start-frequency HZ
+/// --pxf-stop-frequency HZ --pxf-points K` (repeatable
+/// `--pxf-input-source`, at least one occurrence required;
+/// mutually exclusive with either PSS pair, the HB pair, the DC
+/// quad, the Tran pair, the AC flag, the Noise flag, and the PAC
+/// quintet, decided after the driven, autonomous, HB, DC, Tran,
+/// AC, Noise, and PAC stages; see [`optional_pss`]) selects a
+/// periodic-transfer measure: every measure and `--persist`
+/// re-run passes [`icstudio_spice::Analysis::Pxf`] with the
+/// supplied period/harmonics/frequencies/points, and the measured
+/// value is the FIRST probe's `k = 0` sideband MAGNITUDE at the
+/// measure node at the FIRST input frequency (the
+/// `--pxf-start-frequency`), through
+/// [`icstudio_spice::pxf_first_k0_node_magnitude`] -- the
+/// documented invented PXF measure definition (first probe's
+/// `k = 0` magnitude at the first input frequency, never an
+/// interpolation between swept frequencies, never another
+/// probe's column, and never a fallback to another sideband or
+/// another analysis), so the circuit is measured by its
+/// small-signal periodic transfer about the HB trajectory at the
+/// LO period instead of its operating point, and the sextet
+/// folds into the persisted run identity (manifest analysis
+/// `pxf`). Each typed `--pxf-input-source` (schematic instance
+/// name or flattened bound name) resolves per evaluation exactly
+/// as the DC quad's source does
+/// ([`bound_experiment_dc_analysis`]), in argv order with the
+/// list order and any duplicates preserved through resolution;
+/// an unmatched name passes verbatim to the core's named
+/// unknown-source refusal. At parse time the period/start/stop
+/// must be finite and strictly positive, the harmonics are in
+/// `1..=10`, the typed input sources are between 1 and 8
+/// non-blank distinct names, the points are in `1..=64`, the stop
+/// must not be below the start, and no swept input frequency may
+/// cross DC -- the store validator's PXF bounds (its pure-value
+/// blank/count/duplicate/DC-crossing mirrors), before any run.
+/// The core-only graded TOTAL work cap is NOT pre-checked here:
+/// enforced by the core PXF validation at run time (it needs the
+/// circuit unknown count multiplied by the resolved probe count)
+/// and surfaces by name through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a PXF extraction failure
+/// does, with nothing persisted for a failed evaluation. A
+/// requested temperature needs no PXF-specific threading: the HB
+/// trajectory and the PXF linearization honour it exactly as
+/// every other analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
+/// see [`append_pss_to_history_descriptor`]); the printed output
+/// gains no PXF member.
 ///
 /// `--persist` stores each successfully measured corner through that same
 /// netlist entry point with `persist=true` — the path `simulate --persist`
@@ -2953,9 +3004,19 @@ fn append_supply_to_history_descriptor(
 /// empty name goes to the core, which resolves it to the first
 /// independent source), and the log-spaced input-frequency sweep
 /// start/stop/points the measure reads its `k = 0` magnitude at
-/// the FIRST input frequency (the start) from.
-/// The pairs/quad/flags are mutually exclusive (see [`optional_pss`]);
-/// absent all is the legacy operating point.
+/// the FIRST input frequency (the start) from. The PXF fields are
+/// the periodic-transfer sextet (`--pxf-period S --pxf-harmonics N
+/// --pxf-input-source NAME... --pxf-start-frequency HZ
+/// --pxf-stop-frequency HZ --pxf-points K`): period/harmonics, the
+/// typed input sources exactly as given in argv order (at least
+/// one occurrence, each resolved to its bound element name per
+/// evaluation by [`bound_experiment_dc_analysis`], the DC/PAC
+/// precedent, order and duplicates preserved through resolution),
+/// and the log-spaced input-frequency sweep start/stop/points the
+/// measure reads the FIRST probe's `k = 0` magnitude at the FIRST
+/// input frequency (the start) from.
+/// The pairs/quad/flags/sextet are mutually exclusive (see
+/// [`optional_pss`]); absent all is the legacy operating point.
 ///
 /// The enum keeps its historical `ExperimentPssMeasure` name even
 /// though it now also carries the DC, Tran, and AC measure modes:
@@ -3003,9 +3064,17 @@ enum ExperimentPssMeasure {
         stop: f64,
         points: usize,
     },
+    Pxf {
+        period: f64,
+        harmonics: usize,
+        input_sources: Vec<String>,
+        start: f64,
+        stop: f64,
+        points: usize,
+    },
 }
 
-/// The PSS/HB/DC/Tran/AC/Noise/PAC measure mode of an `experiment` arm
+/// The PSS/HB/DC/Tran/AC/Noise/PAC/PXF measure mode of an `experiment` arm
 /// (`command` names it, e.g. `experiment corners`): the paired
 /// driven `--pss-period S --pss-time-step S`, the paired autonomous
 /// `--pss-auto-period S --pss-auto-time-step S`, the paired
@@ -3013,7 +3082,10 @@ enum ExperimentPssMeasure {
 /// quad `--dc-source NAME --dc-start V --dc-stop V --dc-step V`,
 /// the transient pair `--tran-stop S --tran-step S`, the
 /// single-frequency `--ac-freq HZ`, the single-frequency
-/// `--noise-freq HZ`, or `None` when no pair/quad/flag
+/// `--noise-freq HZ`, the periodic-transfer sextet
+/// `--pxf-period S --pxf-harmonics N --pxf-input-source NAME...
+/// --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K`,
+/// or `None` when no pair/quad/flag/sextet
 /// is present (the legacy operating-point measure on every arm). The
 /// enum keeps its historical `ExperimentPssMeasure` name (see the
 /// enum's own docs).
@@ -3023,7 +3095,8 @@ enum ExperimentPssMeasure {
 /// `experiment_validate_optional_pss_auto_pair`, then
 /// `experiment_validate_optional_hb_pair`, then the DC quad
 /// validator, then the Tran validator, then the AC validator,
-/// then the Noise validator in icstudio-project; the
+/// then the Noise validator, then the PAC keys validator, then
+/// the PXF keys validator in icstudio-project; the
 /// saved-spec synthesis and the MCP/GUI handlers mirror it) --
 /// recorded deviation #32, now aligned on the direct arms:
 ///
@@ -3328,6 +3401,100 @@ enum ExperimentPssMeasure {
 ///     through each arm's usual per-evaluation failure routing,
 ///     documented on every arm. All named usage errors above are
 ///     reported before any schematic load or run.
+/// 19. Mutual exclusion, prior measure modes versus PXF: any
+///     `--pxf-period`, `--pxf-harmonics`, `--pxf-input-source`,
+///     `--pxf-start-frequency`, `--pxf-stop-frequency`, or
+///     `--pxf-points` flag present (peeked, not yet consumed;
+///     `--pxf-input-source` occurrences count as presence)
+///     together with a valid driven pair is the named usage error
+///     `{command} --pss-period/--pxf-period are mutually exclusive;
+///     --pss-period/--pss-time-step and
+///     --pxf-period/--pxf-harmonics/--pxf-input-source/--pxf-start-frequency/--pxf-stop-frequency/--pxf-points
+///     must not be given together`, together with a valid
+///     autonomous pair the autonomous analog (`{command}
+///     --pss-auto-period/--pxf-period are mutually exclusive;
+///     ...`), together with a valid HB pair the HB analog
+///     (`{command} --hb-period/--pxf-period are mutually
+///     exclusive; ...`), together with a valid DC quad the DC
+///     analog (`{command} --dc-source/--pxf-period are mutually
+///     exclusive; ...`), together with a valid Tran pair the Tran
+///     analog (`{command} --tran-stop/--pxf-period are mutually
+///     exclusive; ...`), together with a valid AC flag the AC
+///     analog (`{command} --ac-freq/--pxf-period are mutually
+///     exclusive; ...`), together with a valid Noise flag the
+///     Noise analog (`{command} --noise-freq/--pxf-period are
+///     mutually exclusive; ...`), and together with a valid PAC
+///     quintet the PAC analog (`{command}
+///     --pac-period/--pxf-period are mutually exclusive;
+///     --pac-period/--pac-harmonics/--pac-start-frequency/--pac-stop-frequency/--pac-points/--pac-input-source
+///     and --pxf-period/--pxf-harmonics/--pxf-input-source/--pxf-start-frequency/--pxf-stop-frequency/--pxf-points
+///     must not be given together`) -- the driven wording checked
+///     first, then the autonomous, then the HB, then the DC, then
+///     the Tran, then the AC, then the Noise, then the PAC,
+///     mirroring the store validator
+///     (`experiment_validate_optional_pxf_keys` in
+///     icstudio-project). Any prior-mode presence reaching this
+///     step has already survived steps 1-18, so this exclusion
+///     wins over the PXF grouping, values, and missing values, and
+///     loses to every prior pairing/value/steps/grouping/
+///     step-count/frequency/progression error above (a
+///     driven-invalid invocation beats it exactly as it beats the
+///     step-2 exclusion).
+/// 20. PXF grouping: the six required flags all-or-none, by flag
+///     presence peeked without consuming any PXF flag (the DC
+///     step-7 / PAC step-17 peek precedent) -- exactly some but
+///     not all six present is the named grouping error naming the
+///     first present flag and the first missing flag in
+///     `--pxf-period`, `--pxf-harmonics`, `--pxf-input-source`,
+///     `--pxf-start-frequency`, `--pxf-stop-frequency`,
+///     `--pxf-points` order (the validator key order; any
+///     `--pxf-input-source` occurrence counts as the
+///     `--pxf-input-source` entry present, so omitting every
+///     occurrence is the zero-sources grouping refusal naming
+///     `--pxf-input-source` as the first missing flag), before any
+///     PXF value (or missing value) is inspected.
+/// 21. PXF values, consumed in the validator order -- period
+///     through [`required_positive_number`] (finite, strictly
+///     positive seconds, the `simulate --analysis pxf` discipline),
+///     harmonics through the shared [`required_harmonics`] helper
+///     (`1..=10`), input sources through [`take_all_options`]
+///     accumulation (argv order, the `simulate --analysis pxf`
+///     precedent; a valueless occurrence is named by
+///     `take_option` there), each occurrence required non-blank
+///     after trim (`{command} requires a non-empty
+///     --pxf-input-source value`, the DC-source check's wording --
+///     the validator/core blank rule exactly: `trim().is_empty()`
+///     refuses `""` and whitespace-only entries), then the
+///     pure-value source-list bounds the landed validator mirrors
+///     from the core PXF validation: between 1 and 8 entries and
+///     no duplicate probe (verbatim string equality, no trimming
+///     or case folding, earlier/later indices named, in the
+///     core's blank-then-count-then-duplicates order); start and
+///     stop frequencies through `required_positive_number`
+///     (finite, strictly positive hertz); points through
+///     [`required_pac_points`] (the bounded `1..=64` parser);
+///     then the progression bound (`--pxf-stop-frequency` must not
+///     be less than `--pxf-start-frequency`, echoing the parsed
+///     inputs; equal start/stop stays the core's valid
+///     single-point sweep); then the DC-crossing rejection,
+///     likewise mirrored from the landed validator because it is
+///     a pure function of the parsed period/harmonics/start/stop/
+///     points (the log-spaced input frequencies reconstructed
+///     exactly as the core `ac_frequencies` builds them, refused
+///     when any lands on `f_in + k*f0 = 0`, `|k| <= H`, within
+///     relative tolerance `1e-9` -- see [`pxf_dc_crossing`]). The
+///     remaining core-only constraints -- the graded TOTAL work
+///     cap (which needs the circuit unknown count, multiplied by
+///     the probe count) and probe existence after bound
+///     resolution (including duplicates that only appear once
+///     typed spellings resolve to one bound name) -- are NOT
+///     pre-checked here, following the PAC stage's philosophy
+///     exactly (pure values mirrored at parse, circuit-dependent
+///     validation left to the core): they surface by name at run
+///     time through each arm's usual per-evaluation failure
+///     routing, with nothing persisted for a failed evaluation,
+///     documented on every arm. All named usage errors above are
+///     reported before any schematic load or run.
 ///
 /// A flag present without a value (at the end of argv, or followed
 /// by another option) is reported by `take_option` when its flag
@@ -3361,7 +3528,12 @@ enum ExperimentPssMeasure {
 /// then-points-then-input-source order: the step-16 mutual
 /// exclusion and the step-17 grouping (both peeked) beat every
 /// PAC missing value, and each PAC flag's missing value beats the
-/// later PAC flags' value checks. Every rejection is reported
+/// later PAC flags' value checks. The PXF flags are consumed
+/// only in step 21, in period-then-harmonics-then-input-source(s)-
+/// then-start-then-stop-then-points order: the step-19 mutual
+/// exclusion and the step-20 grouping (both peeked) beat every
+/// PXF missing value, and each PXF flag's missing value beats the
+/// later PXF flags' value checks. Every rejection is reported
 /// before any schematic load or simulation.
 ///
 /// Parsing order on every arm (documented here because it decides which
@@ -3379,9 +3551,9 @@ enum ExperimentPssMeasure {
 /// the GUI/MCP surfaces and the canonical saved-spec/store order
 /// (temperature, model package, supply, device-package pair, driven
 /// PSS pair, autonomous PSS pair, HB pair, DC quad, Tran pair, AC
-/// flag, Noise flag, PAC quintet plus optional input source,
-/// then `persist`) differ.
-/// This parse now matches the canonical PSS/HB/DC/Tran/AC/Noise/PAC internal
+/// flag, Noise flag, PAC quintet plus optional input source, PXF
+/// sextet, then `persist`) differ.
+/// This parse now matches the canonical PSS/HB/DC/Tran/AC/Noise/PAC/PXF internal
 /// order;
 /// moving pack resolution is deliberately not attempted here, and
 /// measure parsing stays where it is in every arm.
@@ -3961,6 +4133,179 @@ fn optional_pss(
              --pac-stop-frequency and --pac-points must be given together"
         )));
     };
+    // Step 19: mutual exclusion, prior measure modes versus PXF,
+    // by flag presence (peeked, not yet consumed). Any driven,
+    // autonomous, HB, DC, Tran, AC, Noise, or PAC presence still
+    // standing here is valid (steps 1-18 returned on every
+    // unpaired, invalid, bad-ratio, partially-present,
+    // out-of-range, bad-frequency, bad-progression, or
+    // bad-grouping invocation, and the earlier exclusions already
+    // fired on their mixes), so this wins over the PXF grouping,
+    // values, and missing values. The driven wording is checked
+    // first, then the autonomous, then the HB, then the DC, then
+    // the Tran, then the AC, then the Noise, then the PAC,
+    // mirroring the store validator
+    // (`experiment_validate_optional_pxf_keys`).
+    let pxf_flags = [
+        "--pxf-period",
+        "--pxf-harmonics",
+        "--pxf-input-source",
+        "--pxf-start-frequency",
+        "--pxf-stop-frequency",
+        "--pxf-points",
+    ];
+    let pxf_present_flags: Vec<bool> = pxf_flags
+        .iter()
+        .map(|flag| args.iter().any(|arg| arg == flag))
+        .collect();
+    if pxf_present_flags.iter().any(|present| *present) {
+        const PXF_LIST: &str = "--pxf-period/--pxf-harmonics/\
+            --pxf-input-source/--pxf-start-frequency/--pxf-stop-frequency/--pxf-points";
+        if driven.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-period/--pxf-period are mutually exclusive; \
+                 --pss-period/--pss-time-step and {PXF_LIST} \
+                 must not be given together"
+            )));
+        }
+        if autonomous.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-auto-period/--pxf-period are mutually exclusive; \
+                 --pss-auto-period/--pss-auto-time-step and {PXF_LIST} \
+                 must not be given together"
+            )));
+        }
+        if hb.is_some() {
+            return Err(usage(format!(
+                "{command} --hb-period/--pxf-period are mutually exclusive; \
+                 --hb-period/--hb-harmonics and {PXF_LIST} \
+                 must not be given together"
+            )));
+        }
+        if dc.is_some() {
+            return Err(usage(format!(
+                "{command} --dc-source/--pxf-period are mutually exclusive; \
+                 --dc-source/--dc-start/--dc-stop/--dc-step and {PXF_LIST} \
+                 must not be given together"
+            )));
+        }
+        if tran.is_some() {
+            return Err(usage(format!(
+                "{command} --tran-stop/--pxf-period are mutually exclusive; \
+                 --tran-stop/--tran-step and {PXF_LIST} \
+                 must not be given together"
+            )));
+        }
+        if ac.is_some() {
+            return Err(usage(format!(
+                "{command} --ac-freq/--pxf-period are mutually exclusive; \
+                 --ac-freq and {PXF_LIST} \
+                 must not be given together"
+            )));
+        }
+        if noise.is_some() {
+            return Err(usage(format!(
+                "{command} --noise-freq/--pxf-period are mutually exclusive; \
+                 --noise-freq and {PXF_LIST} \
+                 must not be given together"
+            )));
+        }
+        if pac.is_some() {
+            return Err(usage(format!(
+                "{command} --pac-period/--pxf-period are mutually exclusive; \
+                 --pac-period/--pac-harmonics/--pac-start-frequency/\
+                 --pac-stop-frequency/--pac-points/--pac-input-source \
+                 and {PXF_LIST} must not be given together"
+            )));
+        }
+    }
+    // Step 20: PXF grouping, the six required flags all-or-none
+    // by peeked presence (the step-7 DC / step-17 PAC peek
+    // precedent). `--pxf-input-source` occurrences count as the
+    // input-sources entry present: omitting every occurrence
+    // (zero sources) is named here as the first missing flag
+    // whenever it is the first missing entry, before any PXF
+    // value (or missing value) is inspected.
+    let pxf = if pxf_present_flags.iter().all(|present| !*present) {
+        None
+    } else if pxf_present_flags.iter().all(|present| *present) {
+        // Step 21: PXF values in validator order, then the
+        // progression bound, then the mirrored DC-crossing
+        // rejection, each echoing the parsed inputs. The
+        // circuit-dependent work cap and post-resolution probe
+        // checks are not pre-checked here (see the fn docs).
+        let period = required_positive_number(args, "--pxf-period")?;
+        let harmonics = required_harmonics(args, "--pxf-harmonics")?;
+        let input_sources = take_all_options(args, "--pxf-input-source")?;
+        for source in &input_sources {
+            if source.trim().is_empty() {
+                return Err(usage(format!(
+                    "{command} requires a non-empty --pxf-input-source value"
+                )));
+            }
+        }
+        if !(1..=8).contains(&input_sources.len()) {
+            return Err(usage(format!(
+                "{command} --pxf-input-source must contain between 1 and 8 \
+                 entries, found '{}'",
+                input_sources.len()
+            )));
+        }
+        for later in 0..input_sources.len() {
+            for earlier in 0..later {
+                if input_sources[earlier] == input_sources[later] {
+                    return Err(usage(format!(
+                        "{command} --pxf-input-source contains duplicate probe \
+                         '{}' at indices {earlier} and {later}",
+                        input_sources[later]
+                    )));
+                }
+            }
+        }
+        let start = required_positive_number(args, "--pxf-start-frequency")?;
+        let stop = required_positive_number(args, "--pxf-stop-frequency")?;
+        let points = required_pac_points(args, "--pxf-points")?;
+        if stop < start {
+            return Err(usage(format!(
+                "{command} --pxf-stop-frequency must be greater than or equal to \
+                 --pxf-start-frequency, found --pxf-start-frequency '{start}' and \
+                 --pxf-stop-frequency '{stop}'"
+            )));
+        }
+        if let Some((frequency, k, f0)) = pxf_dc_crossing(period, harmonics, start, stop, points) {
+            return Err(usage(format!(
+                "{command} --pxf-start-frequency/--pxf-stop-frequency must not \
+                 cross DC at a sideband, found --pxf-period '{period}', \
+                 --pxf-start-frequency '{start}' and --pxf-stop-frequency \
+                 '{stop}': input frequency {frequency:e} Hz crosses DC at \
+                 sideband k = {k} (f_in + k*f0 = 0 within relative tolerance \
+                 1e-9, f0 = {f0:e} Hz, harmonics = {harmonics})"
+            )));
+        }
+        Some(ExperimentPssMeasure::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start,
+            stop,
+            points,
+        })
+    } else {
+        let first_present = pxf_flags[pxf_present_flags
+            .iter()
+            .position(|present| *present)
+            .expect("some PXF flag present")];
+        let first_missing = pxf_flags[pxf_present_flags
+            .iter()
+            .position(|present| !*present)
+            .expect("some PXF flag missing")];
+        return Err(usage(format!(
+            "{command} {first_present} requires {first_missing}; \
+             --pxf-period, --pxf-harmonics, --pxf-input-source, \
+             --pxf-start-frequency, --pxf-stop-frequency and --pxf-points \
+             must be given together"
+        )));
+    };
     Ok(driven
         .or(autonomous)
         .or(hb)
@@ -3968,7 +4313,8 @@ fn optional_pss(
         .or(tran)
         .or(ac)
         .or(noise)
-        .or(pac))
+        .or(pac)
+        .or(pxf))
 }
 
 /// The number of points the core DC sweep
@@ -4021,6 +4367,62 @@ fn tran_step_count(stop_time: f64, time_step: f64) -> f64 {
     (stop_time / time_step).round()
 }
 
+/// The log-spaced input frequencies of a PXF sweep, reconstructed
+/// exactly as the core `ac_frequencies` builds them (endpoints
+/// exact; a single point is the start) -- the reconstruction the
+/// landed store validator (`experiment_validate_optional_pxf_keys`
+/// in icstudio-project) mirrors. Callers have already established
+/// `0 < start <= stop` finite and `points >= 1`.
+fn pxf_input_frequencies(start: f64, stop: f64, points: usize) -> Vec<f64> {
+    if points == 1 {
+        return vec![start];
+    }
+    let ratio = stop / start;
+    (0..points)
+        .map(|index| {
+            if index == 0 {
+                start
+            } else if index == points - 1 {
+                stop
+            } else {
+                start * ratio.powf(index as f64 / (points - 1) as f64)
+            }
+        })
+        .collect()
+}
+
+/// The first DC-crossing input frequency of a PXF sweep, if any:
+/// `(frequency, sideband k, f0)` for the first reconstructed input
+/// frequency (in sweep order, `k` ascending from `-H`) landing on
+/// a DC crossing `f_in + k*f0 = 0` within the core's relative
+/// tolerance `1e-9` of the larger compared frequency -- the
+/// landed validator's mirrored rejection exactly (`PxfOptions`
+/// validation in icstudio-spice's `pac` module enforces the same
+/// rule at run time; the validator and this surface mirror it as
+/// a pure function of the parsed/stored values). Callers have
+/// already established the period/harmonics/frequencies/points
+/// bounds, including `start <= stop`.
+fn pxf_dc_crossing(
+    period: f64,
+    harmonics: usize,
+    start: f64,
+    stop: f64,
+    points: usize,
+) -> Option<(f64, i64, f64)> {
+    const PXF_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
+    let f0 = 1.0 / period;
+    for frequency in pxf_input_frequencies(start, stop, points) {
+        for k in -(harmonics as i64)..=(harmonics as i64) {
+            let crossing = -(k as f64) * f0;
+            let tolerance = PXF_DC_CROSSING_REL_TOL * frequency.abs().max(crossing.abs());
+            if (frequency - crossing).abs() <= tolerance {
+                return Some((frequency, k, f0));
+            }
+        }
+    }
+    None
+}
+
 /// The spice analysis every measure (and `--persist` re-run) of an
 /// `experiment` arm runs under: the supplied driven PSS when the
 /// `--pss-period`/`--pss-time-step` pair is present
@@ -4061,14 +4463,21 @@ fn tran_step_count(stop_time: f64, time_step: f64) -> f64 {
 /// input source exactly as given -- resolved to its bound element
 /// name per evaluation by [`bound_experiment_dc_analysis`], the
 /// DC-source precedent, with the empty name left empty for the
-/// core's first-independent-source resolution), else
+/// core's first-independent-source resolution), a
+/// periodic-transfer run when the PXF sextet is present
+/// ([`Analysis::Pxf`](icstudio_spice::Analysis::Pxf), supplied
+/// period/harmonics/start/stop/points verbatim and the typed
+/// input sources exactly as given in argv order -- each resolved
+/// to its bound element name per evaluation by
+/// [`bound_experiment_dc_analysis`], the DC/PAC precedent, order
+/// and duplicates preserved through resolution), else
 /// the legacy operating point. Threaded identically into the first
 /// measure run and any persisted re-run, so a persisted driven
 /// run's manifest analysis is `pss`, a persisted autonomous run's
 /// is `pss-auto`, an HB run's is `hb`, a DC run's is `dc`, a
 /// Tran run's is `tran`, an AC run's is `ac`, a Noise run's
-/// is `noise`, and a PAC run's is `pac`, and
-/// each run id folds its pair's/quad's/flag's/quintet's line. The experiment arms
+/// is `noise`, a PAC run's is `pac`, and a PXF run's is `pxf`, and
+/// each run id folds its pair's/quad's/flag's/quintet's/sextet's line. The experiment arms
 /// pass `adaptive=false` explicitly at every netlist entry point,
 /// so this Tran analysis always runs its fixed-step transient:
 /// there is no experiment adaptive flag and no
@@ -4121,7 +4530,22 @@ fn tran_step_count(stop_time: f64, time_step: f64) -> f64 {
 /// failed evaluation; the HB trajectory and PAC linearization
 /// solve at a requested temperature exactly as every other
 /// analysis does, so the existing temperature threading applies
-/// unchanged).
+/// unchanged); PXF takes the supplied period/harmonics/start/
+/// stop/points and the typed input sources verbatim (the spice
+/// layer's sine-only LO rejections, unknown resolved probe, a
+/// duplicate that only appears after bound resolution, and the
+/// graded TOTAL work cap apply unchanged -- the work cap needs
+/// the circuit unknown count and the resolved probe count, so it
+/// is a core-only constraint enforced by the core at run time,
+/// not pre-checked by this surface, and surfaces by name at run
+/// through each arm's usual failure routing exactly like an
+/// extraction failure, with nothing persisted for a failed
+/// evaluation; the pure-value blank/count/duplicate/DC-crossing
+/// rules are pre-checked at parse time in [`optional_pss`],
+/// mirroring the landed validator; the HB trajectory and PXF
+/// linearization solve at a requested temperature exactly as
+/// every other analysis does, so the existing temperature
+/// threading applies unchanged).
 fn experiment_measure_analysis(
     pss: Option<ExperimentPssMeasure>,
     measure: &str,
@@ -4186,6 +4610,21 @@ fn experiment_measure_analysis(
             stop_frequency: stop,
             points,
         },
+        Some(ExperimentPssMeasure::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start,
+            stop,
+            points,
+        }) => icstudio_spice::Analysis::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start_frequency: start,
+            stop_frequency: stop,
+            points,
+        },
         None => icstudio_spice::Analysis::Op,
     }
 }
@@ -4235,13 +4674,27 @@ fn experiment_measure_analysis(
 /// single-point bound -- the preview is multi-point by design and
 /// the first sample, the helper's `first`, is defined at every
 /// point count, which is exactly the sweep
+/// [`experiment_measure_analysis`] builds); under PXF, the FIRST
+/// probe's `k = 0` sideband magnitude at the measure node at the
+/// FIRST input frequency (the sextet's `--pxf-start-frequency`,
+/// `start_frequency` by the core's `ac_frequencies` construction),
+/// through [`icstudio_spice::pxf_first_k0_node_magnitude`] -- the
+/// documented invented PXF measure definition (first probe's
+/// `k = 0` magnitude at the first input frequency, never an
+/// interpolation between swept frequencies, never another
+/// probe's column, and never a fallback to another sideband or
+/// another analysis; like the PAC helper there is no
+/// single-point bound -- the preview is the first probe's
+/// multi-point `k = 0` preview by the landed contract and the
+/// first sample, the helper's `first`, is defined at every point
+/// count, which is exactly the sweep
 /// [`experiment_measure_analysis`] builds).
 /// Each helper's named failures (no sweep traces of that analysis,
 /// an absent/empty trace, a non-finite endpoint) propagate as this
 /// measure's error string. Callers route that error exactly as they
 /// routed the operating-point extraction failure before (per-corner,
 /// per-sample, `failedMeasures`, objective, or the whole-command
-/// sensitivity failure), so PSS/HB/DC/Tran/AC/Noise/PAC change the measured
+/// sensitivity failure), so PSS/HB/DC/Tran/AC/Noise/PAC/PXF change the measured
 /// value, never the failure shape.
 fn experiment_measure_voltage(
     run_summary: &icstudio_spice::SimulationSummary,
@@ -4274,6 +4727,10 @@ fn experiment_measure_voltage(
             return icstudio_spice::pac_k0_node_magnitude(run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
+        Some(ExperimentPssMeasure::Pxf { .. }) => {
+            return icstudio_spice::pxf_first_k0_node_magnitude(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         Some(_) => {
             return icstudio_spice::pss_endpoint_node_voltage(run_summary, measure)
                 .map_err(|error| error.message().to_string());
@@ -4304,7 +4761,7 @@ fn experiment_measure_voltage(
     }
 }
 
-/// Appends the PSS/HB/DC/Tran/AC/Noise/PAC extension to an experiment history descriptor:
+/// Appends the PSS/HB/DC/Tran/AC/Noise/PAC/PXF extension to an experiment history descriptor:
 /// byte-for-byte the incoming descriptor when no measure pair was
 /// given, so existing history hashes keep their continuity. When the
 /// driven pair was present the descriptor gains
@@ -4346,11 +4803,22 @@ fn experiment_measure_voltage(
 /// given -- keyed on quintet presence, after the Noise flag's
 /// position; the `pacInputSource` member is present only when the
 /// typed source is non-empty, so an absent source and an explicit
-/// empty one produce the identical descriptor and hash). The
+/// empty one produce the identical descriptor and hash). When the
+/// PXF sextet was present it gains
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// appended LAST in the same position (period/start/stop at their
+/// shared [`json_number`] spellings, harmonics/points as plain
+/// integers, each typed source through [`json_string`] exactly as
+/// given, in argv order, comma-joined with no spaces inside the
+/// array -- keyed on sextet presence, after the PAC quintet's
+/// position; this spelling mirrors the landed MCP fragment
+/// (`with_optional_pss_descriptor` in icstudio-mcp): validator key
+/// order, typed names verbatim like the DC source).
+/// The
 /// structural `devicePackage` selection is validation-only and never
-/// appears in a descriptor, so a measure pair/quad/flag is the last
+/// appears in a descriptor, so a measure pair/quad/flag/sextet is the last
 /// member whenever present; the printed output gains no
-/// PSS/HB/DC/Tran/AC/Noise/PAC member.
+/// PSS/HB/DC/Tran/AC/Noise/PAC/PXF member.
 fn append_pss_to_history_descriptor(
     descriptor: String,
     pss: Option<ExperimentPssMeasure>,
@@ -4427,6 +4895,32 @@ fn append_pss_to_history_descriptor(
             };
             format!(
                 "{base},\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{input},\"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}}}",
+                json_number(period),
+                json_number(start),
+                json_number(stop)
+            )
+        }
+        ExperimentPssMeasure::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start,
+            stop,
+            points,
+        } => {
+            // Fragment order (mirroring the landed MCP fragment in
+            // `with_optional_pss_descriptor`): period, harmonics,
+            // inputSources (the typed names
+            // through `json_string` exactly as given, in argv
+            // order, comma-joined with no spaces -- like the DC
+            // source), start, stop, points.
+            let sources = input_sources
+                .iter()
+                .map(|source| json_string(source))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{base},\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\"pxfStopFrequency\":{},\"pxfPoints\":{points}}}",
                 json_number(period),
                 json_number(start),
                 json_number(stop)
@@ -4569,7 +5063,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -4904,6 +5398,57 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// [`append_pss_to_history_descriptor`], where the source member
 /// appears only when the typed source is non-empty); the printed
 /// output gains no PAC member.
+/// Alternatively, the PXF sextet `--pxf-period S --pxf-harmonics
+/// N --pxf-input-source NAME... --pxf-start-frequency HZ
+/// --pxf-stop-frequency HZ --pxf-points K` (repeatable
+/// `--pxf-input-source`, at least one occurrence required;
+/// mutually exclusive with either PSS pair, the HB pair, the DC
+/// quad, the Tran pair, the AC flag, the Noise flag, and the PAC
+/// quintet, decided after the driven, autonomous, HB, DC, Tran,
+/// AC, Noise, and PAC stages; see [`optional_pss`]) selects a
+/// periodic-transfer measure: every measure and `--persist`
+/// re-run passes [`icstudio_spice::Analysis::Pxf`] with the
+/// supplied period/harmonics/frequencies/points, and the measured
+/// value is the FIRST probe's `k = 0` sideband MAGNITUDE at the
+/// measure node at the FIRST input frequency (the
+/// `--pxf-start-frequency`), through
+/// [`icstudio_spice::pxf_first_k0_node_magnitude`] -- the
+/// documented invented PXF measure definition (first probe's
+/// `k = 0` magnitude at the first input frequency, never an
+/// interpolation between swept frequencies, never another
+/// probe's column, and never a fallback to another sideband or
+/// another analysis), so the circuit is measured by its
+/// small-signal periodic transfer about the HB trajectory at the
+/// LO period instead of its operating point, and the sextet
+/// folds into the persisted run identity (manifest analysis
+/// `pxf`). Each typed `--pxf-input-source` (schematic instance
+/// name or flattened bound name) resolves per evaluation exactly
+/// as the DC quad's source does
+/// ([`bound_experiment_dc_analysis`]), in argv order with the
+/// list order and any duplicates preserved through resolution;
+/// an unmatched name passes verbatim to the core's named
+/// unknown-source refusal. At parse time the period/start/stop
+/// must be finite and strictly positive, the harmonics are in
+/// `1..=10`, the typed input sources are between 1 and 8
+/// non-blank distinct names, the points are in `1..=64`, the stop
+/// must not be below the start, and no swept input frequency may
+/// cross DC -- the store validator's PXF bounds (its pure-value
+/// blank/count/duplicate/DC-crossing mirrors), before any run.
+/// The core-only graded TOTAL work cap is NOT pre-checked here:
+/// enforced by the core PXF validation at run time (it needs the
+/// circuit unknown count multiplied by the resolved probe count)
+/// and surfaces by name through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a PXF extraction failure
+/// does, with nothing persisted for a failed evaluation. A
+/// requested temperature needs no PXF-specific threading: the HB
+/// trajectory and the PXF linearization honour it exactly as
+/// every other analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
+/// see [`append_pss_to_history_descriptor`]); the printed output
+/// gains no PXF member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured sample
@@ -5474,7 +6019,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -5817,6 +6362,57 @@ fn experiment_montecarlo_json(
 /// [`append_pss_to_history_descriptor`], where the source member
 /// appears only when the typed source is non-empty); the printed
 /// output gains no PAC member.
+/// Alternatively, the PXF sextet `--pxf-period S --pxf-harmonics
+/// N --pxf-input-source NAME... --pxf-start-frequency HZ
+/// --pxf-stop-frequency HZ --pxf-points K` (repeatable
+/// `--pxf-input-source`, at least one occurrence required;
+/// mutually exclusive with either PSS pair, the HB pair, the DC
+/// quad, the Tran pair, the AC flag, the Noise flag, and the PAC
+/// quintet, decided after the driven, autonomous, HB, DC, Tran,
+/// AC, Noise, and PAC stages; see [`optional_pss`]) selects a
+/// periodic-transfer measure: every measure and `--persist`
+/// re-run passes [`icstudio_spice::Analysis::Pxf`] with the
+/// supplied period/harmonics/frequencies/points, and the measured
+/// value is the FIRST probe's `k = 0` sideband MAGNITUDE at the
+/// measure node at the FIRST input frequency (the
+/// `--pxf-start-frequency`), through
+/// [`icstudio_spice::pxf_first_k0_node_magnitude`] -- the
+/// documented invented PXF measure definition (first probe's
+/// `k = 0` magnitude at the first input frequency, never an
+/// interpolation between swept frequencies, never another
+/// probe's column, and never a fallback to another sideband or
+/// another analysis), so the circuit is measured by its
+/// small-signal periodic transfer about the HB trajectory at the
+/// LO period instead of its operating point, and the sextet
+/// folds into the persisted run identity (manifest analysis
+/// `pxf`). Each typed `--pxf-input-source` (schematic instance
+/// name or flattened bound name) resolves per evaluation exactly
+/// as the DC quad's source does
+/// ([`bound_experiment_dc_analysis`]), in argv order with the
+/// list order and any duplicates preserved through resolution;
+/// an unmatched name passes verbatim to the core's named
+/// unknown-source refusal. At parse time the period/start/stop
+/// must be finite and strictly positive, the harmonics are in
+/// `1..=10`, the typed input sources are between 1 and 8
+/// non-blank distinct names, the points are in `1..=64`, the stop
+/// must not be below the start, and no swept input frequency may
+/// cross DC -- the store validator's PXF bounds (its pure-value
+/// blank/count/duplicate/DC-crossing mirrors), before any run.
+/// The core-only graded TOTAL work cap is NOT pre-checked here:
+/// enforced by the core PXF validation at run time (it needs the
+/// circuit unknown count multiplied by the resolved probe count)
+/// and surfaces by name through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a PXF extraction failure
+/// does, with nothing persisted for a failed evaluation. A
+/// requested temperature needs no PXF-specific threading: the HB
+/// trajectory and the PXF linearization honour it exactly as
+/// every other analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
+/// see [`append_pss_to_history_descriptor`]); the printed output
+/// gains no PXF member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured
@@ -6376,7 +6972,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -6722,6 +7318,57 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// [`append_pss_to_history_descriptor`], where the source member
 /// appears only when the typed source is non-empty); the printed
 /// output gains no PAC member.
+/// Alternatively, the PXF sextet `--pxf-period S --pxf-harmonics
+/// N --pxf-input-source NAME... --pxf-start-frequency HZ
+/// --pxf-stop-frequency HZ --pxf-points K` (repeatable
+/// `--pxf-input-source`, at least one occurrence required;
+/// mutually exclusive with either PSS pair, the HB pair, the DC
+/// quad, the Tran pair, the AC flag, the Noise flag, and the PAC
+/// quintet, decided after the driven, autonomous, HB, DC, Tran,
+/// AC, Noise, and PAC stages; see [`optional_pss`]) selects a
+/// periodic-transfer measure: every measure and `--persist`
+/// re-run passes [`icstudio_spice::Analysis::Pxf`] with the
+/// supplied period/harmonics/frequencies/points, and the measured
+/// value is the FIRST probe's `k = 0` sideband MAGNITUDE at the
+/// measure node at the FIRST input frequency (the
+/// `--pxf-start-frequency`), through
+/// [`icstudio_spice::pxf_first_k0_node_magnitude`] -- the
+/// documented invented PXF measure definition (first probe's
+/// `k = 0` magnitude at the first input frequency, never an
+/// interpolation between swept frequencies, never another
+/// probe's column, and never a fallback to another sideband or
+/// another analysis), so the circuit is measured by its
+/// small-signal periodic transfer about the HB trajectory at the
+/// LO period instead of its operating point, and the sextet
+/// folds into the persisted run identity (manifest analysis
+/// `pxf`). Each typed `--pxf-input-source` (schematic instance
+/// name or flattened bound name) resolves per evaluation exactly
+/// as the DC quad's source does
+/// ([`bound_experiment_dc_analysis`]), in argv order with the
+/// list order and any duplicates preserved through resolution;
+/// an unmatched name passes verbatim to the core's named
+/// unknown-source refusal. At parse time the period/start/stop
+/// must be finite and strictly positive, the harmonics are in
+/// `1..=10`, the typed input sources are between 1 and 8
+/// non-blank distinct names, the points are in `1..=64`, the stop
+/// must not be below the start, and no swept input frequency may
+/// cross DC -- the store validator's PXF bounds (its pure-value
+/// blank/count/duplicate/DC-crossing mirrors), before any run.
+/// The core-only graded TOTAL work cap is NOT pre-checked here:
+/// enforced by the core PXF validation at run time (it needs the
+/// circuit unknown count multiplied by the resolved probe count)
+/// and surfaces by name through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a PXF extraction failure
+/// does, with nothing persisted for a failed evaluation. A
+/// requested temperature needs no PXF-specific threading: the HB
+/// trajectory and the PXF linearization honour it exactly as
+/// every other analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
+/// see [`append_pss_to_history_descriptor`]); the printed output
+/// gains no PXF member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) never persists a minimization
@@ -7378,7 +8025,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -7728,6 +8375,57 @@ fn experiment_optimize_json(
 /// [`append_pss_to_history_descriptor`], where the source member
 /// appears only when the typed source is non-empty); the printed
 /// output gains no PAC member.
+/// Alternatively, the PXF sextet `--pxf-period S --pxf-harmonics
+/// N --pxf-input-source NAME... --pxf-start-frequency HZ
+/// --pxf-stop-frequency HZ --pxf-points K` (repeatable
+/// `--pxf-input-source`, at least one occurrence required;
+/// mutually exclusive with either PSS pair, the HB pair, the DC
+/// quad, the Tran pair, the AC flag, the Noise flag, and the PAC
+/// quintet, decided after the driven, autonomous, HB, DC, Tran,
+/// AC, Noise, and PAC stages; see [`optional_pss`]) selects a
+/// periodic-transfer measure: every measure and `--persist`
+/// re-run passes [`icstudio_spice::Analysis::Pxf`] with the
+/// supplied period/harmonics/frequencies/points, and the measured
+/// value is the FIRST probe's `k = 0` sideband MAGNITUDE at the
+/// measure node at the FIRST input frequency (the
+/// `--pxf-start-frequency`), through
+/// [`icstudio_spice::pxf_first_k0_node_magnitude`] -- the
+/// documented invented PXF measure definition (first probe's
+/// `k = 0` magnitude at the first input frequency, never an
+/// interpolation between swept frequencies, never another
+/// probe's column, and never a fallback to another sideband or
+/// another analysis), so the circuit is measured by its
+/// small-signal periodic transfer about the HB trajectory at the
+/// LO period instead of its operating point, and the sextet
+/// folds into the persisted run identity (manifest analysis
+/// `pxf`). Each typed `--pxf-input-source` (schematic instance
+/// name or flattened bound name) resolves per evaluation exactly
+/// as the DC quad's source does
+/// ([`bound_experiment_dc_analysis`]), in argv order with the
+/// list order and any duplicates preserved through resolution;
+/// an unmatched name passes verbatim to the core's named
+/// unknown-source refusal. At parse time the period/start/stop
+/// must be finite and strictly positive, the harmonics are in
+/// `1..=10`, the typed input sources are between 1 and 8
+/// non-blank distinct names, the points are in `1..=64`, the stop
+/// must not be below the start, and no swept input frequency may
+/// cross DC -- the store validator's PXF bounds (its pure-value
+/// blank/count/duplicate/DC-crossing mirrors), before any run.
+/// The core-only graded TOTAL work cap is NOT pre-checked here:
+/// enforced by the core PXF validation at run time (it needs the
+/// circuit unknown count multiplied by the resolved probe count)
+/// and surfaces by name through this arm's usual per-evaluation
+/// failure routing verbatim, exactly as a PXF extraction failure
+/// does, with nothing persisted for a failed evaluation. A
+/// requested temperature needs no PXF-specific threading: the HB
+/// trajectory and the PXF linearization honour it exactly as
+/// every other analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pxfPeriod":PERIOD,"pxfHarmonics":HARMONICS,"pxfInputSources":[NAME,...],"pxfStartFrequency":START,"pxfStopFrequency":STOP,"pxfPoints":POINTS`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
+/// see [`append_pss_to_history_descriptor`]); the printed output
+/// gains no PXF member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) persists ONLY the nominal run:
@@ -8619,6 +9317,35 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// them. The core-only work-cap and DC-crossing constraints
 /// are not mirrored at synthesis: they surface by name at run
 /// time through the arm's usual failure routing.
+/// A spec of any kind with the PXF sextet
+/// `"pxfPeriod"`/`"pxfHarmonics"`/`"pxfInputSources"`/
+/// `"pxfStartFrequency"`/`"pxfStopFrequency"`/`"pxfPoints"`
+/// likewise synthesizes the five scalar flags with the exact
+/// stored texts (canonical integers for harmonics/points)
+/// immediately after the PAC synthesis position and before
+/// `--persist`, and one `--pxf-input-source` flag per stored
+/// `pxfInputSources` array element, in stored order, between the
+/// harmonics and start-frequency flags (see
+/// [`experiment_setup_pxf_arg`] and
+/// [`experiment_setup_pss_args`]), so a saved run measures the
+/// first probe's `k = 0` magnitude at the first input frequency
+/// and hashes exactly as the direct arm at the same sextet does;
+/// any PXF key together with either PSS pair, the HB pair, the DC
+/// quad, the Tran pair, `acFreq`, `noiseFreq`, or any PAC key is
+/// refused by name at synthesis with the validator's
+/// mutual-exclusion wording (the driven wording first, then the
+/// autonomous analog, then the HB analog, then the DC analog,
+/// then the Tran analog, then the AC analog, then the Noise
+/// analog, then the PAC analog), a partially-present sextet is
+/// refused by name at synthesis too, and the values -- positive
+/// period/start/stop, harmonics in `1..=10`, points in `1..=64`,
+/// stop not below start, `pxfInputSources` an array of 1..=8
+/// non-blank distinct strings, and no DC-crossing input frequency
+/// (the landed validator's pure-value mirror) -- are refused by
+/// name with the validator's wording before any flag is
+/// synthesized from them. The core-only graded TOTAL work cap is
+/// not mirrored at synthesis: it surfaces by name at run time
+/// through the arm's usual failure routing.
 /// A spec of any kind with
 /// `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
@@ -9310,7 +10037,211 @@ fn experiment_setup_pac_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPa
     )))
 }
 
-/// All stored PSS/HB/DC/Tran/AC/Noise/PAC measure selections of a saved experiment spec,
+/// The stored PXF measure selection of a saved experiment spec,
+/// when present: the stored `pxfPeriod`, `pxfStartFrequency`, and
+/// `pxfStopFrequency` number texts verbatim, the canonical
+/// `pxfHarmonics`/`pxfPoints` integer texts, and each stored
+/// `pxfInputSources` array element text verbatim in stored order
+/// (so a saved run measures and hashes exactly as the direct
+/// `--pxf-period`/... arm at the same sextet does). All six keys
+/// absent is `None` (no flags synthesized). The six keys are
+/// required together: some but not all present is refused by name
+/// before any PXF value is inspected, naming the first present
+/// key and the first missing key in `pxfPeriod`, `pxfHarmonics`,
+/// `pxfInputSources`, `pxfStartFrequency`, `pxfStopFrequency`,
+/// `pxfPoints` order (`'<present>' requires '<missing>';
+/// pxfPeriod, pxfHarmonics, pxfInputSources, pxfStartFrequency,
+/// pxfStopFrequency and pxfPoints must be given together`) -- the
+/// store validator's grouping wording; a present `null` counts as
+/// present for the grouping and is then wrong-typed. When all six
+/// are present, the values are refused in validator order with
+/// the validator's wording (`experiment_validate_optional_pxf_keys`
+/// in icstudio-project): `pxfPeriod` finite (`'pxfPeriod' must be
+/// a finite number`) and positive (`'pxfPeriod' must be positive,
+/// found '<text>'`); `pxfHarmonics` an unsigned integer
+/// (`'pxfHarmonics' must be an unsigned 64-bit integer`) in
+/// `1..=10` (`'pxfHarmonics' must be between 1 and 10, found
+/// '<text>'`); `pxfInputSources` an array
+/// (`'pxfInputSources' must be an array`) of strings (each element
+/// `'pxfInputSources[<i>]' must be a string`), no blank entry
+/// (`'pxfInputSources[<i>]' must be a non-blank string` -- the
+/// core's `trim().is_empty()` rule, so `""` and whitespace-only
+/// entries are refused while any other string is kept verbatim),
+/// between 1 and 8 entries (`'pxfInputSources' must contain
+/// between 1 and 8 entries, found '<count>'`), and no duplicate
+/// probe (`'pxfInputSources' contains duplicate probe '<name>' at
+/// indices <earlier> and <later>` -- verbatim string equality, in
+/// the core's blank-then-count-then-duplicates order after the
+/// element type check); `pxfStartFrequency`/`pxfStopFrequency`
+/// each finite and positive (`'<key>' must be a finite number` /
+/// `'<key>' must be positive, found '<text>'`); `pxfPoints` an
+/// unsigned integer in `1..=64` (`'pxfPoints' must be an unsigned
+/// 64-bit integer` / `'pxfPoints' must be between 1 and 64, found
+/// '<text>'`); then the progression bound
+/// `'pxfStopFrequency' must be greater than or equal to
+/// 'pxfStartFrequency', found pxfStartFrequency '<start text>'
+/// and pxfStopFrequency '<stop text>'`; then the DC-crossing
+/// rejection, mirrored exactly because it is a pure function of
+/// the stored values (the reconstructed log-spaced frequencies
+/// of [`pxf_input_frequencies`] refused when any lands on
+/// `f_in + k*f0 = 0` within relative tolerance `1e-9`, through
+/// [`pxf_dc_crossing`], with the validator's wording naming the
+/// stored texts). The core-only graded TOTAL work cap is not
+/// mirrored here: it needs the circuit unknown count and surfaces
+/// by name at run time (see [`optional_pss`]). The store validator
+/// applies the same named refusals at save and at open on every
+/// kind, so this is the same refusal if a spec ever reaches
+/// synthesis unvalidated; the CLI never drops any key.
+fn experiment_setup_pxf_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPxfArg>, String> {
+    let keys = [
+        "pxfPeriod",
+        "pxfHarmonics",
+        "pxfInputSources",
+        "pxfStartFrequency",
+        "pxfStopFrequency",
+        "pxfPoints",
+    ];
+    let present: Vec<bool> = keys.iter().map(|key| spec.get(key).is_some()).collect();
+    if present.iter().all(|present| !*present) {
+        return Ok(None);
+    }
+    if present.iter().any(|present| !*present) {
+        let first_present = keys[present
+            .iter()
+            .position(|present| *present)
+            .expect("some PXF key present")];
+        let first_missing = keys[present
+            .iter()
+            .position(|present| !*present)
+            .expect("some PXF key missing")];
+        return Err(format!(
+            "'{first_present}' requires '{first_missing}'; pxfPeriod, pxfHarmonics, \
+             pxfInputSources, pxfStartFrequency, pxfStopFrequency and pxfPoints \
+             must be given together"
+        ));
+    }
+    let period_text = experiment_number_value(
+        spec.get("pxfPeriod").expect("checked present above"),
+        "pxfPeriod",
+    )?;
+    let period = period_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !period.is_finite() || period <= 0.0 {
+        return Err(format!(
+            "'pxfPeriod' must be positive, found '{period_text}'"
+        ));
+    }
+    let harmonics_value = experiment_integer_value(
+        spec.get("pxfHarmonics").expect("checked present above"),
+        "pxfHarmonics",
+    )?;
+    if !(1..=10).contains(&harmonics_value) {
+        let found = match spec.get("pxfHarmonics").expect("checked present above") {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => return Err("'pxfHarmonics' must be an unsigned 64-bit integer".to_string()),
+        };
+        return Err(format!(
+            "'pxfHarmonics' must be between 1 and 10, found '{found}'"
+        ));
+    }
+    let entries = experiment_array_value(
+        spec.get("pxfInputSources").expect("checked present above"),
+        "pxfInputSources",
+    )?;
+    let mut input_sources: Vec<String> = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let label = format!("pxfInputSources[{index}]");
+        let text = experiment_string_value(entry, &label)?;
+        if text.trim().is_empty() {
+            return Err(format!("'{label}' must be a non-blank string"));
+        }
+        input_sources.push(text.to_string());
+    }
+    if !(1..=8).contains(&input_sources.len()) {
+        return Err(format!(
+            "'pxfInputSources' must contain between 1 and 8 entries, \
+             found '{}'",
+            input_sources.len()
+        ));
+    }
+    for later in 0..input_sources.len() {
+        for earlier in 0..later {
+            if input_sources[earlier] == input_sources[later] {
+                return Err(format!(
+                    "'pxfInputSources' contains duplicate probe '{}' at \
+                     indices {earlier} and {later}",
+                    input_sources[later]
+                ));
+            }
+        }
+    }
+    let start_text = experiment_number_value(
+        spec.get("pxfStartFrequency")
+            .expect("checked present above"),
+        "pxfStartFrequency",
+    )?;
+    let start = start_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !start.is_finite() || start <= 0.0 {
+        return Err(format!(
+            "'pxfStartFrequency' must be positive, found '{start_text}'"
+        ));
+    }
+    let stop_text = experiment_number_value(
+        spec.get("pxfStopFrequency").expect("checked present above"),
+        "pxfStopFrequency",
+    )?;
+    let stop = stop_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !stop.is_finite() || stop <= 0.0 {
+        return Err(format!(
+            "'pxfStopFrequency' must be positive, found '{stop_text}'"
+        ));
+    }
+    let points_value = experiment_integer_value(
+        spec.get("pxfPoints").expect("checked present above"),
+        "pxfPoints",
+    )?;
+    if !(1..=64).contains(&points_value) {
+        let found = match spec.get("pxfPoints").expect("checked present above") {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => return Err("'pxfPoints' must be an unsigned 64-bit integer".to_string()),
+        };
+        return Err(format!(
+            "'pxfPoints' must be between 1 and 64, found '{found}'"
+        ));
+    }
+    if stop < start {
+        return Err(format!(
+            "'pxfStopFrequency' must be greater than or equal to \
+             'pxfStartFrequency', found pxfStartFrequency '{start_text}' \
+             and pxfStopFrequency '{stop_text}'"
+        ));
+    }
+    if let Some((frequency, k, f0)) = pxf_dc_crossing(
+        period,
+        harmonics_value as usize,
+        start,
+        stop,
+        points_value as usize,
+    ) {
+        return Err(format!(
+            "'pxfStartFrequency'/'pxfStopFrequency' must not cross DC at a \
+             sideband, found pxfPeriod '{period_text}', pxfStartFrequency \
+             '{start_text}' and pxfStopFrequency '{stop_text}': input \
+             frequency {frequency:e} Hz crosses DC at sideband k = {k} \
+             (f_in + k*f0 = 0 within relative tolerance 1e-9, f0 = {f0:e} Hz, \
+             harmonics = {harmonics_value})"
+        ));
+    }
+    Ok(Some((
+        period_text.to_string(),
+        harmonics_value.to_string(),
+        input_sources,
+        start_text.to_string(),
+        stop_text.to_string(),
+        points_value.to_string(),
+    )))
+}
+
+/// All stored PSS/HB/DC/Tran/AC/Noise/PAC/PXF measure selections of a saved experiment spec,
 /// with their mutual exclusions, in the store validator's ordering:
 /// the driven pair is synthesized (pairing and values) first, then a
 /// valid driven pair together with any autonomous key is refused by
@@ -9346,13 +10277,22 @@ fn experiment_setup_pac_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPa
 /// the DC analog, then the Tran analog, then the AC analog, then
 /// the Noise analog), then the PAC quintet is synthesized
 /// (grouping, values, progression; `--pac-input-source` only for
-/// a present non-empty stored source). Absent every pair/quad/flag is
-/// `(None, None, None, None, None, None, None, None)` (no flags, the legacy
+/// a present non-empty stored source), then any PXF key together
+/// with any prior pair/quad/flag/quintet is refused by name with
+/// the validator's PXF mutual-exclusion wording (the driven
+/// wording first, then the autonomous analog, then the HB analog,
+/// then the DC analog, then the Tran analog, then the AC analog,
+/// then the Noise analog, then the PAC analog), then the PXF
+/// sextet is synthesized (grouping, values including the
+/// source-list blank/count/duplicate rules, progression, and the
+/// mirrored DC-crossing rejection; one `--pxf-input-source` flag
+/// per stored array element, in order). Absent every pair/quad/flag/sextet is
+/// `(None, None, None, None, None, None, None, None, None)` (no flags, the legacy
 /// operating-point measure). The store validator applies
 /// the same named refusals at save and at open on every kind, so
 /// this is the same refusal if a spec ever reaches synthesis
 /// unvalidated.
-/// The driven, autonomous, HB, DC, Tran, AC, Noise, and PAC stored selections
+/// The driven, autonomous, HB, DC, Tran, AC, Noise, PAC, and PXF stored selections
 /// of a saved spec, in synthesis order (see
 /// [`experiment_setup_pss_args`]).
 type ExperimentSetupMeasurePair = (
@@ -9364,6 +10304,7 @@ type ExperimentSetupMeasurePair = (
     Option<String>,
     Option<String>,
     Option<ExperimentSetupPacArg>,
+    Option<ExperimentSetupPxfArg>,
 );
 
 /// The PAC synthesis selection of a saved spec, in synthesis
@@ -9371,6 +10312,12 @@ type ExperimentSetupMeasurePair = (
 /// canonical harmonics text, optional non-empty input-source
 /// text, start/stop texts, canonical points text.
 type ExperimentSetupPacArg = (String, String, Option<String>, String, String, String);
+
+/// The PXF synthesis selection of a saved spec, in synthesis
+/// order (see [`experiment_setup_pxf_arg`]): period text,
+/// canonical harmonics text, the stored input-source texts in
+/// stored order, start/stop texts, canonical points text.
+type ExperimentSetupPxfArg = (String, String, Vec<String>, String, String, String);
 
 fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasurePair, String> {
     let driven = experiment_setup_pss_arg(spec)?;
@@ -9566,7 +10513,67 @@ fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasureP
         }
     }
     let pac = experiment_setup_pac_arg(spec)?;
-    Ok((driven, autonomous, hb, dc, tran, ac, noise, pac))
+    if spec.get("pxfPeriod").is_some()
+        || spec.get("pxfHarmonics").is_some()
+        || spec.get("pxfInputSources").is_some()
+        || spec.get("pxfStartFrequency").is_some()
+        || spec.get("pxfStopFrequency").is_some()
+        || spec.get("pxfPoints").is_some()
+    {
+        const PXF_KEYS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+                                pxfStopFrequency/pxfPoints";
+        if driven.is_some() {
+            return Err(format!(
+                "'pssPeriod'/'pxfPeriod' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and {PXF_KEYS} must not be given together"
+            ));
+        }
+        if autonomous.is_some() {
+            return Err(format!(
+                "'pssAutoPeriod'/'pxfPeriod' are mutually exclusive; \
+                 pssAutoPeriod/pssAutoTimeStep and {PXF_KEYS} must not be given together"
+            ));
+        }
+        if hb.is_some() {
+            return Err(format!(
+                "'hbPeriod'/'pxfPeriod' are mutually exclusive; \
+                 hbPeriod/hbHarmonics and {PXF_KEYS} must not be given together"
+            ));
+        }
+        if dc.is_some() {
+            return Err(format!(
+                "'dcSource'/'pxfPeriod' are mutually exclusive; \
+                 dcSource/dcStart/dcStop/dcStep and {PXF_KEYS} must not be given together"
+            ));
+        }
+        if tran.is_some() {
+            return Err(format!(
+                "'tranStop'/'pxfPeriod' are mutually exclusive; \
+                 tranStop/tranStep and {PXF_KEYS} must not be given together"
+            ));
+        }
+        if ac.is_some() {
+            return Err(format!(
+                "'acFreq'/'pxfPeriod' are mutually exclusive; \
+                 acFreq and {PXF_KEYS} must not be given together"
+            ));
+        }
+        if noise.is_some() {
+            return Err(format!(
+                "'noiseFreq'/'pxfPeriod' are mutually exclusive; \
+                 noiseFreq and {PXF_KEYS} must not be given together"
+            ));
+        }
+        if pac.is_some() {
+            return Err(format!(
+                "'pacPeriod'/'pxfPeriod' are mutually exclusive; \
+                 pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+                 pacPoints/pacInputSource and {PXF_KEYS} must not be given together"
+            ));
+        }
+    }
+    let pxf = experiment_setup_pxf_arg(spec)?;
+    Ok((driven, autonomous, hb, dc, tran, ac, noise, pac, pxf))
 }
 
 fn experiment_setup_argv(
@@ -9662,8 +10669,17 @@ fn experiment_setup_argv(
             // texts; the canonical harmonics integer for HB) only
             // when the spec carries the pair/quad/flag, after the
             // preceding synthesis positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise, pss_pac) =
-                experiment_setup_pss_args(spec).map_err(invalid)?;
+            let (
+                pss_driven,
+                pss_autonomous,
+                pss_hb,
+                pss_dc,
+                pss_tran,
+                pss_ac,
+                pss_noise,
+                pss_pac,
+                pss_pxf,
+            ) = experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
@@ -9703,6 +10719,18 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
                 experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
                 experiment_push_arg(&mut argv, "--pac-points", pac_points);
+            }
+            if let Some((pxf_period, pxf_harmonics, pxf_sources, pxf_start, pxf_stop, pxf_points)) =
+                pss_pxf
+            {
+                experiment_push_arg(&mut argv, "--pxf-period", pxf_period);
+                experiment_push_arg(&mut argv, "--pxf-harmonics", pxf_harmonics);
+                for pxf_source in pxf_sources {
+                    experiment_push_arg(&mut argv, "--pxf-input-source", pxf_source);
+                }
+                experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
+                experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
+                experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -9752,8 +10780,17 @@ fn experiment_setup_argv(
             // texts; the canonical harmonics integer for HB) only
             // when the spec carries the pair/quad/flag, after the
             // preceding synthesis positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise, pss_pac) =
-                experiment_setup_pss_args(spec).map_err(invalid)?;
+            let (
+                pss_driven,
+                pss_autonomous,
+                pss_hb,
+                pss_dc,
+                pss_tran,
+                pss_ac,
+                pss_noise,
+                pss_pac,
+                pss_pxf,
+            ) = experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
@@ -9793,6 +10830,18 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
                 experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
                 experiment_push_arg(&mut argv, "--pac-points", pac_points);
+            }
+            if let Some((pxf_period, pxf_harmonics, pxf_sources, pxf_start, pxf_stop, pxf_points)) =
+                pss_pxf
+            {
+                experiment_push_arg(&mut argv, "--pxf-period", pxf_period);
+                experiment_push_arg(&mut argv, "--pxf-harmonics", pxf_harmonics);
+                for pxf_source in pxf_sources {
+                    experiment_push_arg(&mut argv, "--pxf-input-source", pxf_source);
+                }
+                experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
+                experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
+                experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -9890,8 +10939,17 @@ fn experiment_setup_argv(
             // texts; the canonical harmonics integer for HB) only
             // when the spec carries the pair/quad/flag, after the
             // preceding synthesis positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise, pss_pac) =
-                experiment_setup_pss_args(spec).map_err(invalid)?;
+            let (
+                pss_driven,
+                pss_autonomous,
+                pss_hb,
+                pss_dc,
+                pss_tran,
+                pss_ac,
+                pss_noise,
+                pss_pac,
+                pss_pxf,
+            ) = experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
@@ -9931,6 +10989,18 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
                 experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
                 experiment_push_arg(&mut argv, "--pac-points", pac_points);
+            }
+            if let Some((pxf_period, pxf_harmonics, pxf_sources, pxf_start, pxf_stop, pxf_points)) =
+                pss_pxf
+            {
+                experiment_push_arg(&mut argv, "--pxf-period", pxf_period);
+                experiment_push_arg(&mut argv, "--pxf-harmonics", pxf_harmonics);
+                for pxf_source in pxf_sources {
+                    experiment_push_arg(&mut argv, "--pxf-input-source", pxf_source);
+                }
+                experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
+                experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
+                experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -9984,8 +11054,17 @@ fn experiment_setup_argv(
             // texts; the canonical harmonics integer for HB) only
             // when the spec carries the pair/quad/flag, after the
             // preceding synthesis positions and before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb, pss_dc, pss_tran, pss_ac, pss_noise, pss_pac) =
-                experiment_setup_pss_args(spec).map_err(invalid)?;
+            let (
+                pss_driven,
+                pss_autonomous,
+                pss_hb,
+                pss_dc,
+                pss_tran,
+                pss_ac,
+                pss_noise,
+                pss_pac,
+                pss_pxf,
+            ) = experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
                 experiment_push_arg(&mut argv, "--pss-time-step", time_step);
@@ -10025,6 +11104,18 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pac-start-frequency", pac_start);
                 experiment_push_arg(&mut argv, "--pac-stop-frequency", pac_stop);
                 experiment_push_arg(&mut argv, "--pac-points", pac_points);
+            }
+            if let Some((pxf_period, pxf_harmonics, pxf_sources, pxf_start, pxf_stop, pxf_points)) =
+                pss_pxf
+            {
+                experiment_push_arg(&mut argv, "--pxf-period", pxf_period);
+                experiment_push_arg(&mut argv, "--pxf-harmonics", pxf_harmonics);
+                for pxf_source in pxf_sources {
+                    experiment_push_arg(&mut argv, "--pxf-input-source", pxf_source);
+                }
+                experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
+                experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
+                experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -11519,7 +12610,16 @@ fn resolve_supply_source(
 /// unknown-source refusal -- except the empty name, which stays
 /// empty for the core's first-independent-source default; the
 /// descriptor and stored `pacInputSource` keep the caller's typed
-/// name exactly as given.
+/// name exactly as given. The PXF sibling resolution (shared fn,
+/// factored here rather than a second copy): each typed PXF input
+/// source resolves exactly as the DC source does -- instance or
+/// flattened name to the bound name, unmatched verbatim to the
+/// core's unknown-source refusal -- in argv order, with the list
+/// order and any duplicates preserved through resolution (a
+/// duplicate that only appears once spellings resolve to one
+/// bound name passes to the core, which refuses it by name at run
+/// time); the descriptor and stored `pxfInputSources` keep the
+/// caller's typed names exactly as given.
 fn bound_experiment_dc_analysis(
     analysis: &icstudio_spice::Analysis,
     top_circuit: &icstudio_netlist::Circuit,
@@ -11561,6 +12661,39 @@ fn bound_experiment_dc_analysis(
             stop_frequency: *stop_frequency,
             points: *points,
         }),
+        icstudio_spice::Analysis::Pxf {
+            period,
+            harmonics,
+            input_sources,
+            start_frequency,
+            stop_frequency,
+            points,
+        } => {
+            // The DC/PAC precedent, siblinged onto PXF: each typed
+            // instance name or flattened bound name resolves to the
+            // flattened bound name, in order, duplicates preserved;
+            // an unmatched name passes verbatim to the core's
+            // unknown-source refusal. (PXF entries are non-blank by
+            // parse/synthesis; an empty entry, unreachable through
+            // those surfaces, stays empty for the core's blank-entry
+            // refusal.)
+            let mut resolved = Vec::with_capacity(input_sources.len());
+            for source in input_sources {
+                resolved.push(if source.is_empty() {
+                    String::new()
+                } else {
+                    resolve_supply_source(top_circuit, source)?
+                });
+            }
+            Ok(icstudio_spice::Analysis::Pxf {
+                period: *period,
+                harmonics: *harmonics,
+                input_sources: resolved,
+                start_frequency: *start_frequency,
+                stop_frequency: *stop_frequency,
+                points: *points,
+            })
+        }
         other => Ok(other.clone()),
     }
 }
@@ -19004,11 +20137,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -20618,6 +21751,82 @@ mod tests {
             .unwrap()
             .with_instance(
                 Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "IPROBE",
+                    DeviceKind::CurrentSource,
+                    nets(&["out", "0"]),
+                    "0",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &rc).expect("save schematic");
+        directory
+    }
+
+    /// A two-probe RC project for the PXF experiment tests (the
+    /// `simulate --analysis pxf` two-probe RC fixture shape with a
+    /// sweepable series resistor): a 1 kHz sine LO `V1` at `in`, a
+    /// zero-DC voltage probe `VPROBE` from `in` to `in2`, the
+    /// declared `rval` resistor `R1` from `in2` to `out`, a 1 uF
+    /// capacitor `C1` at `out`, and a zero-DC current probe
+    /// `IPROBE` at `out`. Both probes are independent sources in
+    /// every run, so a PXF run naming both linearizes about the
+    /// identical circuit whichever probe is first -- exactly what
+    /// the first-probe measure definition distinguishes.
+    fn pxf_experiment_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-pxf-experiment-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "pxf-experiment-demo",
+            icstudio_project::ObjectId::new(0x9999_aaaa_bbbb_cccc, 0xdddd_eeee_ffff_0010),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rc = Schematic::new("rpxf")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "VPROBE",
+                    DeviceKind::VoltageSource,
+                    nets(&["in", "in2"]),
+                    "0",
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in2", "out"]), "rval")
                     .unwrap(),
             )
             .unwrap()
@@ -25332,6 +26541,56 @@ mod tests {
         let g = 1.0 / r_ohms;
         let b = w * 1.0e-6;
         g / (r_ohms * r_ohms * (g * g + b * b).powf(1.5))
+    }
+
+    /// First-probe (`VPROBE`) `k = 0` magnitude at `out` of the
+    /// [`pxf_experiment_project`] fixture at the first input
+    /// frequency (1200 Hz) with series resistance `r_ohms`: the
+    /// unit-phasor voltage probe holds `in2` at 1 V small-signal
+    /// (`in` is AC ground through the ideal LO source), so the
+    /// response is the RC divider `Z_C / (R + Z_C)` -- the same
+    /// closed form as [`pac_k0_analytic`].
+    fn pxf_first_vprobe_analytic(r_ohms: f64) -> f64 {
+        pac_k0_analytic(r_ohms)
+    }
+
+    /// d(first-probe (`VPROBE`) `k = 0` magnitude)/dR of
+    /// [`pxf_first_vprobe_analytic`] at `r_ohms`: with
+    /// `x = w R C`, `|H| = (1 + x^2)^(-1/2)` and
+    /// `d|H|/dR = -x * wC * (1 + x^2)^(-3/2)` -- negative: a larger
+    /// series resistance drops more of the probe phasor across R1.
+    fn pxf_first_vprobe_gradient_analytic(r_ohms: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * PAC_FIRST_FREQUENCY;
+        let x = w * r_ohms * 1.0e-6;
+        -x * w * 1.0e-6 / (1.0 + x * x).powf(1.5)
+    }
+
+    /// The expected PXF-extended history descriptor for a descriptor
+    /// and the PXF fragment text (built the documented way --
+    /// append last, after the PAC quintet's position; the fragment
+    /// carries its own leading comma), rather than through the
+    /// production helper.
+    fn extended_pxf_descriptor(descriptor: &str, fragment: &str) -> String {
+        format!(
+            "{}{}}}",
+            descriptor.strip_suffix('}').expect("descriptor object"),
+            fragment
+        )
+    }
+
+    /// The PXF fragment of the standard test sextet (period 1e-3,
+    /// harmonics 2, 1200..1800 Hz, 2 points) for the given typed
+    /// input sources, array spelling with no spaces.
+    fn pxf_fragment(sources: &[&str]) -> String {
+        let list = sources
+            .iter()
+            .map(|source| format!("\"{source}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            ",\"pxfPeriod\":0.001,\"pxfHarmonics\":2,\"pxfInputSources\":[{list}],\
+             \"pxfStartFrequency\":1200,\"pxfStopFrequency\":1800,\"pxfPoints\":2"
+        )
     }
 
     /// Output-referred noise density at `out` of the
@@ -39693,6 +40952,1519 @@ mod tests {
         }
         // Only the three successful runs recorded history.
         assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_pxf_measures_first_probe_k0_first_frequency_and_persists() {
+        let root = pxf_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pxf_flags = [
+            "--pxf-period",
+            "1e-3",
+            "--pxf-harmonics",
+            "2",
+            "--pxf-input-source",
+            "VPROBE",
+            "--pxf-input-source",
+            "IPROBE",
+            "--pxf-start-frequency",
+            "1200",
+            "--pxf-stop-frequency",
+            "1800",
+            "--pxf-points",
+            "2",
+        ];
+
+        // The measure is the FIRST probe's (`VPROBE`, first in list
+        // order) `k = 0` magnitude at the FIRST input frequency
+        // (1200 Hz) at each corner -- not the operating point (the
+        // sine LO source's OP value at `out` is 0), not the second
+        // probe's column (`IPROBE` current analytic), and not the
+        // magnitude at any later swept point. The 1% relative band
+        // sits far above the combined error terms (a direct solve
+        // of this linear circuit's `k = 0` block, the ~1e-12 S
+        // GMIN shunt, and the printed-number rounding).
+        let base = experiment_corners_args(&path, "rpxf", "rval", "1k,2k,3k", "out");
+        let mut pxf_args = base.clone();
+        pxf_args.extend(pxf_flags.iter().copied());
+        let (status, pxf_out, err) = run_capture(&pxf_args);
+        assert_eq!(status, 0, "{err}");
+        let pxf_parsed = summary(&pxf_out);
+        assert_eq!(
+            pxf_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pxf_out}"
+        );
+        for key in ["pxfPeriod", "pxf_period", "pxfFrequency"] {
+            assert!(
+                pxf_parsed.get(key).is_none(),
+                "corners output gained '{key}': {pxf_out}"
+            );
+        }
+        let pxf_values = corners_values(&pxf_out);
+        for (actual, r_ohms) in pxf_values.iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = pxf_first_vprobe_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.01 * expected,
+                "rval={r_ohms}: pxf first-probe k0 {actual} vs analytic {expected} (1% band)"
+            );
+            assert!(
+                *actual > 1e-3,
+                "pxf k0 {actual} must differ from the 0 V operating point"
+            );
+            let second_probe = pac_k0_probe_analytic(r_ohms);
+            assert!(
+                (actual - second_probe).abs() > 0.5 * second_probe,
+                "rval={r_ohms}: pxf {actual} must be the first probe, not the \
+                 second probe's {second_probe}"
+            );
+        }
+
+        // Persisted PXF corners store `pxf` runs with distinct ids.
+        let mut persist_args = pxf_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&persist_out), pxf_values);
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{persist_out}");
+        let mut run_ids = Vec::new();
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rpxf-pxf-"), "{run_id}");
+            run_ids.push(run_id.to_string());
+        }
+        let distinct: std::collections::BTreeSet<&str> =
+            run_ids.iter().map(String::as_str).collect();
+        assert_eq!(distinct.len(), 3, "{run_ids:?}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_ids[0]))
+                .expect("persisted pxf manifest");
+        assert_eq!(stored.manifest().analysis, "pxf");
+
+        // An unknown measure node under PXF fails per-corner
+        // exactly as under OP/AC/Noise/PAC: structured errors
+        // naming the node through the pxf helper.
+        let mut missing_args =
+            experiment_corners_args(&path, "rpxf", "rval", "1k,2k,3k", "missing-node");
+        missing_args.extend(pxf_flags.iter().copied());
+        let (status, missing_out, err) = run_capture(&missing_args);
+        assert_eq!(status, 0, "{err}");
+        let missing_parsed = summary(&missing_out);
+        assert_eq!(
+            missing_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(3),
+            "{missing_out}"
+        );
+        assert_eq!(
+            missing_parsed.get("summary"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        for corner in missing_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(error.contains("missing-node"), "{error}");
+            assert!(error.contains("PXF sweep traces"), "{error}");
+        }
+
+        // History descriptors: OP is legacy byte-for-byte; every
+        // PXF run (plain, persisted, all-failed) appends the
+        // sextet fragment last, with the typed array spelling.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpxf", "rval", &values, "out");
+        let pxf_desc = extended_pxf_descriptor(&legacy, &pxf_fragment(&["VPROBE", "IPROBE"]));
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), None),
+            legacy
+        );
+        assert_eq!(
+            append_pss_to_history_descriptor(
+                legacy.clone(),
+                Some(ExperimentPssMeasure::Pxf {
+                    period: 1e-3,
+                    harmonics: 2,
+                    input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+                    start: 1200.0,
+                    stop: 1800.0,
+                    points: 2,
+                }),
+            ),
+            pxf_desc
+        );
+        let missing_legacy =
+            experiment_history_corners_descriptor("rpxf", "rval", &values, "missing-node");
+        let missing_pxf_desc =
+            extended_pxf_descriptor(&missing_legacy, &pxf_fragment(&["VPROBE", "IPROBE"]));
+        assert_history_hashes(&root, &[pxf_desc.clone(), pxf_desc, missing_pxf_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_and_yield_pxf_measure_first_probe_magnitudes() {
+        let root = pxf_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pxf_flags = [
+            "--pxf-period",
+            "1e-3",
+            "--pxf-harmonics",
+            "2",
+            "--pxf-input-source",
+            "VPROBE",
+            "--pxf-input-source",
+            "IPROBE",
+            "--pxf-start-frequency",
+            "1200",
+            "--pxf-stop-frequency",
+            "1800",
+            "--pxf-points",
+            "2",
+        ];
+
+        // Montecarlo: PXF samples measure the analytic first-probe
+        // `k = 0` magnitude at each draw.
+        let mc_base = experiment_montecarlo_args(
+            &path,
+            "rpxf",
+            "out",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+        );
+        let mut pxf_args = mc_base.clone();
+        pxf_args.extend(pxf_flags.iter().copied());
+        let (status, pxf_out, err) = run_capture(&pxf_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&pxf_out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pxf_out}"
+        );
+        for sample in parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("pxf samples array")
+            .iter()
+        {
+            assert_eq!(
+                sample.get("error"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let drawn = sample
+                .get("parameters")
+                .and_then(|parameters| parameters.get("rval"))
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("pxf value");
+            let expected = pxf_first_vprobe_analytic(drawn);
+            assert!(
+                (value - expected).abs() <= 0.01 * expected,
+                "drawn rval {drawn}: pxf {value} vs analytic {expected} (1% band)"
+            );
+        }
+        let mc_legacy = experiment_history_montecarlo_descriptor(
+            "rpxf",
+            "out",
+            42,
+            3,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+        );
+        let mc_pxf_desc = extended_pxf_descriptor(&mc_legacy, &pxf_fragment(&["VPROBE", "IPROBE"]));
+
+        // Yield: the spec brackets every analytic first-probe
+        // magnitude for rval in [1000, 3000] with a 2% margin (the
+        // divider magnitude is monotonic decreasing in rval, so
+        // the bracket is [pxf(3000), pxf(1000)] widened by 2%).
+        let spec_low = pxf_first_vprobe_analytic(3000.0) * 0.98;
+        let spec_high = pxf_first_vprobe_analytic(1000.0) * 1.02;
+        let spec_text = format!("{spec_low}:{spec_high}");
+        let direct = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 4,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        }
+        .samples();
+        for draw in &direct {
+            let magnitude = pxf_first_vprobe_analytic(draw["rval"]);
+            assert!(
+                magnitude > spec_low && magnitude < spec_high,
+                "analytic pxf {magnitude} at rval {} is within the spec margin",
+                draw["rval"]
+            );
+        }
+        let yield_base = experiment_yield_args(
+            &path,
+            "rpxf",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            &spec_text,
+        );
+        let mut yield_pxf_args = yield_base.clone();
+        yield_pxf_args.extend(pxf_flags.iter().copied());
+        let (status, yield_out, err) = run_capture(&yield_pxf_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&yield_out);
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(4),
+            "{yield_out}"
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{yield_out}"
+        );
+        let yield_fraction = parsed
+            .get("yield")
+            .and_then(|value| value.as_f64())
+            .expect("yield fraction");
+        assert!((yield_fraction - 1.0).abs() < 1e-12, "{yield_out}");
+
+        let yield_legacy = experiment_history_yield_descriptor(
+            "rpxf",
+            "out",
+            42,
+            4,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+            spec_low,
+            spec_high,
+        );
+        let yield_pxf_desc =
+            extended_pxf_descriptor(&yield_legacy, &pxf_fragment(&["VPROBE", "IPROBE"]));
+        assert_history_hashes(&root, &[mc_pxf_desc, yield_pxf_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_and_sensitivity_pxf_use_the_first_probe_landscape() {
+        let root = pxf_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pxf_flags = [
+            "--pxf-period",
+            "1e-3",
+            "--pxf-harmonics",
+            "2",
+            "--pxf-input-source",
+            "VPROBE",
+            "--pxf-input-source",
+            "IPROBE",
+            "--pxf-start-frequency",
+            "1200",
+            "--pxf-stop-frequency",
+            "1800",
+            "--pxf-points",
+            "2",
+        ];
+        let band_abs = 0.01 * pxf_first_vprobe_analytic(1000.0);
+
+        // Optimize (honest assertion): target the analytic
+        // first-probe magnitude at rval = 2000 -- an interior
+        // optimum -- capped at 25 iterations. The claim that can
+        // honestly be made is narrower: the PXF objective is
+        // finite and its initial value matches the analytic
+        // squared gap at the start, and the best point stays in
+        // bounds. The sensitivity half below proves the landscape
+        // direction (negative analytic gradient).
+        let target_value = pxf_first_vprobe_analytic(2000.0);
+        let target_text = format!("{target_value}");
+        let mut optimize_extra = vec!["--max-iterations", "25"];
+        optimize_extra.extend(pxf_flags.iter().copied());
+        let args = experiment_optimize_args(
+            &path,
+            "rpxf",
+            "out",
+            &target_text,
+            &["rval=500:3000:1000"],
+            &optimize_extra,
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("finite pxf objective (never null on a successful measure)");
+        assert!(objective.is_finite(), "{out}");
+        let best = parsed
+            .get("parameters")
+            .and_then(|parameters| parameters.get("rval"))
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        assert!(
+            (500.0..=3000.0).contains(&best),
+            "best rval {best} outside its bounds: {out}"
+        );
+        let history = parsed
+            .get("history")
+            .and_then(|value| value.as_array())
+            .expect("history array");
+        let initial_objective = history[0].as_f64().expect("initial objective");
+        assert!(
+            objective <= initial_objective,
+            "objective {objective} must not exceed its initial {initial_objective}: {out}"
+        );
+        let analytic_initial_gap = (pxf_first_vprobe_analytic(1000.0) - target_value).abs();
+        assert!(
+            (initial_objective.sqrt() - analytic_initial_gap).abs() < band_abs,
+            "initial objective {initial_objective} vs analytic gap {analytic_initial_gap}: {out}"
+        );
+
+        // Sensitivity: gradient of the first-probe (`VPROBE`)
+        // magnitude at rval = 1000. Step scale 1000 gives
+        // h ~= 1 ohm; the analytic gradient is negative -- the
+        // divider magnitude falls as rval grows. The asserted 10%
+        // band sits far above the central-difference truncation
+        // at delta = 1 ohm.
+        let mut sensitivity_extra = vec!["--step-scale", "1000"];
+        sensitivity_extra.extend(pxf_flags.iter().copied());
+        let sens_args =
+            experiment_sensitivity_args(&path, "rpxf", "out", &["rval"], &sensitivity_extra);
+        let (status, sens_out, err) = run_capture(&sens_args);
+        assert_eq!(status, 0, "{err} (out: {sens_out})");
+        let parsed = summary(&sens_out);
+        let nominal = parsed
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("pxf nominal");
+        let expected_nominal = pxf_first_vprobe_analytic(1000.0);
+        assert!(
+            (nominal - expected_nominal).abs() <= band_abs,
+            "pxf nominal {nominal} vs analytic {expected_nominal} (band {band_abs}): {sens_out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("pxf sensitivities");
+        assert_eq!(entries.len(), 1, "{sens_out}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.get("parameter").and_then(|value| value.as_str()),
+            Some("rval")
+        );
+        let gradient = entry
+            .get("gradient")
+            .and_then(|value| value.as_f64())
+            .expect("pxf gradient");
+        let expected_gradient = pxf_first_vprobe_gradient_analytic(1000.0);
+        assert!(
+            gradient.is_finite() && gradient < 0.0,
+            "gradient {gradient} vs analytic {expected_gradient} (negative expected)"
+        );
+        assert!(
+            (gradient - expected_gradient).abs() <= 0.10 * expected_gradient.abs(),
+            "pxf gradient {gradient} vs analytic {expected_gradient}"
+        );
+        let value = entry
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("pxf relative sensitivity");
+        let expected_value = expected_gradient * 1000.0 / expected_nominal;
+        assert!(
+            (value - expected_value).abs() <= 0.10 * expected_value.abs(),
+            "relative sensitivity {value} vs analytic {expected_value}"
+        );
+        assert_eq!(
+            entry.get("nonFinite"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false)),
+            "{sens_out}"
+        );
+
+        let nominal_parameters = std::collections::BTreeMap::from([("rval".to_string(), 1000.0)]);
+        let sens_legacy =
+            experiment_history_sensitivity_descriptor("rpxf", "out", &nominal_parameters, 1000.0);
+        let sens_pxf_desc =
+            extended_pxf_descriptor(&sens_legacy, &pxf_fragment(&["VPROBE", "IPROBE"]));
+        let opt_legacy = experiment_history_optimize_descriptor(
+            "rpxf",
+            "out",
+            target_value,
+            &["rval=500:3000:1000".to_string()],
+            25,
+            icstudio_experiment::OptimizeOptions::default().tolerance,
+        );
+        let opt_pxf_desc =
+            extended_pxf_descriptor(&opt_legacy, &pxf_fragment(&["VPROBE", "IPROBE"]));
+        assert_history_hashes(&root, &[opt_pxf_desc, sens_pxf_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_pxf_precedence_and_rejections_before_any_run() {
+        let root = pxf_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rpxf", "rval", "1k,2k", "out");
+        let pxf = [
+            "--pxf-period",
+            "1e-3",
+            "--pxf-harmonics",
+            "2",
+            "--pxf-input-source",
+            "VPROBE",
+            "--pxf-input-source",
+            "IPROBE",
+            "--pxf-start-frequency",
+            "1200",
+            "--pxf-stop-frequency",
+            "1800",
+            "--pxf-points",
+            "2",
+        ];
+        let pxf_list = "--pxf-period/--pxf-harmonics/--pxf-input-source/\
+                        --pxf-start-frequency/--pxf-stop-frequency/--pxf-points";
+        let driven_mutual = "experiment corners \
+                             --pss-period/--pxf-period are mutually exclusive";
+        let auto_mutual = "experiment corners \
+                           --pss-auto-period/--pxf-period are mutually exclusive";
+        let hb_mutual = "experiment corners \
+                         --hb-period/--pxf-period are mutually exclusive";
+        let dc_mutual = "experiment corners \
+                         --dc-source/--pxf-period are mutually exclusive";
+        let tran_mutual = "experiment corners \
+                           --tran-stop/--pxf-period are mutually exclusive";
+        let ac_mutual = "experiment corners \
+                         --ac-freq/--pxf-period are mutually exclusive";
+        let noise_mutual = "experiment corners \
+                            --noise-freq/--pxf-period are mutually exclusive";
+        let pac_mutual = "experiment corners \
+                          --pac-period/--pxf-period are mutually exclusive";
+
+        // The direct-arm order extends through the PAC stage:
+        // PXF mutual (peeked, pxf-any incl. any input-source
+        // occurrence), PXF grouping, PXF values (period,
+        // harmonics, input sources, start, stop, points,
+        // progression, DC-crossing). Each row pins the winning
+        // error and, where it distinguishes the order, the losing
+        // error that must not appear.
+        let mut rows: Vec<(String, Vec<&str>, &str, &str)> = vec![
+            (
+                "(a) pxf + driven PSS, both valid: driven/pxf mutual exclusion".into(),
+                vec!["--pss-period", "1e-3", "--pss-time-step", "5e-6"],
+                driven_mutual,
+                "requires a number",
+            ),
+            (
+                "(b) pxf + autonomous PSS, both valid: auto/pxf mutual exclusion".into(),
+                vec!["--pss-auto-period", "1e-3", "--pss-auto-time-step", "5e-6"],
+                auto_mutual,
+                "requires a number",
+            ),
+            (
+                "(c) pxf + HB, both valid: HB/pxf mutual exclusion".into(),
+                vec!["--hb-period", "1e-3", "--hb-harmonics", "5"],
+                hb_mutual,
+                "requires a number",
+            ),
+            (
+                "(d) pxf + DC quad, both valid: DC/pxf mutual exclusion".into(),
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                ],
+                dc_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pxf + Tran pair, both valid: Tran/pxf mutual exclusion".into(),
+                vec!["--tran-stop", "0.003", "--tran-step", "0.000005"],
+                tran_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pxf + AC flag, both valid: AC/pxf mutual exclusion".into(),
+                vec!["--ac-freq", "1000"],
+                ac_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pxf + Noise flag, both valid: Noise/pxf mutual exclusion".into(),
+                vec!["--noise-freq", "1000"],
+                noise_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pxf + PAC quintet, both valid: PAC/pxf mutual exclusion".into(),
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "2",
+                ],
+                pac_mutual,
+                "requires a number",
+            ),
+            (
+                "(f) driven-invalid beats the pxf mutual exclusion".into(),
+                vec!["--pss-period", "0", "--pss-time-step", "5e-6"],
+                "--pss-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) hb-invalid beats the pxf mutual exclusion".into(),
+                vec!["--hb-period", "0", "--hb-harmonics", "5"],
+                "--hb-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) noise-invalid beats the pxf mutual exclusion".into(),
+                vec!["--noise-freq", "0"],
+                "--noise-freq must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) pac-invalid beats the pxf mutual exclusion".into(),
+                vec![
+                    "--pac-period",
+                    "0",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "2",
+                ],
+                "--pac-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) driven/pxf mutual beats a pxf missing value (peeked)".into(),
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--pxf-period",
+                ],
+                driven_mutual,
+                "requires a value",
+            ),
+        ];
+        for prior in rows.drain(..) {
+            let (label, prior_flags, needle, forbidden) = prior;
+            let mut args = base.clone();
+            args.extend(prior_flags.iter().copied());
+            if !label.contains("missing value") {
+                args.extend(pxf.iter().copied());
+            }
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}: {out}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(!err.contains(forbidden), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+            if label.starts_with("(a)") {
+                assert!(
+                    err.contains(&format!("{pxf_list} must not be given together")),
+                    "{label}: {err}"
+                );
+            }
+            if label.starts_with("(e) pxf + PAC") {
+                assert!(
+                    err.contains("--pac-points/--pac-input-source and"),
+                    "{label}: {err}"
+                );
+            }
+        }
+
+        // A lone `--pxf-input-source` counts as pxf presence for
+        // the mutual exclusion (a valid driven pair beats it).
+        let mut args = base.clone();
+        args.extend([
+            "--pss-period",
+            "1e-3",
+            "--pss-time-step",
+            "5e-6",
+            "--pxf-input-source",
+            "VPROBE",
+        ]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1, "pxf source alone + driven");
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains(driven_mutual), "{err}");
+        assert!(
+            !err.contains("--pxf-period, --pxf-harmonics, --pxf-input-source,"),
+            "{err}"
+        );
+
+        // Grouping: each missing-one-of-six is named (first
+        // present / first missing in validator key order); the
+        // omitted-sources row is the zero-sources refusal, naming
+        // `--pxf-input-source` as the first missing flag.
+        let grouping_tail = "--pxf-period, --pxf-harmonics, --pxf-input-source, \
+                             --pxf-start-frequency, --pxf-stop-frequency and \
+                             --pxf-points must be given together";
+        let grouping_rows: Vec<(Vec<&str>, &str)> = vec![
+            (
+                vec![
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                "--pxf-harmonics requires --pxf-period",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                "--pxf-period requires --pxf-harmonics",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                "--pxf-period requires --pxf-input-source",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                "--pxf-period requires --pxf-start-frequency",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-points",
+                    "2",
+                ],
+                "--pxf-period requires --pxf-stop-frequency",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                ],
+                "--pxf-period requires --pxf-points",
+            ),
+        ];
+        for (flags, needle) in grouping_rows {
+            let mut args = base.clone();
+            args.extend(flags.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{flags:?}");
+            assert!(out.is_empty(), "{flags:?}: {out}");
+            assert!(err.contains(needle), "{flags:?}: {err}");
+            assert!(err.contains(grouping_tail), "{flags:?}: {err}");
+        }
+
+        // Values in validator order, progression and DC-crossing
+        // last. The source-list rows pin the landed validator's
+        // pure-value mirrors (blank per occurrence, count 1..=8,
+        // verbatim duplicates) at parse time.
+        let value_rows: Vec<(Vec<&str>, &str)> = vec![
+            (
+                vec![
+                    "--pxf-period",
+                    "0",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                "--pxf-period must be finite and positive (seconds), found '0'",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "11",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                "--pxf-harmonics requires an integer between 1 and 10, found '11'",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-input-source",
+                    "",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                "requires a non-empty --pxf-input-source value",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "   ",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                "requires a non-empty --pxf-input-source value",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-input-source",
+                    "S1",
+                    "--pxf-input-source",
+                    "S2",
+                    "--pxf-input-source",
+                    "S3",
+                    "--pxf-input-source",
+                    "S4",
+                    "--pxf-input-source",
+                    "S5",
+                    "--pxf-input-source",
+                    "S6",
+                    "--pxf-input-source",
+                    "S7",
+                    "--pxf-input-source",
+                    "S8",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                "--pxf-input-source must contain between 1 and 8 entries, found '9'",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                "--pxf-input-source contains duplicate probe 'VPROBE' at indices 0 and 1",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "0",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                "--pxf-start-frequency must be finite and positive (seconds), found '0'",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "65",
+                ],
+                "--pxf-points requires an integer between 1 and 64, found '65'",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1800",
+                    "--pxf-stop-frequency",
+                    "1200",
+                    "--pxf-points",
+                    "2",
+                ],
+                "--pxf-stop-frequency must be greater than or equal to \
+                 --pxf-start-frequency, found --pxf-start-frequency '1800' and \
+                 --pxf-stop-frequency '1200'",
+            ),
+            (
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                ],
+                "--pxf-points requires a value",
+            ),
+        ];
+        for (flags, needle) in value_rows {
+            let mut args = base.clone();
+            args.extend(flags.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{flags:?}");
+            assert!(out.is_empty(), "{flags:?}: {out}");
+            assert!(err.contains(needle), "{flags:?}: {err}");
+        }
+
+        // Spot-check another arm through the shared parser.
+        let mut sens_args = experiment_sensitivity_args(&path, "rpxf", "out", &["rval"], &[]);
+        sens_args.extend([
+            "--pac-period",
+            "1e-3",
+            "--pac-harmonics",
+            "2",
+            "--pac-start-frequency",
+            "1200",
+            "--pac-stop-frequency",
+            "1800",
+            "--pac-points",
+            "2",
+        ]);
+        sens_args.extend(pxf.iter().copied());
+        let (status, out, err) = run_capture(&sens_args);
+        assert_eq!(status, 1, "sensitivity spot-check");
+        assert!(out.is_empty(), "sensitivity spot-check: {out}");
+        assert!(
+            err.contains("experiment sensitivity --pac-period/--pxf-period are mutually exclusive"),
+            "sensitivity spot-check: {err}"
+        );
+
+        // The DC-crossing rejection is a pure-value mirror of the
+        // landed validator here (unlike core-only PAC): a first
+        // frequency at the LO frequency crosses DC at k = -1 and
+        // is refused by name at parse time, before any run.
+        let mut crossing_args = experiment_corners_args(&path, "rpxf", "rval", "1k", "out");
+        crossing_args.extend([
+            "--pxf-period",
+            "1e-3",
+            "--pxf-harmonics",
+            "2",
+            "--pxf-input-source",
+            "VPROBE",
+            "--pxf-start-frequency",
+            "1000",
+            "--pxf-stop-frequency",
+            "1000",
+            "--pxf-points",
+            "1",
+            "--persist",
+        ]);
+        let (status, crossing_out, err) = run_capture(&crossing_args);
+        assert_eq!(status, 1, "pxf dc crossing");
+        assert!(crossing_out.is_empty(), "pxf dc crossing: {crossing_out}");
+        assert!(
+            err.contains("--pxf-start-frequency/--pxf-stop-frequency must not cross DC"),
+            "pxf dc crossing: {err}"
+        );
+        assert!(err.contains("crosses DC at sideband k = -1"), "{err}");
+
+        // Nothing was measured, persisted, or recorded on any arm.
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+
+        // A valid lone PXF sextet is accepted and runs.
+        let mut valid_args = experiment_corners_args(&path, "rpxf", "rval", "1k", "out");
+        valid_args.extend(pxf.iter().copied());
+        let (status, valid_out, err) = run_capture(&valid_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&valid_out)
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{valid_out}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_pxf_input_source_resolution_per_evaluation() {
+        let root = pxf_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rpxf", "rval", "1k,2k", "out");
+        let run_with_sources = |sources: &[&'static str], persist: bool| {
+            let mut args: Vec<&str> = base.clone();
+            args.extend(["--pxf-period", "1e-3", "--pxf-harmonics", "2"]);
+            for source in sources {
+                args.push("--pxf-input-source");
+                args.push(*source);
+            }
+            args.extend([
+                "--pxf-start-frequency",
+                "1200",
+                "--pxf-stop-frequency",
+                "1800",
+                "--pxf-points",
+                "2",
+            ]);
+            if persist {
+                args.push("--persist");
+            }
+            run_capture(&args)
+        };
+        let persisted_ids = |out: &str| -> Vec<String> {
+            summary(out)
+                .get("persistedRuns")
+                .and_then(|value| value.as_array())
+                .expect("persistedRuns array")
+                .iter()
+                .map(|run| run.as_str().expect("persisted run id").to_string())
+                .collect()
+        };
+
+        // Typed instance names resolve per evaluation to the
+        // flattened bound names; the first probe (`VPROBE`) drives
+        // the divider analytic.
+        let (status, typed_out, err) = run_with_sources(&["VPROBE", "IPROBE"], true);
+        assert_eq!(status, 0, "{err}");
+        for (actual, r_ohms) in corners_values(&typed_out).iter().zip([1000.0, 2000.0]) {
+            let expected = pxf_first_vprobe_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.01 * expected,
+                "typed rval={r_ohms}: {actual} vs analytic {expected}"
+            );
+        }
+        let typed_ids = persisted_ids(&typed_out);
+        assert!(
+            typed_ids.iter().all(|id| id.starts_with("rpxf-pxf-")),
+            "{typed_ids:?}"
+        );
+        let stored = icstudio_results::ResultStore::open(
+            &root.join(".icstudio/results").join(&typed_ids[0]),
+        )
+        .expect("persisted pxf manifest");
+        assert_eq!(stored.manifest().analysis, "pxf");
+
+        // Flattened spellings resolve to the same bound names: the
+        // run identity folds the resolved names, so the printed
+        // output (values and persisted run ids) is byte-identical
+        // to the typed run's -- while the descriptor (below) keeps
+        // the typed spellings verbatim.
+        let (status, flattened_out, err) = run_with_sources(&["V_VPROBE", "I_IPROBE"], true);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(flattened_out, typed_out);
+        assert_eq!(persisted_ids(&flattened_out), typed_ids);
+
+        // Mixed spellings resolve identically too.
+        let (status, mixed_out, err) = run_with_sources(&["V_VPROBE", "IPROBE"], true);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(mixed_out, typed_out);
+
+        // Probe order is the measure: with `IPROBE` first, the
+        // measured value is the current-probe analytic instead.
+        let (status, reversed_out, err) = run_with_sources(&["IPROBE", "VPROBE"], false);
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(reversed_out, typed_out);
+        for (actual, r_ohms) in corners_values(&reversed_out).iter().zip([1000.0, 2000.0]) {
+            let expected = pac_k0_probe_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.01 * expected,
+                "reversed rval={r_ohms}: {actual} vs analytic {expected}"
+            );
+        }
+
+        // An unmatched name passes verbatim to the core's named
+        // unknown-source refusal, per corner -- alone or as a
+        // later probe.
+        for sources in [&["NOPE"][..], &["VPROBE", "NOPE"][..]] {
+            let (status, unknown_out, err) = run_with_sources(sources, false);
+            assert_eq!(status, 0, "{err}");
+            let unknown_parsed = summary(&unknown_out);
+            assert_eq!(
+                unknown_parsed
+                    .get("failed")
+                    .and_then(|value| value.as_i64()),
+                Some(2),
+                "{unknown_out} for {sources:?}"
+            );
+            for corner in unknown_parsed
+                .get("corners")
+                .and_then(|value| value.as_array())
+                .expect("corners array")
+            {
+                let error = corner
+                    .get("error")
+                    .and_then(|value| value.as_str())
+                    .expect("corner error");
+                assert!(
+                    error.contains("unknown independent source 'NOPE'"),
+                    "{sources:?}: {error}"
+                );
+            }
+        }
+
+        // Duplicates that only appear after bound resolution
+        // (typed instance + flattened spelling of one probe) pass
+        // through resolution in order to the core, which refuses
+        // them by name per corner.
+        let (status, dup_out, err) = run_with_sources(&["VPROBE", "V_VPROBE"], false);
+        assert_eq!(status, 0, "{err}");
+        let dup_parsed = summary(&dup_out);
+        assert_eq!(
+            dup_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(2),
+            "{dup_out}"
+        );
+        for corner in dup_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(error.contains("duplicate probe"), "{error}");
+            assert!(error.contains("'V_VPROBE'"), "{error}");
+            assert!(error.contains("indices 0 and 1"), "{error}");
+        }
+
+        // Descriptor decision pinned: the typed spellings are kept
+        // verbatim in the array fragment (typed, flattened, mixed,
+        // reversed, unknown, and resolved-duplicate runs each hash
+        // their own spelling) even where run ids coincide.
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpxf", "rval", &values, "out");
+        assert_history_hashes(
+            &root,
+            &[
+                extended_pxf_descriptor(&legacy, &pxf_fragment(&["VPROBE", "IPROBE"])),
+                extended_pxf_descriptor(&legacy, &pxf_fragment(&["V_VPROBE", "I_IPROBE"])),
+                extended_pxf_descriptor(&legacy, &pxf_fragment(&["V_VPROBE", "IPROBE"])),
+                extended_pxf_descriptor(&legacy, &pxf_fragment(&["IPROBE", "VPROBE"])),
+                extended_pxf_descriptor(&legacy, &pxf_fragment(&["NOPE"])),
+                extended_pxf_descriptor(&legacy, &pxf_fragment(&["VPROBE", "NOPE"])),
+                extended_pxf_descriptor(&legacy, &pxf_fragment(&["VPROBE", "V_VPROBE"])),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_pxf_runs_like_direct() {
+        let root = pxf_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        // The exact stored sextet texts (array source list) are
+        // preserved by the canonical store and synthesized
+        // verbatim after the PAC position and before `--persist`,
+        // so the saved run is the direct PXF arm's twin
+        // (byte-identical output including the descriptor hash).
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-pxf-spec.json",
+            r#"{"schematic":"rpxf","param":"rval","values":["1k","2k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE","IPROBE"],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-pxf-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text =
+            std::fs::read_to_string(experiment_setup_stored_file(&root, "corners-pxf-setup"))
+                .expect("stored setup text");
+        for needle in [
+            "\"pxfPeriod\":0.001",
+            "\"pxfHarmonics\":2",
+            "\"pxfInputSources\":[\"VPROBE\",\"IPROBE\"]",
+            "\"pxfStartFrequency\":1200",
+            "\"pxfStopFrequency\":1800",
+            "\"pxfPoints\":2",
+        ] {
+            assert!(
+                stored_text.contains(needle),
+                "stored text lost {needle}: {stored_text}"
+            );
+        }
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-pxf-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "rpxf", "rval", "1k,2k", "out");
+        direct_args.extend([
+            "--pxf-period",
+            "0.001",
+            "--pxf-harmonics",
+            "2",
+            "--pxf-input-source",
+            "VPROBE",
+            "--pxf-input-source",
+            "IPROBE",
+            "--pxf-start-frequency",
+            "1200",
+            "--pxf-stop-frequency",
+            "1800",
+            "--pxf-points",
+            "2",
+            "--persist",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let saved_parsed = summary(&saved_out);
+        let persisted = saved_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2, "{saved_out}");
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rpxf-pxf-"), "{run_id}");
+        }
+        let first_id = persisted[0].as_str().expect("persisted run id");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(first_id))
+                .expect("persisted pxf manifest");
+        assert_eq!(stored.manifest().analysis, "pxf");
+
+        // A direct OP run hashes the legacy descriptor; both PXF
+        // runs hash the PXF-extended one (array spelling).
+        let (status, op_out, err) = run_capture(&experiment_corners_args(
+            &path, "rpxf", "rval", "1k,2k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(saved_out, op_out);
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpxf", "rval", &values, "out");
+        let pxf_desc = extended_pxf_descriptor(&legacy, &pxf_fragment(&["VPROBE", "IPROBE"]));
+        assert_history_hashes(&root, &[pxf_desc.clone(), pxf_desc, legacy]);
+
+        // Synthesis-level placement and refusals, exercised on
+        // specs that never reach the store validator: a valid
+        // sextet synthesizes the five scalar flags (exact stored
+        // texts) plus one `--pxf-input-source` per stored array
+        // element in order, after the PAC position and before
+        // `--persist`, on every kind; any prior pair/quad/flag/
+        // quintet with a PXF key, a partial sextet, and
+        // out-of-bounds values (incl. the source-list and
+        // DC-crossing pure mirrors) are refused by name with the
+        // validator's wording.
+        let argv_spec = |kind: &str, text: &str| StoredExperiment {
+            name: "corners-pxf-setup".to_string(),
+            kind: kind.to_string(),
+            spec: icstudio_platform::json::parse(text).expect("spec JSON"),
+            document: icstudio_platform::json::parse(text).expect("spec JSON"),
+        };
+        const PXF_SPEC: &str = "\"pxfPeriod\":0.001,\"pxfHarmonics\":2,\
+            \"pxfInputSources\":[\"VPROBE\",\"IPROBE\"],\"pxfStartFrequency\":1200,\
+            \"pxfStopFrequency\":1800,\"pxfPoints\":2";
+        for (kind, text) in [
+            (
+                "corners",
+                format!(
+                    r#"{{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out",{PXF_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "montecarlo",
+                format!(
+                    r#"{{"schematic":"rpxf","measure":"out","seed":42,"samples":2,"variations":[{{"parameter":"rval","uniform":{{"low":1000,"high":3000}}}}],{PXF_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "yield",
+                format!(
+                    r#"{{"schematic":"rpxf","measure":"out","seed":42,"samples":2,"variations":[{{"parameter":"rval","uniform":{{"low":1000,"high":3000}}}}],{PXF_SPEC},"spec":{{"low":0,"high":1}},"persist":true}}"#
+                ),
+            ),
+            (
+                "optimize",
+                format!(
+                    r#"{{"schematic":"rpxf","measure":"out","target":0.5,"parameters":[{{"name":"rval","low":500,"high":3000,"start":1000}}],{PXF_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "sensitivity",
+                format!(
+                    r#"{{"schematic":"rpxf","measure":"out","parameters":["rval"],{PXF_SPEC},"persist":true}}"#
+                ),
+            ),
+        ] {
+            let argv = experiment_setup_argv(&root, "corners-pxf-setup", &argv_spec(kind, &text))
+                .unwrap_or_else(|error| panic!("{kind} pxf spec synthesizes: {error:?}"));
+            let index_of = |flag: &str| {
+                argv.iter()
+                    .position(|arg| arg == flag)
+                    .unwrap_or_else(|| panic!("{kind} synthesized {flag}: {argv:?}"))
+            };
+            assert_eq!(
+                argv[index_of("--pxf-period") + 1],
+                "0.001",
+                "{kind}: {argv:?}"
+            );
+            assert_eq!(
+                argv[index_of("--pxf-harmonics") + 1],
+                "2",
+                "{kind}: {argv:?}"
+            );
+            let source_positions: Vec<usize> = argv
+                .iter()
+                .enumerate()
+                .filter(|(_, arg)| *arg == "--pxf-input-source")
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(source_positions.len(), 2, "{kind}: {argv:?}");
+            assert_eq!(argv[source_positions[0] + 1], "VPROBE", "{kind}: {argv:?}");
+            assert_eq!(argv[source_positions[1] + 1], "IPROBE", "{kind}: {argv:?}");
+            assert!(
+                index_of("--pxf-harmonics") < source_positions[0]
+                    && source_positions[1] < index_of("--pxf-start-frequency"),
+                "{kind} source flags out of fragment position: {argv:?}"
+            );
+            assert_eq!(
+                argv[index_of("--pxf-start-frequency") + 1],
+                "1200",
+                "{kind}: {argv:?}"
+            );
+            assert_eq!(
+                argv[index_of("--pxf-stop-frequency") + 1],
+                "1800",
+                "{kind}: {argv:?}"
+            );
+            assert_eq!(argv[index_of("--pxf-points") + 1], "2", "{kind}: {argv:?}");
+            assert!(
+                index_of("--pxf-points") < index_of("--persist"),
+                "{kind}: {argv:?}"
+            );
+        }
+
+        let failure_text = |error: CliError| match error {
+            CliError::Failure(message) => message,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        const PXF_KEYS_WORDING: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/\
+            pxfStartFrequency/pxfStopFrequency/pxfPoints";
+        for (label, text, needle) in [
+            (
+                "driven PSS + pxf",
+                format!(r#"{{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,{PXF_SPEC}}}"#),
+                format!("'pssPeriod'/'pxfPeriod' are mutually exclusive; pssPeriod/pssTimeStep and {PXF_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "noise + pxf",
+                format!(r#"{{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","noiseFreq":1000,{PXF_SPEC}}}"#),
+                format!("'noiseFreq'/'pxfPeriod' are mutually exclusive; noiseFreq and {PXF_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "pac + pxf",
+                format!(r#"{{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":2,"pacStartFrequency":1200,"pacStopFrequency":1800,"pacPoints":2,{PXF_SPEC}}}"#),
+                format!("'pacPeriod'/'pxfPeriod' are mutually exclusive; pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource and {PXF_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "pxf missing points",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1200,"pxfStopFrequency":1800}"#.to_string(),
+                "'pxfPeriod' requires 'pxfPoints'; pxfPeriod, pxfHarmonics, pxfInputSources, pxfStartFrequency, pxfStopFrequency and pxfPoints must be given together".to_string(),
+            ),
+            (
+                "pxf sources not array",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":"VPROBE","pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2}"#.to_string(),
+                "'pxfInputSources' must be an array".to_string(),
+            ),
+            (
+                "pxf source non-string",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":[42],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2}"#.to_string(),
+                "'pxfInputSources[0]' must be a string".to_string(),
+            ),
+            (
+                "pxf source blank",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE"," "],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2}"#.to_string(),
+                "'pxfInputSources[1]' must be a non-blank string".to_string(),
+            ),
+            (
+                "pxf sources empty",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":[],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2}"#.to_string(),
+                "'pxfInputSources' must contain between 1 and 8 entries, found '0'".to_string(),
+            ),
+            (
+                "pxf sources nine",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["S0","S1","S2","S3","S4","S5","S6","S7","S8"],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2}"#.to_string(),
+                "'pxfInputSources' must contain between 1 and 8 entries, found '9'".to_string(),
+            ),
+            (
+                "pxf source duplicate",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE","VPROBE"],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2}"#.to_string(),
+                "'pxfInputSources' contains duplicate probe 'VPROBE' at indices 0 and 1".to_string(),
+            ),
+            (
+                "pxfPeriod zero",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0,"pxfHarmonics":2,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2}"#.to_string(),
+                "'pxfPeriod' must be positive, found '0'".to_string(),
+            ),
+            (
+                "pxfHarmonics 11",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":11,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2}"#.to_string(),
+                "'pxfHarmonics' must be between 1 and 10, found '11'".to_string(),
+            ),
+            (
+                "pxfPoints 65",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":65}"#.to_string(),
+                "'pxfPoints' must be between 1 and 64, found '65'".to_string(),
+            ),
+            (
+                "pxf progression reversed",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1800,"pxfStopFrequency":1200,"pxfPoints":2}"#.to_string(),
+                "'pxfStopFrequency' must be greater than or equal to 'pxfStartFrequency', found pxfStartFrequency '1800' and pxfStopFrequency '1200'".to_string(),
+            ),
+            (
+                "pxf dc crossing",
+                r#"{"schematic":"rpxf","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1000,"pxfStopFrequency":1000,"pxfPoints":1}"#.to_string(),
+                "'pxfStartFrequency'/'pxfStopFrequency' must not cross DC at a sideband".to_string(),
+            ),
+        ] {
+            let error = experiment_setup_argv(&root, "corners-pxf-setup", &argv_spec("corners", &text))
+                .expect_err(&format!("{label} must be refused"));
+            let message = failure_text(error);
+            assert!(message.contains(&needle), "{label}: {message}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
