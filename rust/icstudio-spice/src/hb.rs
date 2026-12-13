@@ -1284,7 +1284,9 @@ fn hb_weighted_ratio(
         };
         let magnitude = evaluation.residual[row].abs();
         let denominator = tol + settings.reltol * scale;
-        let ratio = if !magnitude.is_finite() {
+        // A non-finite denominator (scale overflow) fails the gate: a
+        // finite magnitude over an infinite denominator would read 0.
+        let ratio = if !magnitude.is_finite() || !denominator.is_finite() {
             f64::INFINITY
         } else if denominator > 0.0 {
             magnitude / denominator
@@ -1325,7 +1327,9 @@ fn hb_tail_ratio(
             settings.abstol
         };
         let denominator = tol + settings.reltol * scale;
-        let ratio = if !tail.is_finite() {
+        // A non-finite denominator (scale overflow) fails the gate: a
+        // finite tail over an infinite denominator would read 0.
+        let ratio = if !tail.is_finite() || !denominator.is_finite() {
             f64::INFINITY
         } else if denominator > 0.0 {
             tail / denominator
@@ -2578,5 +2582,43 @@ mod tests {
             worst_sum <= 1e-12 * scale,
             "terminal displacement sum {worst_sum:e} over 1e-12 * {scale:e}"
         );
+    }
+
+    #[test]
+    fn weighted_and_tail_ratios_fail_on_non_finite_denominator() {
+        // One unknown, one harmonic block: x has three blocks of length 1.
+        let context = HbContext {
+            period: 1.0e-3,
+            omega0: 2.0 * std::f64::consts::PI / 1.0e-3,
+            unknowns: 1,
+            voltage_unknowns: 1,
+            node_count: 2,
+            temperature_k: 300.0,
+            linear_g: Matrix::zeros(1),
+            linear_susc: Matrix::zeros(1),
+            source_rhs: vec![0.0],
+            has_nonlinear: false,
+            has_charge: false,
+        };
+        let settings = AccuracyMode::Moderate.settings();
+        // Finite residual over an overflowing (infinite) row scale must
+        // fail the gate, not read as a zero ratio.
+        let evaluation = HbEvaluation {
+            residual: vec![1.0, 0.0, 0.0],
+            jacobian: Matrix::zeros(3),
+            rhs_equiv: vec![f64::INFINITY, 0.0, 0.0],
+        };
+        let ratio = hb_weighted_ratio(&[0.0, 0.0, 0.0], &evaluation, &context, &settings);
+        assert_eq!(ratio, f64::INFINITY, "weighted ratio {ratio:e}");
+        // Finite tail over an infinite scale (non-tail block overflows).
+        let tail = hb_tail_ratio(&[f64::INFINITY, 1.0, 0.0], 1, &context, &settings);
+        assert_eq!(tail, f64::INFINITY, "tail ratio {tail:e}");
+        // Finite paths are unchanged: zero residual is a zero ratio.
+        let clean = HbEvaluation {
+            residual: vec![0.0],
+            jacobian: Matrix::zeros(1),
+            rhs_equiv: vec![0.0],
+        };
+        assert_eq!(hb_weighted_ratio(&[0.0], &clean, &context, &settings), 0.0);
     }
 }

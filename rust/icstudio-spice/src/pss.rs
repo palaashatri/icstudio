@@ -1395,7 +1395,9 @@ fn pss_residual_ratio(
             )
         };
         let denominator = tol + settings.reltol * scale;
-        let ratio = if !diff.is_finite() {
+        // A non-finite denominator (scale overflow) fails the gate: a
+        // finite diff over an infinite denominator would read 0.
+        let ratio = if !diff.is_finite() || !denominator.is_finite() {
             f64::INFINITY
         } else if denominator > 0.0 {
             diff / denominator
@@ -1449,7 +1451,9 @@ fn autonomous_residual_ratio(
     );
     let phase_diff = (y[component] - level).abs();
     let denominator = settings.vntol + settings.reltol * y[component].abs().max(level.abs());
-    let phase_ratio = if !phase_diff.is_finite() {
+    // A non-finite denominator (scale overflow) fails the gate: a finite
+    // phase diff over an infinite denominator would read 0.
+    let phase_ratio = if !phase_diff.is_finite() || !denominator.is_finite() {
         f64::INFINITY
     } else if denominator > 0.0 {
         phase_diff / denominator
@@ -1525,5 +1529,28 @@ fn pss_solution(
         period_evaluations,
         newton_iterations,
         residual_ratio,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residual_ratios_fail_on_non_finite_denominator() {
+        let settings = crate::AccuracyMode::Moderate.settings();
+        // Branch unknown (index 1 >= voltage_unknowns 1) with an infinite
+        // branch scale: a finite diff over an infinite denominator must
+        // fail the gate, not read as a zero ratio.
+        let ratio = pss_residual_ratio(
+            &[0.0, 0.0],
+            &[0.0, 1.0],
+            &[0.0, f64::INFINITY],
+            1,
+            &settings,
+        );
+        assert_eq!(ratio, f64::INFINITY, "pss ratio {ratio:e}");
+        // Finite paths are unchanged: identical iterates have ratio 0.
+        assert_eq!(pss_residual_ratio(&[1.0], &[1.0], &[], 1, &settings), 0.0);
     }
 }

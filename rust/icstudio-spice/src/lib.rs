@@ -1877,10 +1877,22 @@ impl Circuit {
                 "transient time step and stop time must be positive",
             ));
         }
-        let steps = (stop_time / time_step).round() as usize;
-        if steps == 0 || steps > 10_000_000 {
+        // Land exactly on `stop_time` (SPICE `tstop` semantics): `ceil`
+        // intervals, the last shortened to `stop - (steps - 1) * step`.
+        // A ratio within 1e-9 (relative) of an integer is that integer,
+        // so exactly divisible decimal grids keep their historic count
+        // despite binary rounding of the ratio.
+        let ratio = stop_time / time_step;
+        let nearest = ratio.round();
+        let steps_f = if nearest >= 1.0 && (ratio - nearest).abs() <= 1e-9 * ratio.max(1.0) {
+            nearest
+        } else {
+            ratio.ceil()
+        };
+        if !steps_f.is_finite() || steps_f < 1.0 || steps_f > 10_000_000.0 {
             return Err(invalid("transient step count is out of range"));
         }
+        let steps = steps_f as usize;
         let x_prev = self.operating_point()?.x();
         // Verilog-A dynamic-operator state at the operating point: ddt starts
         // from the operating-point charge, idt from zero.
@@ -1902,10 +1914,15 @@ impl Circuit {
         // breakpoint (strictly after the current time, and only when that
         // shortens the step), so no step straddles a kink or an edge, while
         // samples are still emitted exactly at the fixed-step output points
-        // `output_time = step * time_step`, on the same axis as a run without
-        // breakpoints (behavior-preserving extraction into `integrate_window`).
+        // (`output_time = step * time_step`, with the final point the exact
+        // `stop_time`), on the same axis as a run without breakpoints
+        // (behavior-preserving extraction into `integrate_window`).
         let breakpoints = self.source_breakpoints_until(stop_time);
-        let output_times: Vec<f64> = (1..=steps).map(|step| step as f64 * time_step).collect();
+        // Uniform points plus the exact stop endpoint; the schedule
+        // derives each interval's own `dt` from consecutive targets, so
+        // the shortened final interval integrates with its true size.
+        let mut output_times: Vec<f64> = (1..steps).map(|step| step as f64 * time_step).collect();
+        output_times.push(stop_time);
         let schedule = fixed_window_schedule(0.0, &output_times, &breakpoints);
         let node_names = &self.node_names;
         let outcome = self.integrate_window(

@@ -108,7 +108,10 @@ impl AccuracySettings {
     /// converged. `is_voltage` selects `vntol` over `abstol`.
     pub fn converged(&self, delta: f64, value: f64, is_voltage: bool) -> bool {
         let absolute = if is_voltage { self.vntol } else { self.abstol };
-        delta <= absolute + self.reltol * value.abs()
+        let scale = absolute + self.reltol * value.abs();
+        // A non-finite step or scale never converges: without this guard
+        // an overflowing iterate satisfies `inf <= inf` and passes.
+        delta.is_finite() && scale.is_finite() && delta <= scale
     }
 }
 

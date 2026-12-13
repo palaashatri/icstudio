@@ -3,7 +3,9 @@
 //!
 //! # Synchronisation contract
 //!
-//! Both domains advance on the analog time grid `t_k = k * time_step`:
+//! Both domains advance on the analog time grid `t_k = k * time_step`
+//! (the final point is the exact `stop_time`, with a shortened last
+//! interval when `stop_time` is not a multiple of `time_step`):
 //!
 //! 1. At `t = 0` the digital simulator settles its initial events (DFF
 //!    power-on state and any input events stamped `0`), and every D2A bridge
@@ -107,10 +109,21 @@ pub fn ams_cosim_with_cap(
             "AMS time step and stop time must be positive".to_string(),
         ));
     }
-    let steps = (stop_time / time_step).round() as usize;
-    if steps == 0 || steps > MAX_AMS_STEPS {
+    // Land exactly on `stop_time`: `ceil` intervals with the last one
+    // shortened to `stop - (steps - 1) * step`, mirroring the fixed-step
+    // transient grid. A ratio within 1e-9 (relative) of an integer is
+    // that integer, so exactly divisible grids keep their historic count.
+    let ratio = stop_time / time_step;
+    let nearest = ratio.round();
+    let steps_f = if nearest >= 1.0 && (ratio - nearest).abs() <= 1e-9 * ratio.max(1.0) {
+        nearest
+    } else {
+        ratio.ceil()
+    };
+    if !steps_f.is_finite() || steps_f < 1.0 || steps_f > MAX_AMS_STEPS as f64 {
         return Err(SimError("AMS step count is out of range".to_string()));
     }
+    let steps = steps_f as usize;
     digital.validate().map_err(|error| SimError(error.0))?;
 
     // Resolve every bridge once: analog node index, and for D2A the element
@@ -232,9 +245,15 @@ pub fn ams_cosim_with_cap(
     let mut a2d_last: Vec<Option<Logic>> = vec![None; bridges.len()];
     let mut sync_points = 0usize;
     for step in 1..=steps {
-        let time = step as f64 * time_step;
+        // The final interval lands exactly on `stop_time` and integrates
+        // with its true shortened size, like the fixed-step transient.
+        let (time, step_dt) = if step == steps {
+            (stop_time, stop_time - (steps - 1) as f64 * time_step)
+        } else {
+            (step as f64 * time_step, time_step)
+        };
         let transient = TransientState {
-            time_step,
+            time_step: step_dt,
             committed: &committed,
             previous: &x_prev,
         };
@@ -244,11 +263,11 @@ pub fn ams_cosim_with_cap(
             1.0,
             Some(&transient),
             |system, iteration| {
-                circuit.stamp_transient_companions(system, &x_prev, time_step, iteration)
+                circuit.stamp_transient_companions(system, &x_prev, step_dt, iteration)
             },
         )?;
         x_prev = solution.x();
-        committed = circuit.verilog_a_dynamics(&x_prev, &committed, Some(time_step))?;
+        committed = circuit.verilog_a_dynamics(&x_prev, &committed, Some(step_dt))?;
         times.push(time);
         for (index, name) in circuit.node_names().iter().enumerate() {
             let value = if index == 0 { 0.0 } else { x_prev[index - 1] };
