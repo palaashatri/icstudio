@@ -355,11 +355,8 @@ pub enum Analysis {
     /// `points * block^3` with no source multiplier, and the
     /// DC-crossing rejection) surface as named runtime errors.
     ///
-    /// Experiments are deferred (Phase-1 surfaces only): no
-    /// experiment/measurement surface is wired to PNoise runs in
-    /// this slice (and no PSS-trajectory experiments, as in PAC),
-    /// only the analysis, its bounded PNoise summary block, its
-    /// summary sweep, and its persisted result set. The empty
+    /// Experiments measure PNoise density (HB-trajectory only;
+    /// PSS-trajectory experiments are deferred, as in PAC). The empty
     /// `output_node` selects the first non-ground node (filled in
     /// by `resolve`, mirroring the noise output-node default; see
     /// [`Analysis::resolve`]).

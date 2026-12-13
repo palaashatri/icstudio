@@ -892,11 +892,23 @@ impl McpServer {
     /// wrong-typed value is `-32602` naming `outputNode`. An
     /// unknown node name is deliberately NOT pre-checked here: it
     /// surfaces as the core's named runtime `unknown output node
-    /// '<name>'` refusal (`-32001`). Thermal noise only:
-    /// resistors and MOSFETs are included, and Shockley diodes
-    /// (shot+thermal) are included; flicker excluded phase 1,
-    /// and capacitor/inductor/Verilog-A noise is excluded by
-    /// name. Stray-argument discipline
+    /// '<name>'` refusal (`-32001`). White noise plus MOSFET
+    /// flicker: resistors are included (thermal; flicker
+    /// zero), MOSFETs are included (thermal plus flicker
+    /// under the core POST stipulated convention --
+    /// shape-then-modulate `n(t) = sqrt(s(t)) y(t)`,
+    /// `s(t) = KF |Id(t)|^AF / (Cox L^2)` -- at the
+    /// `NoiseParameters` defaults, KF = 1e-25 a representative
+    /// reference value, not process data, exactly as the
+    /// OP-noise docs state), and Shockley diodes
+    /// (shot+thermal) are included with diode flicker zero;
+    /// capacitor/inductor/Verilog-A noise is excluded by
+    /// name. The `4 k T` prefactors use the circuit-effective
+    /// (HB-context) temperature: the passed
+    /// `NoiseParameters.temperature_k` is validated but
+    /// superseded inside the core, so `temperatureCelsius`
+    /// applies through the circuit temperature, not a
+    /// noise-parameters temperature knob. Stray-argument discipline
     /// mirrors `pac`/`pxf`, with the family lists extended to
     /// `pnoise`: a `period` present with a legacy analysis is
     /// `-32602` naming `period` (now listing `pnoise` among the
@@ -923,8 +935,9 @@ impl McpServer {
     /// point about one shared trajectory — HB by default, PSS
     /// shooting when `pnoiseSteps` is positive. The
     /// `experiment.*` tools gain no `pnoise` trajectory argument
-    /// (HB-only experiments, documented deferred, as for
-    /// `pac`/`pxf`).
+    /// (HB-only experiments at the same defaults -- MOSFET
+    /// flicker included -- with PSS-trajectory experiments
+    /// documented deferred, as for `pac`/`pxf`).
     ///
     /// Schematic-branch `pac`/`pxf` input-source resolution: on the
     /// plain stored-schematic branch only (below), a non-empty
@@ -8128,6 +8141,12 @@ enum ExperimentPss {
     /// given together; the run's output node is the measure node
     /// (see [`experiment_analysis`]). Experiments are
     /// HB-trajectory only: there is no trajectory selection.
+    /// The density is the same full flicker-inclusive density
+    /// as `simulate` pnoise at the `NoiseParameters` defaults
+    /// (MOSFET flicker under the POST convention, KF = 1e-25
+    /// representative, not process data; resistor and diode
+    /// flicker zero; capacitor/inductor/Verilog-A excluded by
+    /// name).
     Pnoise {
         /// LO period in seconds (`pnoisePeriod`), finite and positive.
         period: f64,
@@ -13343,5 +13362,36 @@ mod schematic_input_source_tests {
             "V_APROBE"
         );
         assert_eq!(resolve_bound_supply_source(unique.iter(), "NOPE"), "NOPE");
+    }
+}
+
+#[cfg(test)]
+mod pnoise_flicker_description_tests {
+    /// The `simulate` tool description's pnoise clause states the
+    /// flicker-included reality (POST convention at the
+    /// `NoiseParameters` defaults): MOSFET flicker included,
+    /// resistor/diode flicker zero, capacitor/inductor/Verilog-A
+    /// excluded by name, HB-trajectory experiments at the same
+    /// defaults. The legacy "flicker excluded" wording must not
+    /// return.
+    #[test]
+    fn simulate_description_states_flicker_included_at_defaults() {
+        let tools = crate::TOOLS;
+        for fragment in [
+            "white noise plus MOSFET flicker",
+            "KF=1e-25 representative not process data",
+            "MOSFET thermal+flicker included",
+            "resistors included with flicker zero",
+            "diode shot+thermal included with diode flicker zero",
+            "capacitor/inductor/Verilog-A noise excluded by name",
+            "HB-trajectory experiments at the same defaults",
+            "PSS-trajectory experiments deferred",
+        ] {
+            assert!(tools.contains(fragment), "{fragment} in TOOLS");
+        }
+        assert!(
+            !tools.contains("flicker excluded"),
+            "legacy flicker-excluded wording must not return"
+        );
     }
 }

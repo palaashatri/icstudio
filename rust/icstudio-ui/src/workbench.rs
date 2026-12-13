@@ -2028,11 +2028,19 @@ fn tran_step_default_text() -> String {
 /// counters (output node, points, residual/tail, trajectory segment
 /// when PSS, included/excluded counts, cross fraction max,
 /// integrated variance -- see the readout in `simulation_section`).
+/// The density includes MOSFET flicker under the core POST
+/// stipulated convention at the `NoiseParameters` defaults
+/// (KF = 1e-25, a representative reference value, not process
+/// data; resistor and diode flicker are zero, and
+/// capacitor/inductor/Verilog-A remain excluded by name); the
+/// passed noise-parameters temperature is validated but
+/// superseded by the circuit-effective temperature in the core.
 /// Like Op/PSS/HB/DC/AC/Noise/Pac/Pxf, `Pnoise` clears adaptive step
 /// control (see [`SimulationControls::set_analysis`]) and reuses the
 /// same `--param` override path. Experiments gain a PNoise
 /// measure toggle (HB-trajectory only, deferred PSS-trajectory
-/// experiments documented on the core): experiment arms parse the
+/// experiments documented on the core; experiment reads carry
+/// the same flicker-inclusive defaults): experiment arms parse the
 /// shared period/harmonics fields plus the experiment-only
 /// `pnoiseFreq` field, never this chip's sweep/output fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

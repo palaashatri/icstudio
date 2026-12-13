@@ -1457,17 +1457,29 @@ fn commit_manager_mutation(
 /// the diagonal density and the per-frequency cross-term
 /// fraction remain in the core solution and this surface's
 /// summary block carries the maximum cross-term fraction.
-/// Thermal (white) noise only: the included source classes are
-/// resistors and MOSFETs (Level-1 and BSIM4-subset thermal)
-/// and Shockley diodes (shot+thermal); flicker excluded
-/// phase 1, and capacitors, inductors, and Verilog-A instances
-/// are excluded by name (noiseless here, exactly as in OP
-/// noise -- their names and classes are reported in the
-/// summary block's included/excluded counts and class lists,
-/// never silently counted as noise sources). The `4 k T`
-/// prefactors use the
-/// circuit's effective (HB-context) temperature, so a
-/// `--temperature-celsius` corner applies through the core.
+/// White noise plus MOSFET flicker: the included source
+/// classes are resistors (thermal) and MOSFETs (Level-1 and
+/// BSIM4-subset thermal plus flicker) and Shockley diodes
+/// (shot+thermal; diode flicker is zero). Flicker follows the
+/// core POST stipulated convention -- shape-then-modulate
+/// `n(t) = sqrt(s(t)) * y(t)` with
+/// `s(t) = KF |Id(t)|^AF / (Cox L^2)` (see the `icstudio-spice`
+/// `pnoise` module docs) -- at the `NoiseParameters` defaults
+/// (KF = 1e-25, a representative reference value, not process
+/// data, exactly as the OP-noise docs state), so flicker is
+/// included for MOSFETs whenever KF > 0 (at the defaults here)
+/// and off only at KF = 0; resistor flicker is zero.
+/// Capacitors, inductors, and Verilog-A instances are
+/// excluded by name (noiseless here, exactly as in OP noise
+/// -- their names and classes are reported in the summary
+/// block's included/excluded counts and class lists, never
+/// silently counted as noise sources). The `4 k T`
+/// prefactors use the circuit's effective (HB-context)
+/// temperature: the `NoiseParameters.temperature_k` handed to
+/// the core is validated but superseded by that effective
+/// temperature, so a `--temperature-celsius` corner applies
+/// through the circuit temperature, not through any
+/// noise-parameters temperature knob on this surface.
 /// Cost is PAC per point with NO source multiplier (one adjoint
 /// LU per output frequency, independent of the noise-source
 /// count), plus one shared trajectory. `--period` and
@@ -1521,10 +1533,14 @@ fn commit_manager_mutation(
 /// HB trajectory, the driven-PSS source rules on the PSS
 /// trajectory), plus the core block cap, the DC-crossing
 /// rejection, and the sideband tail ratios reported, not gated.
-/// The `experiment` arms gain NO pnoise flags in this slice:
-/// periodic-noise measure experiments are deferred (no measure
-/// surface reads an output density), and no experiment arm gains
-/// trajectory flags either.
+/// The `experiment` arms gain NO pnoise sweep flags here: the
+/// periodic-noise measure trio (`--pnoise-period`
+/// /`--pnoise-harmonics`/`--pnoise-freq`, documented on the
+/// experiment arms below) reads the same `Analysis::Pnoise`
+/// arm about the HB trajectory, so experiment measures carry
+/// the same defaults -- MOSFET flicker included at
+/// KF = 1e-25 -- and no experiment arm gains trajectory
+/// flags either.
 ///
 /// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
 /// schematic parameter for this run only: the stored schematic is loaded, the
@@ -2620,7 +2636,16 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// persisted for a failed evaluation. A requested temperature
 /// needs no PNoise-specific threading: the HB trajectory and
 /// the thermal `4 k T` terms honour it exactly as every other
-/// analysis does. Absent is exactly the legacy
+/// analysis does (the passed `NoiseParameters.temperature_k`
+/// is validated but superseded by the circuit-effective
+/// HB-context temperature inside the core). The measure runs
+/// through the same `Analysis::Pnoise` arm at the
+/// `NoiseParameters` defaults, so MOSFET flicker (POST
+/// convention, KF = 1e-25 representative, not process data)
+/// is included exactly as in `simulate --analysis pnoise`;
+/// resistor and diode flicker are zero, and
+/// capacitor/inductor/Verilog-A remain excluded by name.
+/// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
 /// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
@@ -3277,7 +3302,12 @@ fn append_supply_to_history_descriptor(
 /// stop_frequency == freq`, one point, `output_node` set to the
 /// measure node) about the HB trajectory -- experiments are
 /// HB-trajectory only (a PSS-trajectory PNoise experiment is
-/// deferred, exactly as for PAC/PXF).
+/// deferred, exactly as for PAC/PXF). The density is the
+/// full flicker-inclusive density at the `NoiseParameters`
+/// defaults (MOSFET flicker under the POST convention,
+/// KF = 1e-25 representative, not process data; resistor and
+/// diode flicker zero), exactly as in
+/// `simulate --analysis pnoise`.
 /// The pairs/quad/flags/sextet/trio are mutually exclusive (see
 /// [`optional_pss`]); absent all is the legacy operating point.
 ///
@@ -6053,7 +6083,16 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// persisted for a failed evaluation. A requested temperature
 /// needs no PNoise-specific threading: the HB trajectory and
 /// the thermal `4 k T` terms honour it exactly as every other
-/// analysis does. Absent is exactly the legacy
+/// analysis does (the passed `NoiseParameters.temperature_k`
+/// is validated but superseded by the circuit-effective
+/// HB-context temperature inside the core). The measure runs
+/// through the same `Analysis::Pnoise` arm at the
+/// `NoiseParameters` defaults, so MOSFET flicker (POST
+/// convention, KF = 1e-25 representative, not process data)
+/// is included exactly as in `simulate --analysis pnoise`;
+/// resistor and diode flicker are zero, and
+/// capacitor/inductor/Verilog-A remain excluded by name.
+/// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
 /// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
@@ -7050,7 +7089,16 @@ fn experiment_montecarlo_json(
 /// persisted for a failed evaluation. A requested temperature
 /// needs no PNoise-specific threading: the HB trajectory and
 /// the thermal `4 k T` terms honour it exactly as every other
-/// analysis does. Absent is exactly the legacy
+/// analysis does (the passed `NoiseParameters.temperature_k`
+/// is validated but superseded by the circuit-effective
+/// HB-context temperature inside the core). The measure runs
+/// through the same `Analysis::Pnoise` arm at the
+/// `NoiseParameters` defaults, so MOSFET flicker (POST
+/// convention, KF = 1e-25 representative, not process data)
+/// is included exactly as in `simulate --analysis pnoise`;
+/// resistor and diode flicker are zero, and
+/// capacitor/inductor/Verilog-A remain excluded by name.
+/// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
 /// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
@@ -8039,7 +8087,16 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// persisted for a failed evaluation. A requested temperature
 /// needs no PNoise-specific threading: the HB trajectory and
 /// the thermal `4 k T` terms honour it exactly as every other
-/// analysis does. Absent is exactly the legacy
+/// analysis does (the passed `NoiseParameters.temperature_k`
+/// is validated but superseded by the circuit-effective
+/// HB-context temperature inside the core). The measure runs
+/// through the same `Analysis::Pnoise` arm at the
+/// `NoiseParameters` defaults, so MOSFET flicker (POST
+/// convention, KF = 1e-25 representative, not process data)
+/// is included exactly as in `simulate --analysis pnoise`;
+/// resistor and diode flicker are zero, and
+/// capacitor/inductor/Verilog-A remain excluded by name.
+/// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
 /// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
@@ -9129,7 +9186,16 @@ fn experiment_optimize_json(
 /// persisted for a failed evaluation. A requested temperature
 /// needs no PNoise-specific threading: the HB trajectory and
 /// the thermal `4 k T` terms honour it exactly as every other
-/// analysis does. Absent is exactly the legacy
+/// analysis does (the passed `NoiseParameters.temperature_k`
+/// is validated but superseded by the circuit-effective
+/// HB-context temperature inside the core). The measure runs
+/// through the same `Analysis::Pnoise` arm at the
+/// `NoiseParameters` defaults, so MOSFET flicker (POST
+/// convention, KF = 1e-25 representative, not process data)
+/// is included exactly as in `simulate --analysis pnoise`;
+/// resistor and diode flicker are zero, and
+/// capacitor/inductor/Verilog-A remain excluded by name.
+/// Absent is exactly the legacy
 /// operating-point behaviour byte-for-byte. Present, the
 /// descriptor gains trailing
 /// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
@@ -26733,7 +26799,7 @@ mod tests {
     /// phase (saturation, smooth `gm(t)`), which keeps the HB
     /// trajectory well conditioned. The capacitor is present so the
     /// excluded-by-name metadata carries a class beside the
-    /// resistor/MOSFET thermal sources.
+    /// resistor thermal and MOSFET thermal+flicker sources.
     ///
     /// The explicit `w`/`l` instance parameters are load-bearing:
     /// schematic flattening does not merge structural-package device
@@ -27288,8 +27354,9 @@ mod tests {
         // parallel with the MOSFET output resistance and `CL`),
         // so the resistor-only contribution is at most
         // `4 k T RD`. A measured density above that bound can
-        // only come from the MOSFET thermal term
-        // (`4 k T gamma gm(t)`), which the summary metadata
+        // only come from the MOSFET thermal+flicker terms
+        // (`4 k T gamma gm(t)` white plus the POST flicker term
+        // at the defaults), which the summary metadata
         // confirms is included by class.
         let root = pnoise_mosfet_schematic_project();
         let path = root.to_string_lossy().to_string();
@@ -27335,7 +27402,7 @@ mod tests {
         };
         let included = classes("includedSourceClasses");
         assert!(
-            included.contains(&"Level-1 MOSFET thermal".to_string()),
+            included.contains(&"Level-1 MOSFET thermal+flicker".to_string()),
             "included classes {included:?}"
         );
         assert!(
@@ -27382,9 +27449,130 @@ mod tests {
             );
             assert!(
                 value.is_finite() && *value > resistor_only_bound,
-                "f={frequency}: density {value:e} must exceed the resistor-only bound {resistor_only_bound:e} (MOSFET thermal contribution)"
+                "f={frequency}: density {value:e} must exceed the resistor-only bound {resistor_only_bound:e} (MOSFET thermal+flicker contribution)"
             );
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pnoise_mosfet_low_frequency_density_is_flicker_dominated() {
+        // Flicker evidence at the CLI surface (POST convention,
+        // core `pnoise` module docs): on the same saturation
+        // Level-1 stage as
+        // `simulate_pnoise_mosfet_stage_density_exceeds_resistor_only_bound`,
+        // the density at 100 Hz must exceed a thermal-only upper
+        // bound derived in-test by orders of magnitude -- only
+        // the MOSFET 1/f term can do that.
+        //
+        // Thermal-only bound derivation (deliberately loose):
+        // - RD thermal: `(4 k T / RD) * sum_m |T_m|^2` with every
+        //   sideband transfer `|T_m| <= RD` (the drain node sees
+        //   RD in parallel with the MOSFET output impedance and
+        //   CL), so at most `(2H + 1) * 4 k T RD` at H = 5.
+        // - MOSFET thermal: `4 k T gamma gm(t)` with
+        //   `gamma = 2/3` (the `NoiseParameters` default) and
+        //   `gm(t) <= beta * Vov_max`, where
+        //   `beta = kp * W/L = 2e-3 * (1u/1u)` (the
+        //   `open_demo_level1` nmos card on this fixture) and
+        //   `Vov_max = 1.3 - 0.4 = 0.9` (gate sine
+        //   `1.0 + 0.3 sin`, Vth = 0.4); transferred through the
+        //   same `<= RD` impedance per sideband, so at most
+        //   `(2H + 1) * 4 k T gamma gm_max RD^2`.
+        // The flicker term at 100 Hz is the POST sum
+        // `sum_r |U_r|^2 / |nu_r|` dominated by the `r = 0`
+        // `1/100` weight on `KF |Id|^AF / (Cox L^2)` with
+        // KF = 1e-25 (the default), which is ~1e5 times this
+        // bound for this fixture; the asserted factor-100
+        // margin absorbs the looseness above.
+        let root = pnoise_mosfet_schematic_project();
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "mosfetpnoise",
+            "--analysis",
+            "pnoise",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "5",
+            "--output-node",
+            "out",
+            // 100 Hz: clear of the DC crossings at multiples of
+            // f0 = 1000 Hz for |k| <= 5 (nu_k = 100 + k*1000).
+            "--start-frequency",
+            "100",
+            "--stop-frequency",
+            "100",
+            "--points",
+            "1",
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("pnoise")
+        );
+        let block = parsed.get("pnoise").expect("pnoise block");
+        let included: Vec<String> = block
+            .get("includedSourceClasses")
+            .and_then(|value| value.as_array())
+            .unwrap_or_else(|| panic!("includedSourceClasses"))
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_string))
+            .collect();
+        assert!(
+            included.contains(&"Level-1 MOSFET thermal+flicker".to_string()),
+            "KF>0 defaults must class the MOSFET thermal+flicker: {included:?}"
+        );
+        assert!(
+            included.contains(&"resistor thermal".to_string()),
+            "included classes {included:?}"
+        );
+        let excluded: Vec<String> = block
+            .get("excludedSourceClasses")
+            .and_then(|value| value.as_array())
+            .unwrap_or_else(|| panic!("excludedSourceClasses"))
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_string))
+            .collect();
+        assert!(
+            excluded.contains(&"capacitor".to_string()),
+            "excluded classes must name the capacitor: {excluded:?}"
+        );
+        let run_id = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id")
+            .to_string();
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+                .expect("persisted mosfet pnoise manifest");
+        let density = stored
+            .signals()
+            .get("outputDensity")
+            .expect("persisted mosfet outputDensity signal");
+        assert_eq!(density.axis, [100.0]);
+        let value = density.values[0];
+        const KB: f64 = 1.380649e-23;
+        let rd = 1.0e3;
+        let gm_max = 2.0e-3 * 0.9;
+        let gamma = 2.0 / 3.0;
+        let sidebands = 11.0;
+        let thermal_bound =
+            sidebands * (4.0 * KB * 300.15 * rd + 4.0 * KB * 300.15 * gamma * gm_max * rd * rd);
+        println!(
+            "pnoise mosfet flicker f=100: S={value:e} thermal-only bound={thermal_bound:e} ratio={:e}",
+            value / thermal_bound
+        );
+        assert!(
+            value.is_finite() && value > 100.0 * thermal_bound,
+            "f=100: density {value:e} must exceed 100x the thermal-only bound {thermal_bound:e} (flicker dominance at the defaults)"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
