@@ -1791,7 +1791,7 @@ fn simulate_command(
     let solver = match take_option(args, "--solver")? {
         Some(name) => icstudio_spice::SolverKind::parse(&name).ok_or_else(|| {
             usage(format!(
-                "unknown solver '{name}'; expected 'dense' or 'sparse'"
+                "unknown solver '{name}'; expected 'dense', 'sparse', or 'sparse-lu'"
             ))
         })?,
         None => icstudio_spice::SolverKind::Dense,
@@ -26988,7 +26988,7 @@ mod tests {
         assert_eq!(status, 1);
         assert!(out.is_empty());
         assert!(
-            err.contains("unknown solver 'iterative'; expected 'dense' or 'sparse'"),
+            err.contains("unknown solver 'iterative'; expected 'dense', 'sparse', or 'sparse-lu'"),
             "{err}"
         );
 

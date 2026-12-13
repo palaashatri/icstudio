@@ -2252,7 +2252,8 @@ impl SimulationSummary {
         self.accuracy
     }
 
-    /// Real linear solver the Newton loop ran under (`"dense"` or `"sparse"`).
+    /// Real linear solver the Newton loop ran under (`"dense"`,
+    /// `"sparse"`, or `"sparse-lu"`).
     pub fn solver(&self) -> SolverKind {
         self.solver
     }

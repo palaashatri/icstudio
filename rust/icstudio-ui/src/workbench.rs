@@ -60546,6 +60546,7 @@ fn simulation_section(
             let (id, label) = match solver {
                 SolverKind::Dense => ("inspector-simulate-solver-dense", "Dense"),
                 SolverKind::Sparse => ("inspector-simulate-solver-sparse", "Sparse"),
+                SolverKind::SparseLu => ("inspector-simulate-solver-sparselu", "SparseLu"),
             };
             solver_row = solver_row.child(simulation_chip(
                 id,
@@ -139075,12 +139076,12 @@ END LIBRARY
     // --- Signoff runner (inspector Signoff section) ---
 
     /// LEF fixture for the from-attached DRC tests: `metal1` ROUTING
-    /// with WIDTH/SPACING, CUT `via1` (counted in the numbering, emits
-    /// nothing), `metal2` ROUTING with WIDTH only -- included-order
-    /// numbering gives `metal1` (1, 0) and `metal2` (3, 2), and the
-    /// generated deck has exactly three rules (the CLI fixture's
-    /// analytic counts). At 1000 DBU/um `metal1.SPACE` is 100 DBU and
-    /// `metal2.WIDTH` is 100 DBU.
+    /// with WIDTH/SPACING, CUT `via1` (counted in the numbering; emits
+    /// WIDTH/SPACING rules), `metal2` ROUTING with WIDTH only --
+    /// included-order numbering gives `metal1` (1, 0) and `metal2`
+    /// (3, 2), and the generated deck has exactly five rules (the CLI
+    /// fixture's analytic counts). At 1000 DBU/um `metal1.SPACE` is
+    /// 100 DBU and `metal2.WIDTH` is 100 DBU.
     const SIGNOFF_ATTACHED_LEF: &str = r#"VERSION 5.8 ;
 UNITS
   DATABASE MICRONS 1000 ;

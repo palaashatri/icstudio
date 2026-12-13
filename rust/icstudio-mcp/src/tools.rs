@@ -1744,7 +1744,7 @@ impl McpServer {
                     return error_response(
                         id,
                         -32602,
-                        &format!("unknown solver '{name}'; expected 'dense' or 'sparse'"),
+                        &format!("unknown solver '{name}'; expected 'dense', 'sparse', or 'sparse-lu'"),
                     );
                 }
             },
