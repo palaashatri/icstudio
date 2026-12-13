@@ -2871,6 +2871,169 @@ pub fn pnoise_node_density(
     Ok(density)
 }
 
+/// The input-referred periodic noise density of `node`: the
+/// pair-referred periodic noise density at the single requested
+/// frequency of a PNoise referral measure run, in probe-referred
+/// units (`V/sqrt(Hz)` for a voltage-source probe, `A/sqrt(Hz)` for
+/// a current-source probe).
+///
+/// This is the measure value under a PNoise experiment with input
+/// referral on: the input-referred periodic noise density at the
+/// measure node at the single requested frequency (`pnoiseFreq` in
+/// a saved experiment spec, with the referral probe/sideband named
+/// by `pnoiseInputSource`/`pnoiseConversionSideband`). This
+/// definition is the documented invented-but-precise measure
+/// semantics for the referred PNoise mode, in the same precedent
+/// as [`pnoise_node_density`] and [`noise_node_density`]: the
+/// referred density at the requested frequency, never an
+/// interpolation between swept frequencies and never a fallback to
+/// the output-referred density or to another analysis.
+///
+/// The stored quantity it derives from, read from the landed code:
+/// with referral on the core stores the pair-referred one-sided
+/// power spectral density (`PnoiseSolution::input_referred` in
+/// `pnoise.rs`, the FULL output density at each output frequency
+/// divided by `|G_{p,κ}(f_in)|^2` over the derived axis
+/// `f_in = f_out - κ*f0`), and the Pnoise arm of `run_bound`
+/// carries it in the summary sweep as the second, `inputReferred`
+/// signal (unit `V^2/Hz` for a voltage probe, `A^2/Hz` for a
+/// current probe, via `source_noise_unit` on the bound circuit).
+/// The persisted result set carries the same values normatively
+/// on the derived `f_in` axis; the summary preview is deliberately
+/// index-aligned on the OUTPUT axis (`pnoise_summary`: preview
+/// index `i` pairs the output-axis coordinate with
+/// `input_referred[i]`, whose normative frequency is `f_in,i`).
+/// Experiments read summaries only (like every measure helper
+/// here), so this helper reads the summary preview. On the
+/// single-frequency run a measure surface builds
+/// (`start == stop == pnoiseFreq`, one point) the preview carries
+/// exactly that one referred sample, so `first` is that sample.
+/// The helper therefore returns `sqrt(first)` -- the square root
+/// of the stored referred PSD -- in probe-referred units, not the
+/// stored squared value itself.
+///
+/// Probe kind and units: [`PnoiseSummary::input_source`] carries
+/// only the bound probe NAME, not its element kind, so this
+/// helper cannot (and does not) distinguish a voltage probe from
+/// a current probe; the returned value is `sqrt(referred PSD)` in
+/// probe-referred units -- `V/sqrt(Hz)` for a voltage probe,
+/// `A/sqrt(Hz)` for a current probe (the probe element kind, and
+/// hence the displayed unit, is discoverable only from the bound
+/// circuit / the signal's stored `V^2/Hz` vs `A^2/Hz` unit, which
+/// the surfaces that bind the circuit know).
+///
+/// The summary shape it adapts to, read from the landed code: a
+/// referral-on PNoise summary carries a [`PnoiseSummary`] block
+/// (`summary.pnoise`, `input_source = Some(..)`, the resolved
+/// output node among its counters -- no per-node traces) together
+/// with a sweep summary holding the `outputDensity` signal and
+/// the index-aligned `inputReferred` preview signal. The strict
+/// gate is therefore the block's presence together with a sweep
+/// AND the block's `input_source` being present (referral on),
+/// and the only node with a defined referred density is the
+/// block's `output_node`: the core periodic noise analysis
+/// computes densities at that one output node only, so any other
+/// node -- including a circuit node the run never measured at --
+/// is the named unknown-node refusal. Experiments measure at the
+/// output node by construction (the surface sets the run's output
+/// node to the measure node per evaluation, exactly as for
+/// [`pnoise_node_density`]); the helper still enforces the gate.
+///
+/// The single-point bound mirrors [`pnoise_node_density`]:
+/// [`Analysis::Pnoise`] is a sweep and this helper carries no
+/// frequency argument with which to select among swept points --
+/// inventing an interpolation or a nearest-point rule would state
+/// a measure value no run defined. It therefore succeeds only
+/// when the `inputReferred` trace carries exactly one sample: the
+/// single-frequency run a measure surface builds as
+/// `start_frequency == stop_frequency == pnoiseFreq` with
+/// `points == 1`, where that one sample's referred PSD is the
+/// density at `pnoiseFreq` (index-aligned preview and derived
+/// axis coincide in count). A multi-point referred trace is a
+/// named error, never a silently chosen endpoint.
+///
+/// Every failure is a named [`SimulationErrorKind::Runtime`] error,
+/// never a silent `NaN` or fallback value:
+///
+/// - the summary carries no PNoise referral traces (a non-PNoise
+///   run: no PNoise block, or no sweep at all, as for an
+///   operating-point summary; OP, DC, tran, PSS, HB, AC, PAC, PXF,
+///   and noise summaries all land here, never falling back to
+///   operating-point voltages, an AC magnitude trace, or the
+///   ordinary noise `inputReferred` signal);
+/// - referral is off (`input_source` is `None` on the PNoise
+///   block): a DISTINCT named refusal, never the no-traces refusal
+///   conflated and never a fallback to `outputDensity`;
+/// - `node` is not the PNoise block's output node, or the sweep
+///   carries no `inputReferred` signal (only the output node's
+///   referred density was computed by the run, and only with
+///   referral on);
+/// - the referred trace is empty;
+/// - the referred trace carries more than one point (see the
+///   single-point bound above);
+/// - the referred value itself is non-finite (a non-finite stored
+///   referred PSD, or a negative stored value whose square root
+///   is not finite).
+pub fn pnoise_referred_density(
+    summary: &SimulationSummary,
+    node: &str,
+) -> Result<f64, SimulationError> {
+    if summary.pnoise.is_none() || summary.sweep.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "summary has no PNoise referral traces for analysis '{}'; \
+             pnoise referred density requires a PNoise run summary",
+            summary.analysis
+        )));
+    }
+    let pnoise = summary.pnoise.as_ref().expect("checked above");
+    let sweep = summary.sweep.as_ref().expect("checked above");
+    if pnoise.input_source.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "PNoise referral is off for analysis '{}' (input_source is None); \
+             pnoise referred density requires a PNoise run with input referral \
+             on (input_source present)",
+            summary.analysis
+        )));
+    }
+    let signal = sweep
+        .signals
+        .iter()
+        .find(|signal| signal.name == "inputReferred");
+    if node != pnoise.output_node || signal.is_none() {
+        return Err(SimulationError::runtime(format!(
+            "unknown node '{node}' in PNoise sweep traces \
+             (expected output node '{}' with density signal 'inputReferred')",
+            pnoise.output_node
+        )));
+    }
+    let signal = signal.expect("checked above");
+    if signal.samples == 0 || signal.preview.is_empty() {
+        return Err(SimulationError::runtime(format!(
+            "PNoise referred density trace for node '{node}' ('inputReferred') is empty"
+        )));
+    }
+    if signal.samples != 1 {
+        return Err(SimulationError::runtime(format!(
+            "PNoise referred density trace for node '{node}' ('inputReferred') has {} points; \
+             pnoise referred density measure supports only single-frequency summaries \
+             (exactly one point)",
+            signal.samples
+        )));
+    }
+    // The stored sample is the pair-referred PSD (V^2/Hz for a
+    // voltage probe, A^2/Hz for a current probe); the measure
+    // value is its square root, the density in probe-referred
+    // units (see above). Exactly one point was enforced above, so
+    // `first` is that sample (and equals `last`).
+    let density = signal.first.sqrt();
+    if !density.is_finite() {
+        return Err(SimulationError::runtime(format!(
+            "PNoise referred density for node '{node}' is a non-finite value {density}"
+        )));
+    }
+    Ok(density)
+}
+
 /// The `k = 0` PAC magnitude of `node` at the first input frequency:
 /// `|V(node)|` of the `k = 0` sideband at `start_frequency` of a PAC
 /// measure run.
@@ -7510,6 +7673,258 @@ mod tests {
             assert_eq!(
                 error.message(),
                 "PNoise density for node 'out' is a non-finite value NaN"
+            );
+        }
+    }
+
+    #[test]
+    fn pnoise_referred_density_is_sqrt_of_single_input_referred_sample_via_run_bound() {
+        // The LTI resistive PNoise fixture (`pnoise_resistive_circuit`)
+        // with referral on at the carrier (`VLO`, kappa = 0): `R1 =
+        // R2 = 1 k` on a 1 kHz LO, single-frequency measure run at
+        // 1700 Hz (clear of the DC crossings at 0/1000/2000 Hz for
+        // `f0 = 1000` Hz, `H = 2`). Analytic OP referred closed form
+        // at kappa = 0: the output PSD is `4 k T (R1||R2) = 4 k T
+        // * 500` and the forward gain from the voltage probe `VLO`
+        // (at the `lo` node) to `out` is the divider
+        // `R2 / (R1 + R2) = 0.5`, so the referred PSD is the output
+        // PSD divided by `0.5^2`, i.e. `4 k T * 2000` -- `V^2/Hz`
+        // for this voltage probe. The 1e-12 S gmin shunt perturbs
+        // the output PSD by ~2e-9 relative (the landed PNoise
+        // resistive derivation, band 5e-9 on the output density)
+        // and the divider gain by ~1e-9 relative; the referred
+        // totals in the landed referral run_bound test are pinned
+        // against OP noise only within 2e-8, so this test uses
+        // that derived 2e-8 relative band on the square root
+        // against the analytic value.
+        const BAND: f64 = 2.0e-8;
+        let root = package_unique_temp();
+        let (circuit, period) = pnoise_resistive_circuit();
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Pnoise {
+                period,
+                harmonics: 2,
+                output_node: "out".to_string(),
+                start_frequency: 1_700.0,
+                stop_frequency: 1_700.0,
+                points: 1,
+                trajectory_steps: 0,
+                input_source: Some("VLO".to_string()),
+                conversion_sideband: 0,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("pnoise referred density summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "pnoise");
+        let block = summary.pnoise().expect("pnoise block");
+        assert_eq!(block.input_source, Some("VLO".to_string()));
+        assert_eq!(block.conversion_sideband, 0);
+        assert_eq!(block.output_node, "out");
+        assert_eq!(block.points, 1, "single-frequency run");
+        assert!(block.integrated_input_variance.is_some());
+        let sweep = summary.sweep().expect("pnoise sweep");
+        assert_eq!(sweep.points, 1, "single-frequency run");
+        assert_eq!(sweep.signals.len(), 2, "output + referred previews");
+        let signal = sweep
+            .signals
+            .iter()
+            .find(|signal| signal.name == "inputReferred")
+            .expect("input referred signal");
+        assert_eq!(signal.unit, "V^2/Hz", "voltage probe");
+        assert_eq!(signal.samples, 1);
+        assert_eq!(signal.preview, vec![(1_700.0, signal.first)]);
+        assert_eq!(signal.first, signal.last);
+
+        let density = pnoise_referred_density(&summary, "out").unwrap();
+        assert_eq!(density, signal.first.sqrt());
+        let output_psd = 4.0
+            * icstudio_models::BOLTZMANN_CONSTANT
+            * icstudio_models::NOMINAL_TEMPERATURE_K
+            * (1_000.0 * 1_000.0 / 2_000.0);
+        let gain = 1_000.0 / (1_000.0 + 1_000.0);
+        let expected_psd = output_psd / (gain * gain);
+        let expected = expected_psd.sqrt();
+        println!("pnoise referred density {density:e}, analytic expected {expected:e}");
+        assert!(
+            (density - expected).abs() / expected <= BAND,
+            "analytic referred density at pnoiseFreq {density} vs {expected}"
+        );
+        assert!(
+            (signal.first - expected_psd).abs() / expected_psd <= BAND,
+            "analytic referred PSD at pnoiseFreq {} vs {expected_psd}",
+            signal.first
+        );
+        // A node the PNoise run did not measure at is unknown here.
+        let error = pnoise_referred_density(&summary, "lo").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "unknown node 'lo' in PNoise sweep traces \
+             (expected output node 'out' with density signal 'inputReferred')"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnoise_referred_density_names_missing_referral_off_unknown_node_empty_multi_and_non_finite()
+    {
+        const NO_REFERRAL: &str = "summary has no PNoise referral traces for analysis";
+        const REQUIRES: &str = "pnoise referred density requires a PNoise run summary";
+        const REFERRAL_OFF: &str = "PNoise referral is off for analysis 'pnoise' \
+             (input_source is None); pnoise referred density requires a PNoise run \
+             with input referral on (input_source present)";
+        // One sweep carrying the output preview plus an
+        // `inputReferred` preview with the given referred values
+        // (the referral-on summary shape), built on a shared axis.
+        let referred_sweep = |referred: &[f64]| {
+            let axis: Vec<f64> = referred
+                .iter()
+                .enumerate()
+                .map(|(i, _)| 100.0 * (i as f64 + 1.0))
+                .collect();
+            SweepSummary {
+                points: referred.len(),
+                sampled: referred.len(),
+                start: axis.first().copied().unwrap_or(0.0),
+                stop: axis.last().copied().unwrap_or(0.0),
+                truncated: false,
+                signals: vec![
+                    signal_summary("outputDensity", "V^2/Hz", &axis, &vec![4.0; referred.len()]),
+                    signal_summary("inputReferred", "V^2/Hz", &axis, referred),
+                ],
+            }
+        };
+        let output_only_sweep = |values: &[f64]| {
+            let axis: Vec<f64> = values
+                .iter()
+                .enumerate()
+                .map(|(i, _)| 100.0 * (i as f64 + 1.0))
+                .collect();
+            SweepSummary {
+                points: values.len(),
+                sampled: values.len(),
+                start: axis.first().copied().unwrap_or(0.0),
+                stop: axis.last().copied().unwrap_or(0.0),
+                truncated: false,
+                signals: vec![signal_summary("outputDensity", "V^2/Hz", &axis, values)],
+            }
+        };
+        let referred_block = || {
+            let mut block = endpoint_pnoise_block();
+            block.input_source = Some("VLO".to_string());
+            block.conversion_sideband = -1;
+            block.integrated_input_variance = Some(0.5);
+            block
+        };
+        let referred_summary = |sweep: Option<SweepSummary>| {
+            let mut summary = endpoint_test_summary("pnoise", None, sweep);
+            summary.pnoise = Some(referred_block());
+            summary
+        };
+        // An operating-point summary: the named no-referral-traces
+        // error.
+        let op = endpoint_test_summary("op", None, None);
+        let error = pnoise_referred_density(&op, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), format!("{NO_REFERRAL} 'op'; {REQUIRES}"));
+        // A noise summary carrying its own `inputReferred` signal
+        // is not a PNoise referral run however similar its traces
+        // look: the strict PNoise-block gate refuses it by name,
+        // never falling back to the ordinary noise signal.
+        let mut noise = endpoint_test_summary("noise", None, Some(referred_sweep(&[9.0])));
+        noise.noise = Some(endpoint_noise_block());
+        let error = pnoise_referred_density(&noise, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_REFERRAL} 'noise'; {REQUIRES}")
+        );
+        // A PNoise-named summary with neither block nor sweep, one
+        // with a block but no sweep, and one with a sweep but no
+        // block are likewise refused.
+        let bare = endpoint_test_summary("pnoise", None, None);
+        let error = pnoise_referred_density(&bare, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_REFERRAL} 'pnoise'; {REQUIRES}")
+        );
+        let block_only = referred_summary(None);
+        let error = pnoise_referred_density(&block_only, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_REFERRAL} 'pnoise'; {REQUIRES}")
+        );
+        let sweep_only = endpoint_test_summary("pnoise", None, Some(referred_sweep(&[9.0])));
+        let error = pnoise_referred_density(&sweep_only, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("{NO_REFERRAL} 'pnoise'; {REQUIRES}")
+        );
+        // Referral off (`input_source` None, the legacy
+        // output-only sweep) is a DISTINCT named refusal -- never
+        // the no-traces refusal, never a fallback to
+        // `outputDensity` -- and it wins over the node check.
+        let mut off = endpoint_test_summary("pnoise", None, Some(output_only_sweep(&[4.0])));
+        off.pnoise = Some(endpoint_pnoise_block());
+        let error = pnoise_referred_density(&off, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(error.message(), REFERRAL_OFF);
+        let error = pnoise_referred_density(&off, "nope").unwrap_err();
+        assert_eq!(error.message(), REFERRAL_OFF);
+        // A valid single-point referral sweep: stored referred
+        // PSD 9.0 (probe units squared, here V^2/Hz) -> density
+        // sqrt(9.0) = 3.0, read from `inputReferred`, never the
+        // output preview's 4.0.
+        let valid = referred_summary(Some(referred_sweep(&[9.0])));
+        assert_eq!(pnoise_referred_density(&valid, "out").unwrap(), 3.0);
+        // Missing node: any node other than the block's output node.
+        let error = pnoise_referred_density(&valid, "nope").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "unknown node 'nope' in PNoise sweep traces \
+             (expected output node 'out' with density signal 'inputReferred')"
+        );
+        // A referral-on sweep carrying no `inputReferred` signal
+        // is the same named unknown-node refusal.
+        let no_referred = referred_summary(Some(output_only_sweep(&[4.0])));
+        let error = pnoise_referred_density(&no_referred, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "unknown node 'out' in PNoise sweep traces \
+             (expected output node 'out' with density signal 'inputReferred')"
+        );
+        // Empty referred trace for the output node.
+        let empty = referred_summary(Some(referred_sweep(&[])));
+        let error = pnoise_referred_density(&empty, "out").unwrap_err();
+        assert_eq!(
+            error.message(),
+            "PNoise referred density trace for node 'out' ('inputReferred') is empty"
+        );
+        // A multi-point referred trace is the named multi-point
+        // refusal mirroring `pnoise_node_density`.
+        let multi = referred_summary(Some(referred_sweep(&[9.0, 4.0, 1.0])));
+        let error = pnoise_referred_density(&multi, "out").unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(
+            error.message(),
+            "PNoise referred density trace for node 'out' ('inputReferred') has 3 points; \
+             pnoise referred density measure supports only single-frequency summaries \
+             (exactly one point)"
+        );
+        // A non-finite stored referred PSD (and a negative one,
+        // whose square root is not finite) is a named error,
+        // never clamped.
+        for stored in [f64::NAN, -1.0] {
+            let failed = referred_summary(Some(referred_sweep(&[stored])));
+            let error = pnoise_referred_density(&failed, "out").unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime);
+            assert_eq!(
+                error.message(),
+                "PNoise referred density for node 'out' is a non-finite value NaN"
             );
         }
     }

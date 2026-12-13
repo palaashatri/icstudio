@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseSteps?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseSteps?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseSteps?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseSteps?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseSteps?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseSteps?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseSteps?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseSteps?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseSteps?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseInputSource?, pnoiseConversionSideband?, pnoiseSteps?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -729,14 +729,60 @@
 //! '<text>': output frequency <freq:e> Hz crosses DC at sideband
 //! k = <k> (f_in + k*f0 = 0 within relative tolerance 1e-9,
 //! f0 = <f0:e> Hz, harmonics = <H>)`; there is no progression
-//! bound to mirror for a single frequency. The remaining PNoise
-//! bounds are NOT mirrored here (runtime-only in the core): the
-//! graded work cap (`points * ((2H + 1) * n)^3 <= 2e9`, needing
-//! the circuit unknown count `n`, as does the shared HB block
-//! cap `(2H + 1) * n <= 900`) is enforced at run time by the
-//! core's `PnoiseOptions::validate`, named through the simulate
-//! arm channels. All three PNoise keys absent stays valid
-//! everywhere (byte-identical legacy specs). The check applies
+//! bound to mirror for a single frequency. The optional referral
+//! keys `pnoiseInputSource` and `pnoiseConversionSideband` are
+//! add-ons within the PNoise mode group, after `pnoiseFreq` and
+//! before `pnoiseSteps`/`persist`: they count as PNoise presence
+//! for the mutual exclusions, do not join the required trio (the
+//! trio alone stays the valid output-referred mode, byte-identical
+//! legacy when no referral key is present), and are validated
+//! after the trio values (including the output DC-crossing bound)
+//! and before `pnoiseSteps`. `pnoiseInputSource` must be a string
+//! and non-blank (`'pnoiseInputSource' must be a string` /
+//! `'pnoiseInputSource' must be a non-blank string` -- blank is
+//! refused at save because, unlike `pacInputSource`, referral has
+//! no core default probe, so the core would name it only at run
+//! time); `pnoiseConversionSideband` must be a signed integer in
+//! `-10..=10` with `|sideband| <= pnoiseHarmonics` for the same
+//! spec (`'pnoiseConversionSideband' must be a signed 64-bit
+//! integer` / `... must be between -10 and 10, found '<text>'` /
+//! `... must be between -<H> and <H> (|pnoiseConversionSideband|
+//! <= pnoiseHarmonics), found '<text>'`), absent the carrier `0`;
+//! a nonzero sideband without a source is the named pair refusal
+//! (`'pnoiseConversionSideband' requires 'pnoiseInputSource':
+//! ...`, mirroring the core pair rule, so explicit `0` without a
+//! source stays the carrier referral-off pair). With referral on,
+//! the derived input frequency `f_in = pnoiseFreq - κ*f0`
+//! (`f0 = 1/pnoisePeriod`) must be finite and positive and clear
+//! of every DC crossing on the derived axis, both mirrored
+//! exactly from the core `"PNoise conversion"` check at the
+//! `1e-9` relative tolerance with the stored `pnoisePeriod`/
+//! `pnoiseFreq`/`pnoiseConversionSideband` texts in the refusals
+//! (see [`experiment_validate_optional_pnoise_keys`]). With
+//! referral on the measure value is instead the input-referred
+//! periodic noise density `sqrt(referred PSD)` at the measure
+//! node at `pnoiseFreq`, read via
+//! `icstudio_spice::pnoise_referred_density` from the summary's
+//! single index-aligned `inputReferred` preview sample -- in
+//! V/sqrt(Hz) for a voltage-source probe and A/sqrt(Hz) for a
+//! current-source probe (the kind comes from the bound circuit;
+//! the summary carries only the probe name, and the persisted
+//! signal, normative on the derived axis, is never read by
+//! experiments). Referral experiments are bound to the HB
+//! trajectory by the surfaces in this slice; `pnoiseSteps`
+//! remains the separate existing trajectory key, validated last
+//! within the group, and this validator (pure values only) does
+//! not refuse a referral+`pnoiseSteps` combination. The remaining
+//! PNoise bounds are NOT mirrored here (runtime-only in the
+//! core): the graded work cap (`points * ((2H + 1) * n)^3 <= 2e9`,
+//! doubled with referral on -- the x2 referral multiplier --
+//! needing the circuit unknown count `n`, as does the shared HB
+//! block cap `(2H + 1) * n <= 900`), the probe-existence check,
+//! and the zero-gain refusal are enforced at run time by the
+//! core's `PnoiseOptions::validate` and bound-circuit resolution,
+//! named through the simulate arm channels. All PNoise keys
+//! (trio and add-ons) absent stays valid everywhere
+//! (byte-identical legacy specs). The check applies
 //! on every kind (corners, montecarlo, optimize, sensitivity,
 //! and yield), at the same point in each branch's ordering after
 //! the PXF keys and before `persist`: temperature, then
@@ -749,15 +795,22 @@
 //! (including all tran, AC, noise, PAC, and PXF errors -- a PXF
 //! error wins over a PNoise/PXF mutual-exclusion refusal) wins
 //! over the PNoise mutual exclusion, which wins over the PNoise
-//! grouping, which wins over the PNoise values, which win over
-//! `persist`.
+//! grouping, which wins over the trio PNoise values, which win
+//! over the referral values (including the derived-axis bounds),
+//! which win over `pnoiseSteps` and `persist`.
 //!
 //! A spec in a PAC, PXF, or PNoise measure mode may also carry
 //! that mode's optional trajectory-steps key -- `pacSteps`,
 //! `pxfSteps`, or `pnoiseSteps`, each independent and
 //! presence-keyed within its mode, after that mode's existing
-//! keys (`pacInputSource`, `pxfPoints`, and `pnoiseFreq`
-//! respectively) and before the next mode and `persist`.
+//! keys (`pacInputSource`, `pxfPoints`, and -- within PNoise, the
+//! trio plus the separate referral keys above -- `pnoiseFreq`
+//! respectively) and before the next mode and `persist`. Within
+//! PNoise the steps key stays last in the group, after the
+//! referral values; referral experiments are bound to the HB
+//! trajectory by the surfaces in this slice (see above), so the
+//! steps key's PSS selection is separate from and unchanged by
+//! the referral keys.
 //! Absent is `0`: the HB trajectory, byte-identical legacy
 //! everywhere (stored bytes, and the legacy mutual-exclusion
 //! group spellings, are unchanged when no steps key is present).
@@ -794,7 +847,8 @@
 //! key), then the existing mode grouping (unchanged: steps does
 //! not join the required-together group, so steps alone without
 //! the mode group is the grouping refusal naming the first
-//! missing required key), then the existing mode values, then
+//! missing required key), then the existing mode values (within
+//! PNoise, then the referral values), then
 //! the steps value (integer, range, floor) last within the
 //! group -- so, cross-mode, a PAC error (including a `pacSteps`
 //! floor error) wins over a PXF mutual exclusion, a PXF error
@@ -813,7 +867,11 @@
 //! JSON keys are omitted only on the HB path), so the
 //! `pac_k0_node_magnitude`/`pxf_first_k0_node_magnitude`/
 //! `pnoise_node_density` measure helpers, whose gates are the
-//! block-and-sweep presence, apply unchanged on the PSS path.
+//! block-and-sweep presence, apply unchanged on the PSS path
+//! (the referral helper `pnoise_referred_density` likewise gates
+//! on block-and-sweep presence plus its referral fields; the
+//! surfaces' HB bound for referral experiments above is a
+//! surface wiring bound, not a helper gate).
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -881,11 +939,19 @@
 //! set (finite positive period and frequency, integer harmonics
 //! in `1..=10`, and no DC-crossing output frequency -- the
 //! DC-crossing rule is mirrored here as a pure function of the
-//! stored values, at the core's `1e-9` relative tolerance) on
-//! every kind, mutually exclusive with every prior measure
-//! selection including PXF -- the PNoise graded work cap and
-//! block cap stay runtime-only, in the core's
-//! `PnoiseOptions::validate`), and an optional per-mode
+//! stored values, at the core's `1e-9` relative tolerance) with the
+//! optional referral add-ons `pnoiseInputSource` (a non-blank
+//! string; blank refused at save, there being no default probe)
+//! and `pnoiseConversionSideband` (a signed integer in `-10..=10`
+//! with `|sideband| <= pnoiseHarmonics`, absent the carrier `0`,
+//! nonzero without a source refused; with referral on the derived
+//! `f_in = pnoiseFreq - κ*f0` positivity and derived-axis
+//! DC-crossing bounds are mirrored at the same `1e-9` tolerance)
+//! on every kind, mutually exclusive with every prior measure
+//! selection including PXF -- the PNoise graded work cap (x2 with
+//! referral on), block cap, probe-existence, and zero-gain bounds
+//! stay runtime-only, in the core's `PnoiseOptions::validate` and
+//! bound-circuit resolution), and an optional per-mode
 //! trajectory-steps key (`pacSteps`/`pxfSteps`/`pnoiseSteps` within
 //! its mode, after that mode's existing keys: an unsigned integer
 //! in `0..=20000`, with a positive count at least
@@ -932,7 +998,9 @@
 //! `pxfStopFrequency`/`pxfPoints` handling (also on every kind,
 //! mutually exclusive with every prior measure selection including
 //! PAC), and the validated required-together
-//! `pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq` handling (also on
+//! `pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq` handling with the
+//! optional referral keys `pnoiseInputSource`/
+//! `pnoiseConversionSideband` (also on
 //! every kind, mutually exclusive with every prior measure
 //! selection including PXF), and the validated optional per-mode
 //! trajectory-steps handling (`pacSteps` within PAC, `pxfSteps`
@@ -3337,8 +3405,10 @@ fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String>
 /// which already depends on this crate; the PXF precedent).
 const PNOISE_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 
-/// Required-together PNoise keys on every kind, mutually exclusive
+/// Required-together PNoise keys (plus the optional referral keys
+/// and `pnoiseSteps`) on every kind, mutually exclusive
 /// with every prior measure selection: all PNoise keys (including
+/// `pnoiseInputSource`, `pnoiseConversionSideband`, and
 /// `pnoiseSteps`) absent is valid
 /// (the legacy non-PNoise measure, byte-identical specs when every
 /// prior selection is also absent); any PNoise key present
@@ -3351,7 +3421,9 @@ const PNOISE_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given
 /// together`, driven wording first, or the autonomous / HB / DC /
 /// tran / AC / noise / PAC / PXF analog, the last naming
-/// `pxfPeriod` against the full PNoise key list). Every kind
+/// `pxfPeriod` against the full PNoise key list present in the
+/// spec -- the trio spelling, gaining each present referral key
+/// and then `pnoiseSteps` in group order). Every kind
 /// branch calls this immediately after
 /// [`experiment_validate_optional_pxf_keys`], so every earlier
 /// check (including all tran, AC, noise, PAC, and PXF errors -- a
@@ -3394,39 +3466,132 @@ const PNOISE_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// frequency <freq:e> Hz crosses DC at sideband k = <k> (f_in +
 /// k*f0 = 0 within relative tolerance 1e-9, f0 = <f0:e> Hz,
 /// harmonics = <H>)`, after the values above; there is no
-/// progression bound for a single frequency. NOT mirrored
-/// (runtime-only in the core, needing the circuit): the graded
-/// work cap (`points * ((2H + 1) * n)^3 <= 2e9`, here a single
-/// point, needing the circuit unknown count `n`, as does the
-/// shared HB block cap `(2H + 1) * n <= 900`);
-/// `PnoiseOptions::validate` in `icstudio-spice` enforces those
-/// at run time, named through the simulate arm channels. The
-/// measure value is the documented invented-but-precise PNoise
-/// definition: the output-referred periodic noise density
-/// `sqrt(PSD)` in V/sqrt(Hz) at the measure node at `pnoiseFreq`,
-/// from a single-frequency PNoise run (`start == stop ==
-/// pnoiseFreq`, one point, output node set to the measure node
-/// per evaluation by the surfaces; the helper itself is
-/// node-agnostic beyond its gate) about the selected trajectory
-/// (`pnoiseSteps` absent/`0` is the HB trajectory, a positive
-/// count the driven-PSS trajectory) -- read via
-/// `icstudio_spice::pnoise_node_density`; a multi-point density
-/// trace is refused by name there. The optional `pnoiseSteps`
-/// key counts as PNoise presence for the mutual exclusion (and
-/// `pacSteps`/`pxfSteps` as PAC/PXF presence in the cross
-/// refusals), does not join the required-together group, and is
-/// validated last within the group (see
-/// [`experiment_validate_trajectory_steps`]).
+/// progression bound for a single frequency. The optional
+/// referral keys `pnoiseInputSource` and
+/// `pnoiseConversionSideband` are add-ons within the PNoise mode
+/// group, after `pnoiseFreq` and before `pnoiseSteps`: they count
+/// as PNoise presence for the mutual exclusion (against every
+/// prior mode, PXF included) and, alone or without the trio, name
+/// themselves in the trio grouping refusal against the first
+/// missing trio key in `pnoisePeriod`, `pnoiseHarmonics`,
+/// `pnoiseFreq` order extended by the group order -- but they do
+/// NOT join the required trio, so the trio alone stays a valid
+/// output-referred (HB-output) mode spec, byte-identical legacy
+/// when no referral key is present. Their values are validated
+/// after the trio values (including the output DC-crossing bound
+/// above) and before `pnoiseSteps`: `pnoiseInputSource` must be a
+/// string (`'pnoiseInputSource' must be a string`) and non-blank
+/// (`'pnoiseInputSource' must be a non-blank string`, the core's
+/// `trim().is_empty()` rule -- blank is refused at save here
+/// because referral has no default probe, unlike `pacInputSource`
+/// whose blank the core `resolve()` defaults; the core names a
+/// blank probe at run time and this mirror refuses it as a pure
+/// value, in the `pxfInputSources[<i>]` non-blank voice);
+/// `pnoiseConversionSideband` must be a signed integer through
+/// [`experiment_signed_integer_value`] (`'pnoiseConversionSideband'
+/// must be a signed 64-bit integer` for a present string, `null`,
+/// boolean, non-finite number text such as `1e999`, or non-integer
+/// number) in `-10..=10` (`'pnoiseConversionSideband' must be
+/// between -10 and 10, found '<text>'`), with
+/// `|pnoiseConversionSideband| <= pnoiseHarmonics` for the same
+/// spec (`'pnoiseConversionSideband' must be between -<H> and <H>
+/// (|pnoiseConversionSideband| <= pnoiseHarmonics), found
+/// '<text>'`, the core harmonic cap as a pure-value mirror);
+/// absent is the carrier `0`. A nonzero sideband without
+/// `pnoiseInputSource` is the named pair refusal
+/// (`'pnoiseConversionSideband' requires 'pnoiseInputSource':
+/// pnoiseConversionSideband '<text>' is nonzero while
+/// pnoiseInputSource is absent; name the independent source
+/// element to drive with a unit phasor for the referral
+/// (pnoiseInputSource), or set pnoiseConversionSideband to 0 or
+/// absent with pnoiseInputSource absent for referral off`),
+/// mirroring the core pair rule exactly, so an explicit `0`
+/// without a source is the carrier referral-off pair and stays
+/// valid. With referral on (a present, non-blank source), the
+/// derived input frequency `f_in = pnoiseFreq - κ*f0`
+/// (`κ = pnoiseConversionSideband` absent/`0` the carrier,
+/// `f0 = 1/pnoisePeriod`) must be finite and positive -- refused
+/// with `'pnoiseConversionSideband' must give a positive derived
+/// input frequency, found pnoisePeriod '<text>', pnoiseFreq
+/// '<text>' and pnoiseConversionSideband '<text>': derived input
+/// frequency f_in = <derived:e> Hz (f_in = pnoiseFreq - κ*f0 with
+/// κ = <κ> and f0 = <f0:e> Hz) must be finite and positive (Hz);
+/// choose a pnoiseConversionSideband/pnoiseFreq pair whose
+/// derived f_in is positive` -- and clear of every DC crossing
+/// on the derived axis, mirrored exactly from the core's
+/// `"PNoise conversion"` check (`|k| <= pnoiseHarmonics`,
+/// [`PNOISE_DC_CROSSING_REL_TOL`], the core formula on the
+/// derived frequency) -- refused with
+/// `'pnoiseConversionSideband' derived input frequency must not
+/// cross DC at a sideband, found pnoisePeriod '<text>',
+/// pnoiseFreq '<text>' and pnoiseConversionSideband '<text>':
+/// derived input frequency <derived:e> Hz crosses DC at sideband
+/// k = <k> (f_in + k*f0 = 0 within relative tolerance 1e-9,
+/// f0 = <f0:e> Hz, harmonics = <H>)`, after the positivity bound.
+/// NOT mirrored (runtime-only in the core, needing the circuit):
+/// the graded work cap (points * ((2H + 1) * n)^3, doubled with
+/// referral on -- the x2 referral multiplier -- here a single
+/// point, needing the circuit unknown count `n`, as do the
+/// referral forward solve and the shared HB block cap
+/// `(2H + 1) * n <= 900`), the probe-existence check (the named
+/// source must be an independent source of the bound circuit),
+/// and the zero-gain refusal; `PnoiseOptions::validate` and the
+/// bound-circuit resolution in `icstudio-spice` enforce those at
+/// run time, named through the simulate arm channels. The
+/// measure values are the documented invented-but-precise PNoise
+/// definitions: with no referral keys, the output-referred
+/// periodic noise density `sqrt(PSD)` in V/sqrt(Hz) at the
+/// measure node at `pnoiseFreq`, from a single-frequency PNoise
+/// run (`start == stop == pnoiseFreq`, one point, output node set
+/// to the measure node per evaluation by the surfaces; the helper
+/// itself is node-agnostic beyond its gate) about the selected
+/// trajectory (`pnoiseSteps` absent/`0` is the HB trajectory, a
+/// positive count the driven-PSS trajectory) -- read via
+/// `icstudio_spice::pnoise_node_density`; with referral on, the
+/// input-referred periodic noise density `sqrt(referred PSD)` at
+/// the measure node at `pnoiseFreq` -- in V/sqrt(Hz) for a
+/// voltage-source probe and A/sqrt(Hz) for a current-source probe
+/// (the probe kind comes from the bound circuit; the summary
+/// carries only the probe name) -- from the same single-frequency
+/// run built with `input_source = Some(pnoiseInputSource)` and
+/// `conversion_sideband = κ`, read via
+/// `icstudio_spice::pnoise_referred_density` from the summary's
+/// single index-aligned `inputReferred` preview sample (the
+/// persisted signal is normative on the derived axis; experiments
+/// read summaries only). Referral experiments are bound to the
+/// HB trajectory by the surfaces in this slice (a PSS-trajectory
+/// referred run is not wired); `pnoiseSteps` remains the separate
+/// existing trajectory key and is validated last within the
+/// group, unchanged for trio-only specs -- this validator mirrors
+/// pure values only and does not refuse a referral+`pnoiseSteps`
+/// combination, which the surfaces' HB bound governs at run time
+/// (the runtime-only split above). A multi-point density trace
+/// is refused by name in both helpers. The optional
+/// `pnoiseSteps` key counts as PNoise presence for the mutual
+/// exclusion (and `pacSteps`/`pxfSteps` as PAC/PXF presence in
+/// the cross refusals), does not join the required-together
+/// group, and is validated last within the group (see
+/// [`experiment_validate_trajectory_steps`]). Ordering within
+/// the group is therefore: mutual exclusion (any PNoise key,
+/// referral keys included, against every prior mode), then the
+/// trio grouping, then the trio values (including the output
+/// DC-crossing bound), then the referral values (source, sideband
+/// integer/range/harmonic-cap/pair, derived positivity, derived
+/// DC-crossing), then `pnoiseSteps`, then `persist` -- so every
+/// PXF error wins over a PNoise mutual refusal, a PNoise mutual
+/// refusal wins over the trio grouping, the trio values win over
+/// referral values, and a referral DC-crossing refusal wins over
+/// `persist`.
 fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), String> {
     /// Stored-spec spelling of the PNoise key group as it appears
-    /// in the mutual-exclusion refusals. The legacy spelling (no
-    /// steps key) is kept byte-identical when `pnoiseSteps` is
-    /// absent; when present the spelling gains `/pnoiseSteps` (the
-    /// steps key lives within the PNoise group, after
-    /// `pnoiseFreq`). The PAC/PXF group spellings in the cross
-    /// refusals follow the same rule for `pacSteps`/`pxfSteps`.
+    /// in the mutual-exclusion refusals (built dynamically in the
+    /// body below): the legacy spelling is kept byte-identical
+    /// when no add-on key is present; present referral keys gain
+    /// `/pnoiseInputSource` and/or `/pnoiseConversionSideband`
+    /// after `pnoiseFreq`, and a present `pnoiseSteps` gains
+    /// `/pnoiseSteps` last. The PAC/PXF group spellings in the
+    /// cross refusals follow the same rule for `pacSteps`/`pxfSteps`.
     const PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
-    const PNOISE_KEYS_WITH_STEPS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseSteps";
     const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
                             pacPoints/pacInputSource";
     const PAC_KEYS_WITH_STEPS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/\
@@ -3435,11 +3600,22 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
                             pxfStopFrequency/pxfPoints";
     const PXF_KEYS_WITH_STEPS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/\
                                        pxfStartFrequency/pxfStopFrequency/pxfPoints/pxfSteps";
-    let pnoise_keys = if spec.get("pnoiseSteps").is_some() {
-        PNOISE_KEYS_WITH_STEPS
-    } else {
-        PNOISE_KEYS
-    };
+    // The PNoise group spelling gains each present add-on key in
+    // group order (referral keys after `pnoiseFreq`, then the
+    // trajectory-steps key last): no add-on present is the legacy
+    // spelling byte-identical, steps alone gains only `/pnoiseSteps`
+    // (the landed trajectory spelling), and referral keys alone (or
+    // with steps) gain their segments in that order.
+    let mut pnoise_keys = PNOISE_KEYS.to_string();
+    if spec.get("pnoiseInputSource").is_some() {
+        pnoise_keys.push_str("/pnoiseInputSource");
+    }
+    if spec.get("pnoiseConversionSideband").is_some() {
+        pnoise_keys.push_str("/pnoiseConversionSideband");
+    }
+    if spec.get("pnoiseSteps").is_some() {
+        pnoise_keys.push_str("/pnoiseSteps");
+    }
     let pac_keys = if spec.get("pacSteps").is_some() {
         PAC_KEYS_WITH_STEPS
     } else {
@@ -3454,6 +3630,11 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
         ("pnoisePeriod", spec.get("pnoisePeriod")),
         ("pnoiseHarmonics", spec.get("pnoiseHarmonics")),
         ("pnoiseFreq", spec.get("pnoiseFreq")),
+        ("pnoiseInputSource", spec.get("pnoiseInputSource")),
+        (
+            "pnoiseConversionSideband",
+            spec.get("pnoiseConversionSideband"),
+        ),
         ("pnoiseSteps", spec.get("pnoiseSteps")),
     ];
     if keys.iter().all(|(_, value)| value.is_none()) {
@@ -3534,8 +3715,10 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
         ));
     }
     // The three required keys are required-together (all-or-none);
-    // `pnoiseSteps` is optional within the mode and does not join
-    // the required group (it still counts as PNoise presence).
+    // the referral keys and `pnoiseSteps` are optional within the
+    // mode and do not join the required group (they still count as
+    // PNoise presence above, so e.g. `pnoiseInputSource` alone names
+    // itself against the first missing required key here).
     let required = &keys[..3];
     if required.iter().any(|(_, value)| value.is_none()) {
         let present = keys
@@ -3604,8 +3787,113 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
             ));
         }
     }
+    // Referral values, after the trio values (including the output
+    // DC-crossing bound above) and before the trajectory-steps key
+    // (see the doc comment): the source string first, then the
+    // sideband integer/range/harmonic-cap/pair rules, then -- with
+    // referral on -- the derived-axis positivity and DC-crossing
+    // bounds mirrored exactly from the core conversion check.
+    let source = keys[3].1;
+    let sideband = keys[4].1;
+    if let Some(source) = source {
+        let text = experiment_string_value(source, "pnoiseInputSource")?;
+        // Blank/whitespace is refused here (unlike `pacInputSource`,
+        // whose blank has a core `resolve()` default): referral has
+        // no default probe, so the core names a blank probe at run
+        // time and this validator refuses it at save as a pure value
+        // (the `pxfInputSources[<i>]` non-blank wording).
+        if text.trim().is_empty() {
+            return Err("'pnoiseInputSource' must be a non-blank string".to_string());
+        }
+    }
+    // The conversion sideband: absent is the carrier `0`. A present
+    // value must be a signed integer (through
+    // [`experiment_signed_integer_value`]) in `-10..=10`, with
+    // `|sideband| <= pnoiseHarmonics` for the same spec (the core
+    // harmonic cap, a pure-value mirror); a nonzero sideband
+    // without a source is the named pair refusal, mirroring the
+    // core pair rule exactly (an explicit `0` without a source is
+    // the carrier referral-off pair and stays valid).
+    let mut conversion_sideband: i64 = 0;
+    let mut sideband_text = "0";
+    if let Some(sideband) = sideband {
+        let value = experiment_signed_integer_value(sideband, "pnoiseConversionSideband")?;
+        // The signed parse already proved the value is a JSON
+        // number, so its stored text is available for the named
+        // range refusals (the harmonics precedent).
+        let found = match sideband {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => {
+                return Err(
+                    "'pnoiseConversionSideband' must be a signed 64-bit integer".to_string()
+                );
+            }
+        };
+        sideband_text = found;
+        if !(-10..=10).contains(&value) {
+            return Err(format!(
+                "'pnoiseConversionSideband' must be between -10 and 10, found '{found}'"
+            ));
+        }
+        let harmonics_i64 = harmonics_value as i64;
+        if value.abs() > harmonics_i64 {
+            return Err(format!(
+                "'pnoiseConversionSideband' must be between -{harmonics_i64} and \
+                 {harmonics_i64} (|pnoiseConversionSideband| <= pnoiseHarmonics), \
+                 found '{found}'"
+            ));
+        }
+        conversion_sideband = value;
+        if source.is_none() && value != 0 {
+            return Err(format!(
+                "'pnoiseConversionSideband' requires 'pnoiseInputSource': \
+                 pnoiseConversionSideband '{found}' is nonzero while \
+                 pnoiseInputSource is absent; name the independent source \
+                 element to drive with a unit phasor for the referral \
+                 (pnoiseInputSource), or set pnoiseConversionSideband to 0 \
+                 or absent with pnoiseInputSource absent for referral off"
+            ));
+        }
+    }
+    if source.is_some() {
+        // Derived input axis f_in = pnoiseFreq - κ*f0 (single
+        // frequency), mirrored exactly from the core conversion
+        // check: finite and positive first, then clear of every
+        // DC crossing under the core's relative tolerance and
+        // formula (crossing = -k*f0, tolerance = 1e-9 *
+        // max(|f_in|, |crossing|), refuse when |f_in - crossing|
+        // <= tolerance), for |k| <= H.
+        let derived = freq_value - conversion_sideband as f64 * f0;
+        if !derived.is_finite() || derived <= 0.0 {
+            return Err(format!(
+                "'pnoiseConversionSideband' must give a positive derived input \
+                 frequency, found pnoisePeriod '{period_text}', pnoiseFreq \
+                 '{freq_text}' and pnoiseConversionSideband '{sideband_text}': \
+                 derived input frequency f_in = {derived:e} Hz (f_in = \
+                 pnoiseFreq - κ*f0 with κ = {conversion_sideband} and \
+                 f0 = {f0:e} Hz) must be finite and positive (Hz); choose a \
+                 pnoiseConversionSideband/pnoiseFreq pair whose derived f_in \
+                 is positive"
+            ));
+        }
+        for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+            let crossing = -(k as f64) * f0;
+            let tolerance = PNOISE_DC_CROSSING_REL_TOL * derived.abs().max(crossing.abs());
+            if (derived - crossing).abs() <= tolerance {
+                return Err(format!(
+                    "'pnoiseConversionSideband' derived input frequency must not \
+                     cross DC at a sideband, found pnoisePeriod '{period_text}', \
+                     pnoiseFreq '{freq_text}' and pnoiseConversionSideband \
+                     '{sideband_text}': derived input frequency {derived:e} Hz \
+                     crosses DC at sideband k = {k} (f_in + k*f0 = 0 within \
+                     relative tolerance {PNOISE_DC_CROSSING_REL_TOL:e}, \
+                     f0 = {f0:e} Hz, harmonics = {harmonics_value})"
+                ));
+            }
+        }
+    }
     // The optional trajectory-steps key, last within the PNoise group.
-    if let Some(steps) = keys[3].1 {
+    if let Some(steps) = keys[5].1 {
         experiment_validate_trajectory_steps(
             steps,
             "pnoiseSteps",
@@ -3653,6 +3941,33 @@ pub fn experiment_integer_value(value: &JsonValue, label: &str) -> Result<u64, S
                 && (0.0..=u64::MAX as f64).contains(&number) =>
         {
             Ok(number as u64)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Signed-integer JSON number (the PNoise conversion sideband
+/// `pnoiseConversionSideband`): an integer-valued number,
+/// canonicalized to its `i64` value so spellings like `-2.0` run
+/// identically to `-2`, mirroring [`experiment_integer_value`] in
+/// the signed voice (`'<label>' must be a signed 64-bit integer`
+/// for a present string, `null`, boolean, non-finite number text
+/// such as `1e999`, or non-integer number).
+pub fn experiment_signed_integer_value(value: &JsonValue, label: &str) -> Result<i64, String> {
+    let invalid = || format!("'{label}' must be a signed 64-bit integer");
+    let JsonValue::Number(raw) = value else {
+        return Err(invalid());
+    };
+    if let Ok(integer) = raw.parse::<i64>() {
+        return Ok(integer);
+    }
+    match raw.parse::<f64>() {
+        Ok(number)
+            if number.is_finite()
+                && number.fract() == 0.0
+                && (i64::MIN as f64..=i64::MAX as f64).contains(&number) =>
+        {
+            Ok(number as i64)
         }
         _ => Err(invalid()),
     }
@@ -10128,6 +10443,607 @@ mod tests {
                     "{name}: {error}"
                 );
             }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pnoise_referral_keys_are_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        // A full PNoise extra (the trio plus a raw referral suffix),
+        // built from raw JSON value texts so wrong-type cases stay
+        // exact.
+        let trio_ref = |period: &str, harmonics: &str, freq: &str, extra: &str| {
+            format!(
+                r##","pnoisePeriod":{period},"pnoiseHarmonics":{harmonics},"pnoiseFreq":{freq}{extra}"##
+            )
+        };
+        let valid_pac = r##","pacPeriod":1e-3,"pacHarmonics":1,"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2"##;
+        let valid_pxf = r##","pxfPeriod":1e-3,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":300,"pxfStopFrequency":1700,"pxfPoints":2"##;
+        const GROUP_SUFFIX: &str =
+            "pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given together";
+        const MUTUAL_AC_REF_SOURCE: &str = "'acFreq'/'pnoisePeriod' are mutually exclusive; \
+             acFreq and pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseInputSource must not \
+             be given together";
+        const MUTUAL_DRIVEN_REF_SOURCE: &str = "'pssPeriod'/'pnoisePeriod' are mutually \
+             exclusive; pssPeriod/pssTimeStep and \
+             pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseInputSource must not be given \
+             together";
+        const MUTUAL_DRIVEN_REF_SIDEBAND: &str = "'pssPeriod'/'pnoisePeriod' are mutually \
+             exclusive; pssPeriod/pssTimeStep and \
+             pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseConversionSideband must not be \
+             given together";
+        const MUTUAL_PAC_REF_SOURCE: &str = "'pacPeriod'/'pnoisePeriod' are mutually \
+             exclusive; pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+             pacPoints/pacInputSource and \
+             pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseInputSource must not be given \
+             together";
+        const MUTUAL_PXF_REF_BOTH: &str = "'pxfPeriod'/'pnoisePeriod' are mutually exclusive; \
+             pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/\
+             pxfPoints and \
+             pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseInputSource/\
+             pnoiseConversionSideband must not be given together";
+        const PAIR_NO_SOURCE: &str = "'pnoiseConversionSideband' requires \
+             'pnoiseInputSource': pnoiseConversionSideband '1' is nonzero while \
+             pnoiseInputSource is absent; name the independent source element to drive \
+             with a unit phasor for the referral (pnoiseInputSource), or set \
+             pnoiseConversionSideband to 0 or absent with pnoiseInputSource absent for \
+             referral off";
+        const DERIVED_NEGATIVE: &str = "'pnoiseConversionSideband' must give a positive \
+             derived input frequency, found pnoisePeriod '1e-3', pnoiseFreq '300' and \
+             pnoiseConversionSideband '1': derived input frequency f_in = -7e2 Hz \
+             (f_in = pnoiseFreq - κ*f0 with κ = 1 and f0 = 1e3 Hz) must be finite and \
+             positive (Hz); choose a pnoiseConversionSideband/pnoiseFreq pair whose \
+             derived f_in is positive";
+        const DERIVED_DC_CROSSING: &str = "'pnoiseConversionSideband' derived input \
+             frequency must not cross DC at a sideband, found pnoisePeriod '1e-3', \
+             pnoiseFreq '10000' and pnoiseConversionSideband '5': derived input \
+             frequency 5e3 Hz crosses DC at sideband k = -5 (f_in + k*f0 = 0 within \
+             relative tolerance 1e-9, f0 = 1e3 Hz, harmonics = 5)";
+        const OUTPUT_DC_CROSSING: &str = "'pnoiseFreq' must not cross DC at a sideband, \
+             found pnoisePeriod '1e-3' and pnoiseFreq '1000': output frequency 1e3 Hz \
+             crosses DC at sideband k = -1 (f_in + k*f0 = 0 within relative tolerance \
+             1e-9, f0 = 1e3 Hz, harmonics = 1)";
+        // Valid referral sets round-trip save/open on every kind
+        // with their exact stored texts preserved; the trio-only
+        // set stores no referral key at all (byte-identical
+        // legacy), a source-only set stores no sideband key
+        // (absent = the carrier 0), and an explicit sideband 0
+        // without a source is the carrier referral-off pair.
+        let root = temporary("pnoise-ref-keys-ok");
+        for (kind, template) in templates {
+            for (suffix, extra, needles) in [
+                (
+                    "trio-only",
+                    trio_ref("1e-3", "2", "1700", ""),
+                    vec![r#""pnoiseFreq":1700"#],
+                ),
+                (
+                    "source-only",
+                    trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":"VLO""##),
+                    vec![r#""pnoiseInputSource":"VLO""#],
+                ),
+                (
+                    "source-neg-sideband",
+                    trio_ref(
+                        "1e-3",
+                        "2",
+                        "1700",
+                        r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":-1"##,
+                    ),
+                    vec![
+                        r#""pnoiseInputSource":"VLO""#,
+                        r#""pnoiseConversionSideband":-1"#,
+                    ],
+                ),
+                (
+                    "source-zero-sideband",
+                    trio_ref(
+                        "1e-3",
+                        "2",
+                        "1700",
+                        r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":0"##,
+                    ),
+                    vec![r#""pnoiseConversionSideband":0"#],
+                ),
+                (
+                    "zero-sideband-no-source",
+                    trio_ref("1e-3", "2", "1700", r##","pnoiseConversionSideband":0"##),
+                    vec![r#""pnoiseConversionSideband":0"#],
+                ),
+                (
+                    "source-pos-sideband",
+                    trio_ref(
+                        "1e-3",
+                        "2",
+                        "1700",
+                        r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":1"##,
+                    ),
+                    vec![r#""pnoiseConversionSideband":1"#],
+                ),
+                (
+                    "source-sideband-steps",
+                    trio_ref(
+                        "1e-3",
+                        "2",
+                        "1700",
+                        r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":-1,"pnoiseSteps":100"##,
+                    ),
+                    vec![r#""pnoiseConversionSideband":-1"#, r#""pnoiseSteps":100"#],
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}: {}",
+                    experiment_validate_spec(kind, &spec).unwrap_err()
+                );
+                let name = format!("{kind}-pnoise-ref-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                for needle in &needles {
+                    assert!(text.contains(needle), "{kind} {suffix}: {text}");
+                }
+                assert!(
+                    text.contains(r#""pnoisePeriod":1e-3"#),
+                    "{kind} {suffix}: {text}"
+                );
+                match suffix {
+                    "trio-only" => {
+                        assert!(!text.contains("pnoiseInputSource"), "{kind}: {text}");
+                        assert!(!text.contains("pnoiseConversionSideband"), "{kind}: {text}");
+                    }
+                    "source-only" => {
+                        assert!(!text.contains("pnoiseConversionSideband"), "{kind}: {text}");
+                    }
+                    "zero-sideband-no-source" => {
+                        assert!(!text.contains("pnoiseInputSource"), "{kind}: {text}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Referral keys alone (or with an incomplete trio) are the
+        // trio grouping refusal -- they count as PNoise presence
+        // but do not satisfy the trio -- naming the first present
+        // key (in group order) and the first missing trio key, on
+        // every kind.
+        let grouping_cases: Vec<(String, String)> = vec![
+            (
+                r##","pnoiseInputSource":"VLO""##.to_string(),
+                format!("'pnoiseInputSource' requires 'pnoisePeriod'; {GROUP_SUFFIX}"),
+            ),
+            (
+                r##","pnoiseConversionSideband":-1"##.to_string(),
+                format!("'pnoiseConversionSideband' requires 'pnoisePeriod'; {GROUP_SUFFIX}"),
+            ),
+            (
+                r##","pnoisePeriod":1e-3,"pnoiseHarmonics":2,"pnoiseInputSource":"VLO""##
+                    .to_string(),
+                format!("'pnoisePeriod' requires 'pnoiseFreq'; {GROUP_SUFFIX}"),
+            ),
+            (
+                r##","pnoiseFreq":1700,"pnoiseInputSource":"VLO""##.to_string(),
+                format!("'pnoiseFreq' requires 'pnoisePeriod'; {GROUP_SUFFIX}"),
+            ),
+        ];
+        for (kind, template) in templates {
+            for (extra, needle) in &grouping_cases {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    *needle,
+                    "{kind} {extra}"
+                );
+            }
+        }
+
+        // Wrong-typed, blank, out-of-range, pair, and derived-axis
+        // referral values are the named refusals on every kind.
+        let value_cases: Vec<(String, String)> = vec![
+            (
+                trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":123"##),
+                "'pnoiseInputSource' must be a string".to_string(),
+            ),
+            (
+                trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":null"##),
+                "'pnoiseInputSource' must be a string".to_string(),
+            ),
+            (
+                trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":true"##),
+                "'pnoiseInputSource' must be a string".to_string(),
+            ),
+            (
+                trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":["VLO"]"##),
+                "'pnoiseInputSource' must be a string".to_string(),
+            ),
+            (
+                trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":"""##),
+                "'pnoiseInputSource' must be a non-blank string".to_string(),
+            ),
+            (
+                trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":"  ""##),
+                "'pnoiseInputSource' must be a non-blank string".to_string(),
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "2",
+                    "1700",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":"-1""##,
+                ),
+                "'pnoiseConversionSideband' must be a signed 64-bit integer".to_string(),
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "2",
+                    "1700",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":null"##,
+                ),
+                "'pnoiseConversionSideband' must be a signed 64-bit integer".to_string(),
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "2",
+                    "1700",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":true"##,
+                ),
+                "'pnoiseConversionSideband' must be a signed 64-bit integer".to_string(),
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "2",
+                    "1700",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":1.5"##,
+                ),
+                "'pnoiseConversionSideband' must be a signed 64-bit integer".to_string(),
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "2",
+                    "1700",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":1e999"##,
+                ),
+                "'pnoiseConversionSideband' must be a signed 64-bit integer".to_string(),
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "10",
+                    "1700",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":11"##,
+                ),
+                "'pnoiseConversionSideband' must be between -10 and 10, found '11'".to_string(),
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "10",
+                    "1700",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":-11"##,
+                ),
+                "'pnoiseConversionSideband' must be between -10 and 10, found '-11'".to_string(),
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "2",
+                    "1700",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":3"##,
+                ),
+                "'pnoiseConversionSideband' must be between -2 and 2 \
+                 (|pnoiseConversionSideband| <= pnoiseHarmonics), found '3'"
+                    .to_string(),
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "2",
+                    "1700",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":-3"##,
+                ),
+                "'pnoiseConversionSideband' must be between -2 and 2 \
+                 (|pnoiseConversionSideband| <= pnoiseHarmonics), found '-3'"
+                    .to_string(),
+            ),
+            (
+                trio_ref("1e-3", "2", "1700", r##","pnoiseConversionSideband":1"##),
+                PAIR_NO_SOURCE.to_string(),
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "2",
+                    "300",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":1"##,
+                ),
+                DERIVED_NEGATIVE.to_string(),
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "5",
+                    "10000",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":5"##,
+                ),
+                DERIVED_DC_CROSSING.to_string(),
+            ),
+        ];
+        for (kind, template) in templates {
+            for (extra, needle) in &value_cases {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    *needle,
+                    "{kind} {extra}"
+                );
+            }
+        }
+        // Representative referral refusals store nothing at save
+        // (corners exemplar, mirroring the trio test's shape).
+        for (extra, needle) in [
+            (
+                trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":"  ""##),
+                "'pnoiseInputSource' must be a non-blank string",
+            ),
+            (
+                trio_ref(
+                    "1e-3",
+                    "5",
+                    "10000",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":5"##,
+                ),
+                DERIVED_DC_CROSSING,
+            ),
+        ] {
+            let spec = parse(&templates[0].1.replace("__EXTRA__", &extra)).unwrap();
+            let directory = temporary("pnoise-ref-keys-bad-value");
+            let error = ExperimentStore::save_new(&directory, "bad", "corners", &spec).unwrap_err();
+            assert_eq!(error.to_string(), needle, "{extra}");
+            assert!(!ExperimentStore::root(&directory).exists(), "{extra}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // Referral keys count as PNoise presence for the mutual
+        // exclusions against every prior mode (PXF included), with
+        // the group spelling gaining the present referral keys,
+        // on every kind. Mutual wins over grouping.
+        let mutual_cases: Vec<(String, &str)> = vec![
+            (
+                r##","acFreq":1000,"pnoiseInputSource":"VLO""##.to_string(),
+                MUTUAL_AC_REF_SOURCE,
+            ),
+            (
+                r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pnoiseConversionSideband":-1"##
+                    .to_string(),
+                MUTUAL_DRIVEN_REF_SIDEBAND,
+            ),
+            (
+                format!(
+                    r##"{valid_pac}{}"##,
+                    trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":"VLO""##)
+                ),
+                MUTUAL_PAC_REF_SOURCE,
+            ),
+            (
+                format!(
+                    r##"{valid_pxf}{}"##,
+                    trio_ref(
+                        "1e-3",
+                        "2",
+                        "1700",
+                        r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":-1"##
+                    )
+                ),
+                MUTUAL_PXF_REF_BOTH,
+            ),
+        ];
+        for (kind, template) in templates {
+            for (extra, needle) in &mutual_cases {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    *needle,
+                    "{kind} {extra}"
+                );
+            }
+        }
+
+        // Ordering (corners exemplars): PXF errors win over the
+        // PNoise mutual exclusion; the PNoise mutual exclusion
+        // wins over the trio grouping and over referral values;
+        // the trio grouping wins over referral values; the trio
+        // values (including the output DC-crossing bound) win over
+        // referral values; referral values (including the derived
+        // bounds) win over `pnoiseSteps` and `persist`; a valid
+        // referral set reaches `pnoiseSteps`/`persist`.
+        let ordering: Vec<(String, String)> = vec![
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":1e-3{}}}"##,
+                    trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":"VLO""##)
+                ),
+                "'pxfPeriod' requires 'pxfHarmonics'; pxfPeriod, pxfHarmonics, \
+                 pxfInputSources, pxfStartFrequency, pxfStopFrequency and pxfPoints \
+                 must be given together"
+                    .to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":"bad","pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":300,"pxfStopFrequency":1700,"pxfPoints":2{}}}"##,
+                    trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":"VLO""##)
+                ),
+                "'pxfPeriod' must be a finite number".to_string(),
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","acFreq":1000,"pnoiseInputSource":"VLO","persist":"yes"}"#.to_string(),
+                MUTUAL_AC_REF_SOURCE.to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6{},"persist":"yes"}}"##,
+                    trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":"""##)
+                ),
+                MUTUAL_DRIVEN_REF_SOURCE.to_string(),
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoiseInputSource":"","persist":"yes"}"#.to_string(),
+                format!("'pnoiseInputSource' requires 'pnoisePeriod'; {GROUP_SUFFIX}"),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"##,
+                    trio_ref(r#""bad""#, "2", "1700", r##","pnoiseInputSource":"""##)
+                ),
+                "'pnoisePeriod' must be a finite number".to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"##,
+                    trio_ref("1e-3", "1", "1000", r##","pnoiseInputSource":"""##)
+                ),
+                OUTPUT_DC_CROSSING.to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{}}}"##,
+                    trio_ref(
+                        "1e-3",
+                        "2",
+                        "1700",
+                        r##","pnoiseInputSource":"","pnoiseSteps":20001"##
+                    )
+                ),
+                "'pnoiseInputSource' must be a non-blank string".to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"##,
+                    trio_ref(
+                        "1e-3",
+                        "5",
+                        "10000",
+                        r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":5"##
+                    )
+                ),
+                DERIVED_DC_CROSSING.to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"##,
+                    trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":"""##)
+                ),
+                "'pnoiseInputSource' must be a non-blank string".to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{}}}"##,
+                    trio_ref(
+                        "1e-3",
+                        "2",
+                        "1700",
+                        r##","pnoiseInputSource":"VLO","pnoiseSteps":20001"##
+                    )
+                ),
+                "'pnoiseSteps' must be between 0 and 20000, found '20001'".to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"##,
+                    trio_ref(
+                        "1e-3",
+                        "2",
+                        "1700",
+                        r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":-1"##
+                    )
+                ),
+                "'persist' must be a boolean".to_string(),
+            ),
+        ];
+        for (text, needle) in &ordering {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                *needle,
+                "{text}"
+            );
+        }
+
+        // The same referral refusals fire at open of a hand-written
+        // stored file (corners exemplar).
+        let root = temporary("pnoise-ref-keys-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (case, extra, needle) in [
+            (
+                "blank-source",
+                trio_ref("1e-3", "2", "1700", r##","pnoiseInputSource":"  ""##),
+                "'pnoiseInputSource' must be a non-blank string".to_string(),
+            ),
+            (
+                "derived-dc",
+                trio_ref(
+                    "1e-3",
+                    "5",
+                    "10000",
+                    r##","pnoiseInputSource":"VLO","pnoiseConversionSideband":5"##,
+                ),
+                DERIVED_DC_CROSSING.to_string(),
+            ),
+            (
+                "source-alone",
+                r##","pnoiseInputSource":"VLO""##.to_string(),
+                format!("'pnoiseInputSource' requires 'pnoisePeriod'; {GROUP_SUFFIX}"),
+            ),
+        ] {
+            let name = format!("{case}-pnoise-ref-corners");
+            let spec_text = templates[0].1.replace("__EXTRA__", &extra);
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                format!(r#"{{"kind":"corners","spec":{spec_text}}}"#),
+            )
+            .unwrap();
+            let error = ExperimentStore::open(&root, &name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid spec for kind 'corners': {needle}")),
+                "{name}: {error}"
+            );
         }
         std::fs::remove_dir_all(root).unwrap();
     }
