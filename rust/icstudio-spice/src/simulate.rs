@@ -28,8 +28,8 @@ use icstudio_schematic::{
 
 use crate::{
     AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, DiodeModel, Element, HbOptions,
-    MosfetModel, NoiseResult, PacOptions, PacSolution, PssOptions, PxfOptions, PxfSolution,
-    SimError, SolverKind, TransientSolution, VerilogAModule, from_netlist,
+    MosfetModel, NoiseResult, PacOptions, PacSolution, PacTrajectory, PssOptions, PxfOptions,
+    PxfSolution, SimError, SolverKind, TransientSolution, VerilogAModule, from_netlist,
     from_netlist_with_model_package,
 };
 
@@ -124,19 +124,45 @@ pub enum Analysis {
         points: usize,
     },
     /// Periodic AC (PAC): the small-signal sideband response about
-    /// the harmonic-balance periodic steady state at the LO period
-    /// (`1/period`, exactly as in [`Self::Hb`]), for the input
+    /// a periodic steady-state trajectory at the LO period
+    /// (`1/period`, exactly as in [`Self::Hb`]) selected by
+    /// `trajectory_steps`, for the input
     /// frequencies log-spaced over
     /// `start_frequency..=stop_frequency` (`points` points, through
     /// the core's `ac_frequencies`). For each input frequency the
     /// response is solved at the sidebands `f_in + k*f0`,
     /// `k = -H..=H` (the core [`crate::PacOptions`] cap `H` in
-    /// `1..=10` applies, with the derived sample count
-    /// `M = 3 * (2H + 1)` not stored or folded separately).
+    /// `1..=10` applies; on the HB trajectory the derived sample
+    /// count `M = 3 * (2H + 1)` is not stored or folded separately,
+    /// and on the PSS trajectory the sample count is
+    /// `trajectory_steps`).
     ///
-    /// Experiments are deferred (Phase 1): no
-    /// experiment/measurement surface is wired to PAC runs in this
-    /// slice, only the analysis, its bounded PAC summary block, its
+    /// Trajectory selection: `trajectory_steps == 0` selects the
+    /// harmonic-balance trajectory ([`PacTrajectory::Hb`], the
+    /// historical default); `trajectory_steps > 0` selects the
+    /// driven-PSS shooting trajectory
+    /// ([`PacTrajectory::Pss`] with
+    /// `steps_per_period == trajectory_steps`, time step
+    /// `period / trajectory_steps`), subject to the core caps
+    /// `4 * harmonics + 1 <= trajectory_steps <= 20_000`
+    /// ([`PacTrajectory::validate`], surfacing as named runtime
+    /// errors). The PSS path admits periodic pulse LO sources the
+    /// HB path rejects by name; both behaviours are preserved per
+    /// mode (the sine-only HB source rules apply only on the HB
+    /// path). Cost caveat, stated honestly: the PSS trajectory is
+    /// one shooting run at `trajectory_steps` steps (period
+    /// evaluations each integrating that many steps, including
+    /// finite-difference shooting-Jacobian columns) and is NOT
+    /// counted in the PAC block-work cap, so the step count is
+    /// capped separately above; the spike's measured wall times
+    /// are on warmup-converged fixtures, and the finite-difference
+    /// shooting cost at large step counts is unmeasured beyond
+    /// those fixtures.
+    ///
+    /// Experiments remain HB-trajectory only (deferred
+    /// PSS-trajectory experiments): no experiment/measurement
+    /// surface is wired to PSS-trajectory PAC runs in this slice,
+    /// only the analysis, its bounded PAC summary block, its
     /// summary sweep, and its persisted result set. The summary
     /// sweep is a `k = 0` preview only (`<node>|mag|` signals, the
     /// AC precedent, under the [`MAX_SUMMARY_SIGNALS`] cap); the
@@ -146,9 +172,10 @@ pub enum Analysis {
     /// DC-crossing caps are inherited from
     /// [`crate::PacOptions::validate`] and surface as named errors;
     /// the sideband tail ratios are reported, not gated (the spike
-    /// S4 decision), in both the PAC and the underlying HB ratios.
+    /// S4 decision), in both the PAC and the underlying trajectory
+    /// ratios.
     Pac {
-        /// LO period in seconds (the HB trajectory period).
+        /// LO period in seconds (the trajectory period).
         period: f64,
         /// Number of retained sidebands each way, `H` (1..=10,
         /// enforced by the core PAC validation at run time).
@@ -165,23 +192,50 @@ pub enum Analysis {
         stop_frequency: f64,
         /// Number of input-frequency points.
         points: usize,
+        /// Trajectory selection: `0` = HB trajectory (default);
+        /// `n > 0` = PSS shooting trajectory with `n` steps per
+        /// period (`4 * harmonics + 1 <= n <= 20_000`, enforced by
+        /// the core at run time; see the variant docs).
+        trajectory_steps: usize,
     },
     /// Periodic transfer functions (PXF): the PAC sideband block
-    /// system solved for several named probe drives about the
-    /// harmonic-balance periodic steady state at the LO period
-    /// (`1/period`, exactly as in [`Self::Pac`]), for the input
+    /// system solved for several named probe drives about a
+    /// periodic steady-state trajectory at the LO period
+    /// (`1/period`, exactly as in [`Self::Pac`]) selected by
+    /// `trajectory_steps`, for the input
     /// frequencies log-spaced over
     /// `start_frequency..=stop_frequency` (`points` points, through
     /// the core's `ac_frequencies`). One transfer column per probe:
     /// for each named source and each input frequency the response
     /// is solved at the sidebands `f_in + k*f0`, `k = -H..=H` (the
-    /// core [`crate::PxfOptions`] cap `H` in `1..=10` applies, with
-    /// the derived sample count `M = 3 * (2H + 1)` not stored or
-    /// folded separately).
+    /// core [`crate::PxfOptions`] cap `H` in `1..=10` applies; on
+    /// the HB trajectory the derived sample count
+    /// `M = 3 * (2H + 1)` is not stored or folded separately, and
+    /// on the PSS trajectory the sample count is
+    /// `trajectory_steps`, shared by every probe column).
     ///
-    /// Experiments are deferred (Phase 1): no
-    /// experiment/measurement surface is wired to PXF runs in this
-    /// slice, only the analysis, its bounded PXF summary block, its
+    /// Trajectory selection matches [`Self::Pac`]:
+    /// `trajectory_steps == 0` selects the harmonic-balance
+    /// trajectory ([`PacTrajectory::Hb`], the historical default);
+    /// `trajectory_steps > 0` selects the driven-PSS shooting
+    /// trajectory ([`PacTrajectory::Pss`] with
+    /// `steps_per_period == trajectory_steps`), subject to the
+    /// core caps `4 * harmonics + 1 <= trajectory_steps <=
+    /// 20_000`. The PSS path admits periodic pulse LO sources the
+    /// HB path rejects by name; both behaviours are preserved per
+    /// mode. Cost caveat, stated honestly: the PSS trajectory is
+    /// one shooting run (finite-difference shooting-Jacobian cost
+    /// included) shared by all probes and is NOT counted in the
+    /// PXF total block-work cap, so the step count is capped
+    /// separately; the spike's measured wall times are on
+    /// warmup-converged fixtures, and the finite-difference
+    /// shooting cost at large step counts is unmeasured beyond
+    /// those fixtures.
+    ///
+    /// Experiments remain HB-trajectory only (deferred
+    /// PSS-trajectory experiments): no experiment/measurement
+    /// surface is wired to PSS-trajectory PXF runs in this slice,
+    /// only the analysis, its bounded PXF summary block, its
     /// summary sweep, and its persisted result set. The summary
     /// sweep is a first-probe, `k = 0` preview only (`<node>|mag|`
     /// signals for the first probe in list order, the PAC preview
@@ -195,14 +249,15 @@ pub enum Analysis {
     /// probe, a graded TOTAL work cap
     /// (`probes * points * block^3` against the PAC budget), and
     /// the DC-crossing rejection inherited from PAC. The cost
-    /// model, stated honestly: one HB trajectory plus
+    /// model, stated honestly: one trajectory (HB, or one PSS
+    /// shooting run when `trajectory_steps > 0`) plus
     /// `probes * points` dense LU point solves, with no multi-RHS
     /// or factorization reuse across probes (the core re-solves by
     /// LU per probe/frequency pair). The sideband tail ratios are
     /// reported, not gated (the spike S4 decision), in both the
-    /// PXF and the underlying HB ratios.
+    /// PXF and the underlying trajectory ratios.
     Pxf {
-        /// LO period in seconds (the HB trajectory period).
+        /// LO period in seconds (the trajectory period).
         period: f64,
         /// Number of retained sidebands each way, `H` (1..=10,
         /// enforced by the core PXF validation at run time).
@@ -220,6 +275,11 @@ pub enum Analysis {
         stop_frequency: f64,
         /// Number of input-frequency points (per probe).
         points: usize,
+        /// Trajectory selection: `0` = HB trajectory (default);
+        /// `n > 0` = PSS shooting trajectory with `n` steps per
+        /// period (`4 * harmonics + 1 <= n <= 20_000`, enforced by
+        /// the core at run time; see the variant docs).
+        trajectory_steps: usize,
     },
     /// Small-signal noise sweep at the operating point.
     Noise {
@@ -310,12 +370,14 @@ impl Analysis {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             } => format!(
                 "analysis: pac period={} harmonics={harmonics} input={input_source} \
-                 start={} stop={} points={points}\n",
+                 start={} stop={} points={points}{}\n",
                 canonical_number(*period),
                 canonical_number(*start_frequency),
-                canonical_number(*stop_frequency)
+                canonical_number(*stop_frequency),
+                pac_trajectory_identity(*trajectory_steps)
             ),
             Analysis::Pxf {
                 period,
@@ -324,13 +386,15 @@ impl Analysis {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             } => format!(
                 "analysis: pxf period={} harmonics={harmonics} inputs={} \
-                 start={} stop={} points={points}\n",
+                 start={} stop={} points={points}{}\n",
                 canonical_number(*period),
                 pxf_identity_sources(input_sources),
                 canonical_number(*start_frequency),
-                canonical_number(*stop_frequency)
+                canonical_number(*stop_frequency),
+                pac_trajectory_identity(*trajectory_steps)
             ),
             Analysis::Noise {
                 start_frequency,
@@ -370,6 +434,7 @@ impl Analysis {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             } => Ok(Analysis::Pac {
                 period: *period,
                 harmonics: *harmonics,
@@ -377,6 +442,7 @@ impl Analysis {
                 start_frequency: *start_frequency,
                 stop_frequency: *stop_frequency,
                 points: *points,
+                trajectory_steps: *trajectory_steps,
             }),
             Analysis::Pxf {
                 period,
@@ -385,6 +451,7 @@ impl Analysis {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             } => Ok(Analysis::Pxf {
                 period: *period,
                 harmonics: *harmonics,
@@ -392,6 +459,7 @@ impl Analysis {
                 start_frequency: *start_frequency,
                 stop_frequency: *stop_frequency,
                 points: *points,
+                trajectory_steps: *trajectory_steps,
             }),
             Analysis::Noise {
                 start_frequency,
@@ -533,6 +601,63 @@ fn resolve_pxf_input_sources(
         }
     }
     Ok(input_sources.to_vec())
+}
+
+/// The PAC/PXF trajectory selection as folded into the run identity
+/// (see [`Analysis::identity_text`]): `""` for `trajectory_steps ==
+/// 0` (the HB trajectory — byte-identical legacy identity, so every
+/// pre-trajectory PAC/PXF run id is preserved), and
+/// `" trajectory=pss steps=<n>"` for `trajectory_steps > 0` (the PSS
+/// shooting trajectory), appended after the `points=<n>` field and
+/// before the closing newline — e.g. a PSS PAC fold ends
+/// `points=2 trajectory=pss steps=2000\n`.
+fn pac_trajectory_identity(trajectory_steps: usize) -> String {
+    if trajectory_steps == 0 {
+        String::new()
+    } else {
+        format!(" trajectory=pss steps={trajectory_steps}")
+    }
+}
+
+/// The PAC/PXF [`PacTrajectory`] a `trajectory_steps` selection maps
+/// to in `run_bound`: `0` is [`PacTrajectory::Hb`], any positive
+/// count is [`PacTrajectory::Pss`] with that `steps_per_period`.
+/// The core caps (`4H + 1 <= steps <= 20_000`) are enforced by
+/// [`PacTrajectory::validate`] inside the core entry points and
+/// surface as runtime simulation errors; this mapping itself never
+/// rejects.
+fn pac_trajectory_for_steps(trajectory_steps: usize) -> PacTrajectory {
+    if trajectory_steps == 0 {
+        PacTrajectory::Hb
+    } else {
+        PacTrajectory::Pss {
+            steps_per_period: trajectory_steps,
+        }
+    }
+}
+
+/// The trajectory keys of a PAC/PXF summary JSON block, appended
+/// after `hbTailRatio` (and before the block's closing brace) ONLY
+/// on the PSS path: for [`PacTrajectory::Pss`] this is
+/// `,"trajectory":"pss","trajectorySteps":<n>,"trajectoryPhaseTime":<t>,"pssPeriodEvaluations":<e>`
+/// (`<t>` via [`format_voltage`]); for [`PacTrajectory::Hb`] it is
+/// the empty string, so HB PAC/PXF JSON is byte-identical to its
+/// pre-trajectory form (legacy keys and values unchanged).
+fn pac_trajectory_json(
+    trajectory: PacTrajectory,
+    phase_time: f64,
+    period_evaluations: usize,
+) -> String {
+    match trajectory {
+        PacTrajectory::Hb => String::new(),
+        PacTrajectory::Pss {
+            steps_per_period: steps,
+        } => format!(
+            ",\"trajectory\":\"pss\",\"trajectorySteps\":{steps},\
+             \"trajectoryPhaseTime\":{},\"pssPeriodEvaluations\":{period_evaluations}",
+            format_voltage(phase_time)
+        ),
+    }
 }
 
 /// The PXF probe list as folded into the run identity (see
@@ -713,15 +838,26 @@ impl SimulationRequest {
     }
 
     /// A periodic-AC (PAC) request: the small-signal sideband
-    /// response (`k = -harmonics..=harmonics`) about the HB
-    /// trajectory at `period` (seconds), driven by the named
-    /// independent source `input_source` with a unit phasor, swept
-    /// log-spaced over `start_frequency..=stop_frequency` at
-    /// `points` input frequencies. An empty `input_source` selects
-    /// the first independent source element of the bound circuit
-    /// (the documented default, filled in by `resolve` before the
-    /// run identity is hashed, so the default and the explicit
-    /// name are the same run).
+    /// response (`k = -harmonics..=harmonics`) about the trajectory
+    /// at `period` (seconds) selected by `trajectory_steps`
+    /// (`0` = HB trajectory, the historical default; `n > 0` =
+    /// PSS shooting trajectory with `n` steps per period, subject
+    /// to the core caps `4 * harmonics + 1 <= n <= 20_000`), driven
+    /// by the named independent source `input_source` with a unit
+    /// phasor, swept log-spaced over
+    /// `start_frequency..=stop_frequency` at `points` input
+    /// frequencies. An empty `input_source` selects the first
+    /// independent source element of the bound circuit (the
+    /// documented default, filled in by `resolve` before the run
+    /// identity is hashed, so the default and the explicit name
+    /// are the same run). Experiments remain HB-trajectory only
+    /// (deferred PSS-trajectory experiments); see
+    /// [`Analysis::Pac`] for the PSS shooting-cost caveat.
+    ///
+    /// Note: `trajectory_steps` is a trailing parameter added with
+    /// trajectory selection — a breaking-within-workspace builder
+    /// change (in-workspace callers pass `0` for the historical HB
+    /// behaviour and run identity).
     #[allow(clippy::too_many_arguments)]
     pub fn pac(
         schematic_name: impl Into<String>,
@@ -731,6 +867,7 @@ impl SimulationRequest {
         start_frequency: f64,
         stop_frequency: f64,
         points: usize,
+        trajectory_steps: usize,
     ) -> Self {
         Self::new(
             schematic_name,
@@ -741,25 +878,36 @@ impl SimulationRequest {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             },
         )
     }
 
     /// A periodic-transfer-function (PXF) request: the PAC sideband
-    /// response (`k = -harmonics..=harmonics`) about the HB
-    /// trajectory at `period` (seconds), solved in turn for each
-    /// named independent source in `input_sources` (in list order:
-    /// one transfer column per entry) with a unit phasor, swept
-    /// log-spaced over `start_frequency..=stop_frequency` at
-    /// `points` input frequencies per probe. Unlike
-    /// [`Self::pac`], there is NO default probe: an empty
-    /// `input_sources` list (or a blank, duplicate, unknown, or
-    /// more-than-8 entry) is rejected by name at run time — the
-    /// list-shape rules by the core PXF validation, an unknown
-    /// non-blank name by bound-circuit resolution — never silently
-    /// replaced. Cost is one HB trajectory plus
-    /// `probes * points` dense LU solves (no multi-RHS reuse);
-    /// see [`Analysis::Pxf`].
+    /// response (`k = -harmonics..=harmonics`) about the trajectory
+    /// at `period` (seconds) selected by `trajectory_steps`
+    /// (`0` = HB trajectory, the historical default; `n > 0` =
+    /// PSS shooting trajectory with `n` steps per period, subject
+    /// to the core caps `4 * harmonics + 1 <= n <= 20_000`, shared
+    /// by every probe), solved in turn for each named independent
+    /// source in `input_sources` (in list order: one transfer
+    /// column per entry) with a unit phasor, swept log-spaced over
+    /// `start_frequency..=stop_frequency` at `points` input
+    /// frequencies per probe. Unlike [`Self::pac`], there is NO
+    /// default probe: an empty `input_sources` list (or a blank,
+    /// duplicate, unknown, or more-than-8 entry) is rejected by
+    /// name at run time — the list-shape rules by the core PXF
+    /// validation, an unknown non-blank name by bound-circuit
+    /// resolution — never silently replaced. Cost is one trajectory
+    /// (HB, or one PSS shooting run) plus `probes * points` dense
+    /// LU solves (no multi-RHS reuse); experiments remain
+    /// HB-trajectory only. See [`Analysis::Pxf`] for the PSS
+    /// shooting-cost caveat.
+    ///
+    /// Note: `trajectory_steps` is a trailing parameter added with
+    /// trajectory selection — a breaking-within-workspace builder
+    /// change (in-workspace callers pass `0` for the historical HB
+    /// behaviour and run identity).
     #[allow(clippy::too_many_arguments)]
     pub fn pxf(
         schematic_name: impl Into<String>,
@@ -769,6 +917,7 @@ impl SimulationRequest {
         start_frequency: f64,
         stop_frequency: f64,
         points: usize,
+        trajectory_steps: usize,
     ) -> Self {
         Self::new(
             schematic_name,
@@ -779,6 +928,7 @@ impl SimulationRequest {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps,
             },
         )
     }
@@ -1122,23 +1272,35 @@ pub struct HbSummary {
 /// Bounded PAC counters of a periodic-AC run.
 ///
 /// Only the LO period, harmonic count, the resolved input source,
-/// and the convergence counters are carried: no per-sideband data
-/// leaves the engine through a summary (the `k = 0` magnitudes are
-/// in the sweep summary preview and, when persisted, every
-/// sideband is in the result set). The `residual_ratio`/
-/// `tail_ratio` pair is the PAC block acceptance; the `hb_*`
-/// fields describe the harmonic-balance trajectory that was
-/// linearized about. Both tail ratios are reported, not gated
-/// (the spike S4 decision).
+/// the trajectory selection, and the convergence counters are
+/// carried: no per-sideband data leaves the engine through a
+/// summary (the `k = 0` magnitudes are in the sweep summary preview
+/// and, when persisted, every sideband is in the result set). The
+/// `residual_ratio`/`tail_ratio` pair is the PAC block acceptance;
+/// the `hb_*` fields describe the trajectory that was linearized
+/// about — on the HB path they are the HB counters, and on the PSS
+/// path `hb_newton_iterations` carries the PSS shooting iterations,
+/// `hb_residual_ratio` the PSS shooting residual ratio, and
+/// `hb_tail_ratio` is `0.0` (the solution reinterpretation carried
+/// over unchanged). Both tail ratios are reported, not gated (the
+/// spike S4 decision). The `trajectory` /
+/// `trajectory_phase_time` / `pss_period_evaluations` fields mirror
+/// the solution's: `Hb` / `0.0` / `0` on the HB path, and
+/// `Pss { steps_per_period }` with the PSS phase time and shoot
+/// period-evaluation count otherwise. In summary JSON the
+/// trajectory keys are emitted ONLY on the PSS path (omitted when
+/// HB), so HB PAC JSON stays byte-identical to its pre-trajectory
+/// form; the struct fields are always present with the HB defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PacSummary {
     /// LO period in seconds.
     pub period: f64,
     /// Number of retained sidebands each way, `H`.
     pub harmonics: usize,
-    /// Time samples per period of the HB trajectory,
-    /// `M = 3 * (2H + 1)` (derived from `harmonics` by the core
-    /// solver, reported here for convenience).
+    /// Time samples per period of the trajectory: `M = 3 * (2H + 1)`
+    /// on the HB path (derived from `harmonics` by the core solver,
+    /// reported here for convenience), `steps_per_period` on the
+    /// PSS path.
     pub samples_per_period: usize,
     /// Resolved input source driven with a unit phasor.
     pub input_source: String,
@@ -1149,41 +1311,61 @@ pub struct PacSummary {
     /// (reported, not gated).
     pub tail_ratio: f64,
     /// Accepted block Newton updates of the underlying HB
-    /// trajectory, summed over its continuation stages.
+    /// trajectory, summed over its continuation stages (PSS path:
+    /// the PSS shooting iterations, per the solution
+    /// reinterpretation).
     pub hb_newton_iterations: usize,
     /// Final weighted HB residual ratio (at most one on
-    /// convergence).
+    /// convergence) (PSS path: the PSS shooting residual ratio).
     pub hb_residual_ratio: f64,
-    /// HB highest-retained-harmonic tail ratio (reported).
+    /// HB highest-retained-harmonic tail ratio (reported)
+    /// (PSS path: `0.0`).
     pub hb_tail_ratio: f64,
+    /// Trajectory linearized about: [`PacTrajectory::Hb`] or
+    /// [`PacTrajectory::Pss`] with its `steps_per_period`.
+    pub trajectory: PacTrajectory,
+    /// Trajectory phase origin in seconds: `0.0` for HB, the PSS
+    /// `t_phase` otherwise.
+    pub trajectory_phase_time: f64,
+    /// PSS shooting period evaluations spent (`0` for HB).
+    pub pss_period_evaluations: usize,
 }
 
 /// Bounded PXF counters of a periodic-transfer-function run.
 ///
 /// Only the LO period, harmonic count, the resolved probe list,
-/// the input-point count, and the convergence counters are
-/// carried: no per-sideband data leaves the engine through a
-/// summary (the first probe's `k = 0` magnitudes are in the sweep
-/// summary preview and, when persisted, every probe/sideband is in
-/// the result set). Experiments are deferred, so no measure
-/// results appear here. The `residual_ratio`/`tail_ratio` pair is
-/// the PXF block acceptance (the maxima over all
-/// `(probe, frequency)` solves; ONE HB trajectory is shared by
-/// every probe column, but each probe/frequency pair re-solves its
-/// block system by dense LU — the cost model is one trajectory
-/// plus `probes * points` LU solves, with no multi-RHS or
-/// factorization reuse); the `hb_*` fields describe that shared
-/// harmonic-balance trajectory. Both tail ratios are reported,
-/// not gated (the spike S4 decision).
+/// the input-point count, the trajectory selection, and the
+/// convergence counters are carried: no per-sideband data leaves
+/// the engine through a summary (the first probe's `k = 0`
+/// magnitudes are in the sweep summary preview and, when
+/// persisted, every probe/sideband is in the result set).
+/// Experiments remain HB-trajectory only (deferred PSS-trajectory
+/// experiments), so no measure results appear here. The
+/// `residual_ratio`/`tail_ratio` pair is the PXF block acceptance
+/// (the maxima over all `(probe, frequency)` solves; ONE trajectory
+/// — HB, or one PSS shooting run shared by every probe column —
+/// is shared, but each probe/frequency pair re-solves its block
+/// system by dense LU — the cost model is one trajectory plus
+/// `probes * points` LU solves, with no multi-RHS or factorization
+/// reuse); the `hb_*` fields describe that shared trajectory
+/// (PSS path reinterpretation as in [`PacSummary`]). Both tail
+/// ratios are reported, not gated (the spike S4 decision). The
+/// `trajectory` / `trajectory_phase_time` /
+/// `pss_period_evaluations` fields mirror the solution's (see
+/// [`PacSummary`]); in summary JSON the trajectory keys are
+/// emitted ONLY on the PSS path (omitted when HB), so HB PXF JSON
+/// stays byte-identical to its pre-trajectory form; the struct
+/// fields are always present with the HB defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PxfSummary {
     /// LO period in seconds.
     pub period: f64,
     /// Number of retained sidebands each way, `H`.
     pub harmonics: usize,
-    /// Time samples per period of the HB trajectory,
-    /// `M = 3 * (2H + 1)` (derived from `harmonics` by the core
-    /// solver, reported here for convenience).
+    /// Time samples per period of the trajectory: `M = 3 * (2H + 1)`
+    /// on the HB path (derived from `harmonics` by the core solver,
+    /// reported here for convenience), `steps_per_period` on the
+    /// PSS path.
     pub samples_per_period: usize,
     /// Resolved probe sources, in transfer-column order (the bound
     /// element names as stored in the solution; each is one
@@ -1198,13 +1380,24 @@ pub struct PxfSummary {
     /// `(probe, frequency)` solves (reported, not gated).
     pub tail_ratio: f64,
     /// Accepted block Newton updates of the shared underlying HB
-    /// trajectory, summed over its continuation stages.
+    /// trajectory, summed over its continuation stages (PSS path:
+    /// the PSS shooting iterations, per the solution
+    /// reinterpretation).
     pub hb_newton_iterations: usize,
     /// Final weighted HB residual ratio (at most one on
-    /// convergence).
+    /// convergence) (PSS path: the PSS shooting residual ratio).
     pub hb_residual_ratio: f64,
-    /// HB highest-retained-harmonic tail ratio (reported).
+    /// HB highest-retained-harmonic tail ratio (reported)
+    /// (PSS path: `0.0`).
     pub hb_tail_ratio: f64,
+    /// Trajectory linearized about: [`PacTrajectory::Hb`] or
+    /// [`PacTrajectory::Pss`] with its `steps_per_period`.
+    pub trajectory: PacTrajectory,
+    /// Trajectory phase origin in seconds: `0.0` for HB, the PSS
+    /// `t_phase` otherwise.
+    pub trajectory_phase_time: f64,
+    /// PSS shooting period evaluations spent (`0` for HB).
+    pub pss_period_evaluations: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1416,12 +1609,14 @@ impl SimulationSummary {
                     None => String::new(),
                 };
                 // Emitted only for PAC runs, so every legacy summary JSON
-                // stays byte-identical.
+                // stays byte-identical. The trajectory keys are emitted
+                // only on the PSS path (see `pac_trajectory_json`), so
+                // HB PAC JSON is byte-identical to its pre-trajectory form.
                 let pac = match &self.pac {
                     Some(pac) => format!(
                         ",\"pac\":{{\"period\":{},\"harmonics\":{},\"samplesPerPeriod\":{},\
 \"inputSource\":\"{}\",\"residualRatio\":{},\"tailRatio\":{},\"hbNewtonIterations\":{},\
-\"hbResidualRatio\":{},\"hbTailRatio\":{}}}",
+\"hbResidualRatio\":{},\"hbTailRatio\":{}{}}}",
                         format_voltage(pac.period),
                         pac.harmonics,
                         pac.samples_per_period,
@@ -1430,17 +1625,24 @@ impl SimulationSummary {
                         format_voltage(pac.tail_ratio),
                         pac.hb_newton_iterations,
                         format_voltage(pac.hb_residual_ratio),
-                        format_voltage(pac.hb_tail_ratio)
+                        format_voltage(pac.hb_tail_ratio),
+                        pac_trajectory_json(
+                            pac.trajectory,
+                            pac.trajectory_phase_time,
+                            pac.pss_period_evaluations
+                        )
                     ),
                     None => String::new(),
                 };
                 // Emitted only for PXF runs, so every legacy summary JSON
-                // stays byte-identical.
+                // stays byte-identical. The trajectory keys are emitted
+                // only on the PSS path (see `pac_trajectory_json`), so
+                // HB PXF JSON is byte-identical to its pre-trajectory form.
                 let pxf = match &self.pxf {
                     Some(pxf) => format!(
                         ",\"pxf\":{{\"period\":{},\"harmonics\":{},\"samplesPerPeriod\":{},\
 \"inputSources\":[{}],\"points\":{},\"residualRatio\":{},\"tailRatio\":{},\
-\"hbNewtonIterations\":{},\"hbResidualRatio\":{},\"hbTailRatio\":{}}}",
+\"hbNewtonIterations\":{},\"hbResidualRatio\":{},\"hbTailRatio\":{}{}}}",
                         format_voltage(pxf.period),
                         pxf.harmonics,
                         pxf.samples_per_period,
@@ -1454,7 +1656,12 @@ impl SimulationSummary {
                         format_voltage(pxf.tail_ratio),
                         pxf.hb_newton_iterations,
                         format_voltage(pxf.hb_residual_ratio),
-                        format_voltage(pxf.hb_tail_ratio)
+                        format_voltage(pxf.hb_tail_ratio),
+                        pac_trajectory_json(
+                            pxf.trajectory,
+                            pxf.trajectory_phase_time,
+                            pxf.pss_period_evaluations
+                        )
                     ),
                     None => String::new(),
                 };
@@ -3445,12 +3652,16 @@ fn run_bound(
             start_frequency,
             stop_frequency,
             points,
+            trajectory_steps,
         } => {
-            // Periodic AC about the HB trajectory at these options
-            // (library HB budgets; the run's accuracy mode threads
-            // into the core solve). The input source is resolved
-            // here with the `resolve` pattern as well as in
-            // `Analysis::resolve`: entry points resolve before
+            // Periodic AC about the selected trajectory at these
+            // options (library trajectory budgets; the run's
+            // accuracy mode threads into the core solve):
+            // `trajectory_steps == 0` is the HB trajectory, any
+            // positive count is the PSS shooting trajectory (see
+            // `pac_trajectory_for_steps`). The input source is
+            // resolved here with the `resolve` pattern as well as
+            // in `Analysis::resolve`: entry points resolve before
             // dispatch, so this is idempotent there, and a direct
             // `run_bound` caller naming no source (or an unknown
             // one) still gets the documented default (the first
@@ -3458,14 +3669,20 @@ fn run_bound(
             // rejection. The input frequencies are the AC sweep's
             // log-spaced vector; the single-point (64), graded
             // work, and DC-crossing caps are inherited from
-            // `PacOptions::validate` inside `periodic_ac` and
-            // surface by name. PAC measure experiments are
-            // deferred (Phase 1): no experiment wiring reaches
-            // this arm. The summary sweep is the `k = 0` preview
-            // only (`<node>|mag|` signals, the AC precedent, under
-            // the `MAX_SUMMARY_SIGNALS` cap); the persisted result
-            // set carries the full sideband contract (see
-            // `pac_persisted_signals`).
+            // `PacOptions::validate` inside the core entry, and the
+            // PSS step caps (`4H + 1..=20_000`) from
+            // `PacTrajectory::validate`, all surfacing by name as
+            // runtime simulation errors. PAC measure experiments
+            // remain HB-trajectory only (deferred PSS-trajectory
+            // experiments): no experiment wiring reaches this arm.
+            // The summary sweep is the `k = 0` preview only
+            // (`<node>|mag|` signals, the AC precedent, under the
+            // `MAX_SUMMARY_SIGNALS` cap); the persisted result set
+            // carries the full sideband contract (see
+            // `pac_persisted_signals`). `summary.iterations` remains
+            // the trajectory's `hb_newton_iterations` (on the PSS
+            // path: the shooting iterations, per the solution
+            // reinterpretation).
             let input_source = resolve_pac_input_source(circuit, input_source)?;
             let input_frequencies =
                 crate::ac_frequencies(*start_frequency, *stop_frequency, *points)?;
@@ -3475,7 +3692,11 @@ fn run_bound(
                 input_source: input_source.clone(),
                 input_frequencies,
             };
-            let solution = circuit.periodic_ac(&options, accuracy)?;
+            let solution = circuit.periodic_ac_with_trajectory(
+                &options,
+                pac_trajectory_for_steps(*trajectory_steps),
+                accuracy,
+            )?;
             let unit = pac_probe_unit(circuit, &input_source);
             summary.iterations = solution.hb_newton_iterations;
             summary.pac = Some(PacSummary {
@@ -3488,6 +3709,9 @@ fn run_bound(
                 hb_newton_iterations: solution.hb_newton_iterations,
                 hb_residual_ratio: solution.hb_residual_ratio,
                 hb_tail_ratio: solution.hb_tail_ratio,
+                trajectory: solution.trajectory,
+                trajectory_phase_time: solution.trajectory_phase_time,
+                pss_period_evaluations: solution.pss_period_evaluations,
             });
             summary.sweep = Some(pac_k0_summary(&solution, unit));
             if persist {
@@ -3504,33 +3728,46 @@ fn run_bound(
             start_frequency,
             stop_frequency,
             points,
+            trajectory_steps,
         } => {
-            // Periodic transfer functions about the HB trajectory at
-            // these options (library HB budgets; the run's accuracy
-            // mode threads into the core solve). Each named probe is
+            // Periodic transfer functions about the selected
+            // trajectory at these options (library trajectory
+            // budgets; the run's accuracy mode threads into the
+            // core solve): `trajectory_steps == 0` is the HB
+            // trajectory, any positive count is one PSS shooting
+            // trajectory shared by every probe (see
+            // `pac_trajectory_for_steps`). Each named probe is
             // resolved here with the `resolve_pxf_input_sources`
-            // pattern as well as in `Analysis::resolve`: entry points
-            // resolve before dispatch, so this is idempotent there,
-            // and a direct `run_bound` caller naming an unknown
-            // source still gets the named rejection; unlike PAC
-            // there is NO defaulting — an empty list or blank entry
-            // passes through and is rejected by name by
-            // `PxfOptions::validate` inside `periodic_pxf` (as are
-            // the >8-probe, duplicate, points, TOTAL-work
-            // `probes * points * block^3`, and DC-crossing caps,
+            // pattern as well as in `Analysis::resolve`: entry
+            // points resolve before dispatch, so this is
+            // idempotent there, and a direct `run_bound` caller
+            // naming an unknown source still gets the named
+            // rejection; unlike PAC there is NO defaulting — an
+            // empty list or blank entry passes through and is
+            // rejected by name by `PxfOptions::validate` inside
+            // the core entry (as are the >8-probe, duplicate,
+            // points, TOTAL-work `probes * points * block^3`, and
+            // DC-crossing caps, and the PSS step caps
+            // `4H + 1..=20_000` from `PacTrajectory::validate`,
             // all surfacing as runtime simulation errors). The
             // input frequencies are the AC sweep's log-spaced
-            // vector, per probe. PXF measure experiments are
-            // deferred (Phase 1): no experiment wiring reaches this
-            // arm. The summary sweep is the FIRST probe's `k = 0`
+            // vector, per probe. PXF measure experiments remain
+            // HB-trajectory only (deferred PSS-trajectory
+            // experiments): no experiment wiring reaches this arm.
+            // The summary sweep is the FIRST probe's `k = 0`
             // preview only (`<node>|mag|` signals, the PAC preview
             // contract, under the `MAX_SUMMARY_SIGNALS` cap); the
             // persisted result set carries the full contract (see
-            // `pxf_persisted_signals`). Cost, honestly: one HB
-            // trajectory plus `probes * points` dense LU solves —
-            // the core re-assembles and re-solves per
-            // (probe, frequency) pair (no multi-RHS or
-            // factorization reuse), bounded by the total-work cap.
+            // `pxf_persisted_signals`). Cost, honestly: one
+            // trajectory (HB, or one PSS shooting run) plus
+            // `probes * points` dense LU solves — the core
+            // re-assembles and re-solves per (probe, frequency)
+            // pair (no multi-RHS or factorization reuse), bounded
+            // by the total-work cap (the PSS trajectory cost is
+            // bounded separately by the step cap, not that cap).
+            // `summary.iterations` remains the trajectory's
+            // `hb_newton_iterations` (PSS path: shooting
+            // iterations, per the solution reinterpretation).
             let input_sources = resolve_pxf_input_sources(circuit, input_sources)?;
             let input_frequencies =
                 crate::ac_frequencies(*start_frequency, *stop_frequency, *points)?;
@@ -3540,7 +3777,11 @@ fn run_bound(
                 input_sources: input_sources.clone(),
                 input_frequencies,
             };
-            let solution = circuit.periodic_pxf(&options, accuracy)?;
+            let solution = circuit.periodic_pxf_with_trajectory(
+                &options,
+                pac_trajectory_for_steps(*trajectory_steps),
+                accuracy,
+            )?;
             let probe_units: Vec<&str> = solution
                 .input_sources
                 .iter()
@@ -3558,6 +3799,9 @@ fn run_bound(
                 hb_newton_iterations: solution.hb_newton_iterations,
                 hb_residual_ratio: solution.hb_residual_ratio,
                 hb_tail_ratio: solution.hb_tail_ratio,
+                trajectory: solution.trajectory,
+                trajectory_phase_time: solution.trajectory_phase_time,
+                pss_period_evaluations: solution.pss_period_evaluations,
             });
             summary.sweep = Some(pxf_k0_summary(&solution, &probe_units));
             if persist {
@@ -6754,6 +6998,7 @@ mod tests {
             start_frequency: 300.0,
             stop_frequency: 1700.0,
             points: 2,
+            trajectory_steps: 0,
         }
     }
 
@@ -6768,6 +7013,9 @@ mod tests {
             hb_newton_iterations: 3,
             hb_residual_ratio: 0.125,
             hb_tail_ratio: 0.0625,
+            trajectory: PacTrajectory::Hb,
+            trajectory_phase_time: 0.0,
+            pss_period_evaluations: 0,
         }
     }
 
@@ -6786,6 +7034,7 @@ mod tests {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps: 0,
             }
         };
         let analysis = variant(1e-3, 1, "VPROBE", 300.0, 1700.0, 2);
@@ -6838,7 +7087,7 @@ mod tests {
 
         // The builder mirrors `hb()`: same defaults, PAC analysis
         // only, and the generic setters chain onto it.
-        let request = SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2);
+        let request = SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2, 0);
         assert_eq!(request.schematic_name, "pacrc");
         assert_eq!(request.analysis, analysis);
         assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
@@ -6850,7 +7099,7 @@ mod tests {
         assert!(request.with_persist(true).persist);
         // An empty builder input source is carried as the empty
         // string (the documented default); `resolve` fills it.
-        let defaulted = SimulationRequest::pac("pacrc", 1e-3, 1, "", 300.0, 1700.0, 2);
+        let defaulted = SimulationRequest::pac("pacrc", 1e-3, 1, "", 300.0, 1700.0, 2, 0);
         assert_eq!(defaulted.analysis, variant(1e-3, 1, "", 300.0, 1700.0, 2));
     }
 
@@ -7187,6 +7436,7 @@ mod tests {
             start_frequency: 300.0,
             stop_frequency: 1700.0,
             points: 2,
+            trajectory_steps: 0,
         };
         let summary = run_bound(
             &root,
@@ -7247,6 +7497,7 @@ mod tests {
                 start_frequency: 1_000.0,
                 stop_frequency: 1_000.0,
                 points: 1,
+                trajectory_steps: 0,
             },
             AccuracyMode::Moderate,
             false,
@@ -7266,6 +7517,7 @@ mod tests {
                 start_frequency: 300.0,
                 stop_frequency: 1700.0,
                 points: 65,
+                trajectory_steps: 0,
             },
             AccuracyMode::Moderate,
             false,
@@ -7328,6 +7580,7 @@ mod tests {
                 start_frequency: 300.0,
                 stop_frequency: 1700.0,
                 points: 64,
+                trajectory_steps: 0,
             },
             AccuracyMode::Moderate,
             false,
@@ -7416,6 +7669,7 @@ mod tests {
             start_frequency: 300.0,
             stop_frequency: 1700.0,
             points: 2,
+            trajectory_steps: 0,
         }
     }
 
@@ -7431,6 +7685,9 @@ mod tests {
             hb_newton_iterations: 3,
             hb_residual_ratio: 0.125,
             hb_tail_ratio: 0.0625,
+            trajectory: PacTrajectory::Hb,
+            trajectory_phase_time: 0.0,
+            pss_period_evaluations: 0,
         }
     }
 
@@ -7449,6 +7706,7 @@ mod tests {
                 start_frequency,
                 stop_frequency,
                 points,
+                trajectory_steps: 0,
             }
         };
         let both = ["VPROBE", "IPROBE"];
@@ -7538,6 +7796,7 @@ mod tests {
             300.0,
             1700.0,
             2,
+            0,
         );
         assert_eq!(request.schematic_name, "pxfrc");
         assert_eq!(request.analysis, analysis);
@@ -7548,7 +7807,7 @@ mod tests {
         assert!(!request.adaptive);
         assert_eq!(request.temperature_k, None);
         assert!(request.with_persist(true).persist);
-        let empty = SimulationRequest::pxf("pxfrc", 1e-3, 1, Vec::new(), 300.0, 1700.0, 2);
+        let empty = SimulationRequest::pxf("pxfrc", 1e-3, 1, Vec::new(), 300.0, 1700.0, 2, 0);
         assert_eq!(empty.analysis, variant(1e-3, 1, &[], 300.0, 1700.0, 2));
     }
 
@@ -8146,6 +8405,7 @@ mod tests {
                 start_frequency: 1_000.0,
                 stop_frequency: 1_000.0,
                 points: 1,
+                trajectory_steps: 0,
             },
             AccuracyMode::Moderate,
             false,
@@ -8244,6 +8504,7 @@ mod tests {
                 start_frequency: 300.0,
                 stop_frequency: 1700.0,
                 points: 3,
+                trajectory_steps: 0,
             },
             AccuracyMode::Moderate,
             false,
@@ -8285,6 +8546,835 @@ mod tests {
                 .contains("adaptive is only supported for tran"),
             "{error}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pac_pxf_pss_trajectory_identity_folds_only_when_steps_positive() {
+        // `trajectory_steps == 0` (HB) is byte-identical to the
+        // legacy folds pinned in the `pac_identity_*` / `pxf_identity_*`
+        // tests; `> 0` appends exactly ` trajectory=pss steps=<n>`
+        // after `points=<n>` and before the newline. `name()` is
+        // unchanged on both.
+        let pac_hb = Analysis::Pac {
+            period: 1e-3,
+            harmonics: 1,
+            input_source: "VPROBE".to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps: 0,
+        };
+        let pac_pss = Analysis::Pac {
+            period: 1e-3,
+            harmonics: 1,
+            input_source: "VPROBE".to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps: 2_000,
+        };
+        assert_eq!(pac_hb.name(), "pac");
+        assert_eq!(pac_pss.name(), "pac");
+        assert_eq!(
+            pac_hb.identity_text(),
+            "analysis: pac period=0.001 harmonics=1 input=VPROBE start=300 stop=1700 points=2\n"
+        );
+        assert_eq!(
+            pac_pss.identity_text(),
+            "analysis: pac period=0.001 harmonics=1 input=VPROBE start=300 stop=1700 \
+             points=2 trajectory=pss steps=2000\n"
+        );
+        assert_ne!(pac_hb.identity_text(), pac_pss.identity_text());
+        assert_eq!(pac_trajectory_identity(0), "");
+        assert_eq!(pac_trajectory_identity(2_000), " trajectory=pss steps=2000");
+        assert_eq!(pac_trajectory_for_steps(0), PacTrajectory::Hb);
+        assert_eq!(
+            pac_trajectory_for_steps(2_000),
+            PacTrajectory::Pss {
+                steps_per_period: 2_000
+            }
+        );
+
+        let pxf_hb = Analysis::Pxf {
+            period: 1e-3,
+            harmonics: 1,
+            input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps: 0,
+        };
+        let pxf_pss = Analysis::Pxf {
+            period: 1e-3,
+            harmonics: 1,
+            input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps: 2_000,
+        };
+        assert_eq!(pxf_hb.name(), "pxf");
+        assert_eq!(pxf_pss.name(), "pxf");
+        assert_eq!(
+            pxf_hb.identity_text(),
+            "analysis: pxf period=0.001 harmonics=1 inputs=[6:VPROBE,6:IPROBE] \
+             start=300 stop=1700 points=2\n"
+        );
+        assert_eq!(
+            pxf_pss.identity_text(),
+            "analysis: pxf period=0.001 harmonics=1 inputs=[6:VPROBE,6:IPROBE] \
+             start=300 stop=1700 points=2 trajectory=pss steps=2000\n"
+        );
+        assert_ne!(pxf_hb.identity_text(), pxf_pss.identity_text());
+        // PAC and PXF never collide, PSS folds included.
+        assert_ne!(pac_pss.identity_text(), pxf_pss.identity_text());
+        assert_ne!(pac_hb.identity_text(), pxf_hb.identity_text());
+        // Different step counts fold differently (different run ids).
+        let pac_pss_other = Analysis::Pac {
+            period: 1e-3,
+            harmonics: 1,
+            input_source: "VPROBE".to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps: 4_000,
+        };
+        assert_ne!(pac_pss.identity_text(), pac_pss_other.identity_text());
+
+        // The builders carry the trailing selection verbatim.
+        let pac_request =
+            SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2, 2_000);
+        assert_eq!(pac_request.analysis, pac_pss);
+        let pac_hb_request =
+            SimulationRequest::pac("pacrc", 1e-3, 1, "VPROBE", 300.0, 1700.0, 2, 0);
+        assert_eq!(pac_hb_request.analysis, pac_hb);
+        let pxf_request = SimulationRequest::pxf(
+            "pxfrc",
+            1e-3,
+            1,
+            vec!["VPROBE".to_string(), "IPROBE".to_string()],
+            300.0,
+            1700.0,
+            2,
+            2_000,
+        );
+        assert_eq!(pxf_request.analysis, pxf_pss);
+    }
+
+    #[test]
+    fn pac_pxf_pss_trajectory_json_keys_present_only_on_pss_path() {
+        // HB blocks keep their exact legacy byte form (no trajectory
+        // keys); PSS blocks append, after `hbTailRatio`,
+        // `,"trajectory":"pss","trajectorySteps":<n>,` +
+        // `"trajectoryPhaseTime":<t>,"pssPeriodEvaluations":<e>`.
+        let times = vec![0.0, 1e-3];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+
+        let mut pac_hb = endpoint_test_summary("pac", None, Some(sweep()));
+        pac_hb.pac = Some(endpoint_pac_block());
+        let json = pac_hb.to_json();
+        assert!(
+            json.contains(
+                "\"pac\":{\"period\":0.001,\"harmonics\":1,\"samplesPerPeriod\":9,\
+                 \"inputSource\":\"VPROBE\",\"residualRatio\":0.5,\"tailRatio\":0.25,\
+                 \"hbNewtonIterations\":3,\"hbResidualRatio\":0.125,\"hbTailRatio\":0.0625}"
+            ),
+            "{json}"
+        );
+        assert!(!json.contains("\"trajectory\""), "{json}");
+        let counters = pac_hb.pac().expect("pac counters");
+        assert_eq!(counters.trajectory, PacTrajectory::Hb);
+        assert_eq!(counters.trajectory_phase_time, 0.0);
+        assert_eq!(counters.pss_period_evaluations, 0);
+
+        let mut pac_pss_block = endpoint_pac_block();
+        pac_pss_block.trajectory = PacTrajectory::Pss {
+            steps_per_period: 2_000,
+        };
+        pac_pss_block.trajectory_phase_time = 2.5e-4;
+        pac_pss_block.pss_period_evaluations = 42;
+        let mut pac_pss = endpoint_test_summary("pac", None, Some(sweep()));
+        pac_pss.pac = Some(pac_pss_block);
+        let json = pac_pss.to_json();
+        assert!(
+            json.contains(
+                "\"pac\":{\"period\":0.001,\"harmonics\":1,\"samplesPerPeriod\":9,\
+                 \"inputSource\":\"VPROBE\",\"residualRatio\":0.5,\"tailRatio\":0.25,\
+                 \"hbNewtonIterations\":3,\"hbResidualRatio\":0.125,\"hbTailRatio\":0.0625,\
+                 \"trajectory\":\"pss\",\"trajectorySteps\":2000,\
+                 \"trajectoryPhaseTime\":0.00025,\"pssPeriodEvaluations\":42}"
+            ),
+            "{json}"
+        );
+        let counters = pac_pss.pac().expect("pac counters");
+        assert_eq!(
+            counters.trajectory,
+            PacTrajectory::Pss {
+                steps_per_period: 2_000
+            }
+        );
+        assert_eq!(counters.trajectory_phase_time, 2.5e-4);
+        assert_eq!(counters.pss_period_evaluations, 42);
+
+        let mut pxf_hb = endpoint_test_summary("pxf", None, Some(sweep()));
+        pxf_hb.pxf = Some(endpoint_pxf_block());
+        let json = pxf_hb.to_json();
+        assert!(
+            json.contains(
+                "\"pxf\":{\"period\":0.001,\"harmonics\":1,\"samplesPerPeriod\":9,\
+                 \"inputSources\":[\"VPROBE\",\"IPROBE\"],\"points\":2,\
+                 \"residualRatio\":0.5,\"tailRatio\":0.25,\
+                 \"hbNewtonIterations\":3,\"hbResidualRatio\":0.125,\"hbTailRatio\":0.0625}"
+            ),
+            "{json}"
+        );
+        assert!(!json.contains("\"trajectory\""), "{json}");
+
+        let mut pxf_pss_block = endpoint_pxf_block();
+        pxf_pss_block.trajectory = PacTrajectory::Pss {
+            steps_per_period: 2_000,
+        };
+        pxf_pss_block.trajectory_phase_time = 2.5e-4;
+        pxf_pss_block.pss_period_evaluations = 42;
+        let mut pxf_pss = endpoint_test_summary("pxf", None, Some(sweep()));
+        pxf_pss.pxf = Some(pxf_pss_block);
+        let json = pxf_pss.to_json();
+        assert!(
+            json.contains(
+                "\"pxf\":{\"period\":0.001,\"harmonics\":1,\"samplesPerPeriod\":9,\
+                 \"inputSources\":[\"VPROBE\",\"IPROBE\"],\"points\":2,\
+                 \"residualRatio\":0.5,\"tailRatio\":0.25,\
+                 \"hbNewtonIterations\":3,\"hbResidualRatio\":0.125,\"hbTailRatio\":0.0625,\
+                 \"trajectory\":\"pss\",\"trajectorySteps\":2000,\
+                 \"trajectoryPhaseTime\":0.00025,\"pssPeriodEvaluations\":42}"
+            ),
+            "{json}"
+        );
+        let counters = pxf_pss.pxf().expect("pxf counters");
+        assert_eq!(
+            counters.trajectory,
+            PacTrajectory::Pss {
+                steps_per_period: 2_000
+            }
+        );
+        assert_eq!(counters.trajectory_phase_time, 2.5e-4);
+        assert_eq!(counters.pss_period_evaluations, 42);
+    }
+
+    /// Diode-detector fixture of `tests/pac_pss_trajectory.rs` (the
+    /// S6 shape): biased diode, `IPROBE` current probe at `out`.
+    /// `pulse_lo` selects the periodic pulse LO (zero delay) the HB
+    /// trajectory rejects; otherwise the sine LO. `probe_amplitude`
+    /// `Some(a)` drives the probe with a sine at the S6 input
+    /// frequency (the tran+DFT reference runs); `None` is the plain
+    /// zero-DC probe the PAC/PXF runs drive with a unit phasor.
+    const PAC_PSS_PERIOD: f64 = 1.0e-3;
+    const PAC_PSS_F_IN: f64 = 1_125.0;
+
+    fn pac_pss_diode_circuit(probe_amplitude: Option<f64>, pulse_lo: bool) -> Circuit {
+        let mut circuit = Circuit::new();
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        if pulse_lo {
+            circuit.voltage_waveform(
+                "V1",
+                input,
+                ground,
+                crate::Waveform::Pulse {
+                    initial: 0.7,
+                    pulsed: 1.3,
+                    delay: 0.0,
+                    rise: 1.0e-5,
+                    fall: 1.0e-5,
+                    width: 4.8e-4,
+                    period: PAC_PSS_PERIOD,
+                },
+            );
+        } else {
+            circuit.voltage_waveform(
+                "V1",
+                input,
+                ground,
+                crate::Waveform::Sine {
+                    offset: 1.0,
+                    amplitude: 0.3,
+                    frequency: 1.0e3,
+                    delay: 0.0,
+                    damping: 0.0,
+                },
+            );
+        }
+        circuit.resistor("R1", input, output, 1_000.0);
+        circuit.diode("D1", output, ground, DiodeModel::default());
+        circuit.resistor("R2", output, ground, 1_000.0);
+        circuit.capacitor("C1", output, ground, 1.0e-7);
+        match probe_amplitude {
+            Some(amplitude) => {
+                circuit.current_waveform(
+                    "IPROBE",
+                    output,
+                    ground,
+                    crate::Waveform::Sine {
+                        offset: 0.0,
+                        amplitude,
+                        frequency: PAC_PSS_F_IN,
+                        delay: 0.0,
+                        damping: 0.0,
+                    },
+                );
+            }
+            None => {
+                circuit.current_source("IPROBE", output, ground, 0.0);
+            }
+        }
+        circuit
+    }
+
+    /// Tran+DFT sideband reference at `H = 5` (copied from
+    /// `tests/pac_pss_trajectory.rs::tran_sidebands`, the S2/S6
+    /// derivation: 8 settle + 8 window periods, per-unit probe
+    /// phasor `-j * amplitude`).
+    fn pac_pss_tran_sidebands(
+        circuit: &Circuit,
+        steps_per_period: usize,
+        amplitude: f64,
+    ) -> Vec<crate::Complex> {
+        let harmonics = 5usize;
+        let settle_periods = 8usize;
+        let window_periods = 8usize;
+        let h = PAC_PSS_PERIOD / steps_per_period as f64;
+        let stop = (settle_periods + window_periods) as f64 * PAC_PSS_PERIOD;
+        let solution = circuit.transient(h, stop).unwrap();
+        let values = solution.trace("out").unwrap();
+        let start = settle_periods * steps_per_period;
+        let count = window_periods * steps_per_period;
+        assert!(
+            solution.times.len() > start + count,
+            "tran grid too short: {} points, need {}",
+            solution.times.len(),
+            start + count + 1
+        );
+        let f0 = 1.0 / PAC_PSS_PERIOD;
+        let probe_phasor = crate::Complex::new(0.0, -amplitude);
+        let mut estimates = Vec::with_capacity(2 * harmonics + 1);
+        for k in -(harmonics as i64)..=(harmonics as i64) {
+            let nu = PAC_PSS_F_IN + k as f64 * f0;
+            let frequency = nu.abs();
+            let mut sum = crate::Complex::ZERO;
+            for m in 0..count {
+                let t = solution.times[start + m];
+                sum = sum
+                    + crate::Complex::polar(
+                        values[start + m],
+                        -2.0 * std::f64::consts::PI * frequency * t,
+                    );
+            }
+            let coeff = sum * crate::Complex::real(2.0 / count as f64);
+            estimates.push(if nu > 0.0 {
+                coeff / probe_phasor
+            } else {
+                coeff.conj() / probe_phasor
+            });
+        }
+        estimates
+    }
+
+    #[test]
+    fn pac_pss_trajectory_run_bound_k0_matches_hb_within_s6_derived_band() {
+        // Sine-LO diode fixture through `run_bound`: HB-trajectory
+        // PAC (`trajectory_steps = 0`, Liberal, as in S6) vs PSS-
+        // trajectory PAC (`trajectory_steps = 2000`, Moderate, so
+        // the shooting tolerance does not plateau the step error),
+        // single input frequency 1125 Hz, `H = 5`. The gate is the
+        // S6-derived band at `k = 0`, copied unchanged from
+        // `tests/pac_pss_trajectory.rs` (S2 derivation):
+        // `B_0 = u_0 + d_0 + lin_0` with `u_0 = |X_{h/2} - X_h|`
+        // (Richardson tran uncertainty, 2000 vs 4000 steps/period at
+        // probe amplitude 1e-6 A), `d_0 = |HB_H5 - HB_H10|` at
+        // `k = 0` (direct core runs, Liberal), and
+        // `lin_0 = |X_{h/2}(A) - X_{h/2}(A/2)|`. Asserted on the
+        // `k = 0` magnitudes the summary preview carries:
+        // `| |PAC_PSS(2000)| - |PAC_HB5| | <= B_0`.
+        let root = package_unique_temp();
+        let circuit = pac_pss_diode_circuit(None, false);
+
+        let amplitude = 1.0e-6;
+        let tran_circuit = pac_pss_diode_circuit(Some(amplitude), false);
+        let est_h = pac_pss_tran_sidebands(&tran_circuit, 2_000, amplitude);
+        let est_h2 = pac_pss_tran_sidebands(&tran_circuit, 4_000, amplitude);
+        let half_circuit = pac_pss_diode_circuit(Some(amplitude / 2.0), false);
+        let est_half_h2 = pac_pss_tran_sidebands(&half_circuit, 4_000, amplitude / 2.0);
+        let index0 = 5usize; // k = 0 in the -5..=5 estimate vector.
+        let uncertainty = (est_h2[index0] - est_h[index0]).magnitude();
+        let linearity = (est_half_h2[index0] - est_h2[index0]).magnitude();
+        let hb_options = |harmonics: usize| PacOptions {
+            period: PAC_PSS_PERIOD,
+            harmonics,
+            input_source: "IPROBE".to_string(),
+            input_frequencies: vec![PAC_PSS_F_IN],
+        };
+        let hb5_direct = circuit
+            .periodic_ac(&hb_options(5), AccuracyMode::Liberal)
+            .unwrap();
+        let hb10_direct = circuit
+            .periodic_ac(&hb_options(10), AccuracyMode::Liberal)
+            .unwrap();
+        let truncation = (hb5_direct.value_at(0, 0, "out").unwrap()
+            - hb10_direct.value_at(0, 0, "out").unwrap())
+        .magnitude();
+        let band = uncertainty + truncation + linearity;
+        println!(
+            "pac-pss sine band k=0: u={uncertainty:e} d={truncation:e} lin={linearity:e} \
+             band={band:e}"
+        );
+        assert!(
+            linearity <= uncertainty,
+            "finite-amplitude effect {linearity:e} over Richardson uncertainty {uncertainty:e} \
+             (S6 sanity premise)"
+        );
+
+        let pac_analysis = |trajectory_steps: usize| Analysis::Pac {
+            period: PAC_PSS_PERIOD,
+            harmonics: 5,
+            input_source: "IPROBE".to_string(),
+            start_frequency: PAC_PSS_F_IN,
+            stop_frequency: PAC_PSS_F_IN,
+            points: 1,
+            trajectory_steps,
+        };
+        let hb_summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &pac_analysis(0),
+            AccuracyMode::Liberal,
+            false,
+        )
+        .unwrap();
+        let hb_counters = hb_summary.pac().expect("hb pac counters");
+        assert_eq!(hb_counters.trajectory, PacTrajectory::Hb);
+        assert_eq!(hb_counters.trajectory_phase_time, 0.0);
+        assert_eq!(hb_counters.pss_period_evaluations, 0);
+        assert!(!hb_summary.to_json().contains("\"trajectory\""));
+        let hb_k0 = pac_k0_node_magnitude(&hb_summary, "out").unwrap();
+        assert_eq!(
+            hb_k0,
+            hb5_direct.value_at(0, 0, "out").unwrap().magnitude(),
+            "run_bound HB k=0 must reproduce the direct periodic_ac k=0"
+        );
+
+        let pss_summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &pac_analysis(2_000),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("pac-pss sine summary: {}", pss_summary.to_json());
+        let counters = pss_summary.pac().expect("pss pac counters");
+        assert_eq!(
+            counters.trajectory,
+            PacTrajectory::Pss {
+                steps_per_period: 2_000
+            }
+        );
+        assert_eq!(counters.trajectory_phase_time, 0.0);
+        assert!(counters.pss_period_evaluations > 0, "{counters:?}");
+        assert_eq!(counters.samples_per_period, 2_000);
+        assert_eq!(counters.hb_tail_ratio, 0.0, "PSS path: no HB tail");
+        assert!(counters.residual_ratio <= 1.0, "{counters:?}");
+        assert!(counters.hb_residual_ratio <= 1.0, "{counters:?}");
+        assert_eq!(
+            pss_summary.iterations(),
+            counters.hb_newton_iterations,
+            "iterations remains the trajectory (shooting) count"
+        );
+        assert!(
+            pss_summary.to_json().contains(
+                "\"trajectory\":\"pss\",\"trajectorySteps\":2000,\
+                 \"trajectoryPhaseTime\":0,\"pssPeriodEvaluations\":"
+            ),
+            "{}",
+            pss_summary.to_json()
+        );
+        let pss_k0 = pac_k0_node_magnitude(&pss_summary, "out").unwrap();
+        let diff = (pss_k0 - hb_k0).abs();
+        println!(
+            "pac-pss sine k=0: |HB5|={hb_k0:e} |PSS2000|={pss_k0:e} diff={diff:e} \
+             band={band:e} diff/band={:e}",
+            diff / band
+        );
+        assert!(
+            diff <= band,
+            "S6-derived band gate at k=0: |PSS2000| vs |HB5| diff {diff:e} over band {band:e} \
+             (u={uncertainty:e} + d={truncation:e} + lin={linearity:e})"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pac_pss_trajectory_pulse_lo_run_bound_finite_sidebands_hb_refused() {
+        // Pulse-LO diode fixture through `run_bound` (the S6c
+        // capability): the HB trajectory refuses the pulse LO by
+        // name, while `trajectory_steps = 2000` produces finite
+        // sidebands in the persisted contract.
+        let root = package_unique_temp();
+        ProjectStore::create(
+            &root,
+            "pac-pss-demo",
+            icstudio_project::ObjectId::new(0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa),
+        )
+        .unwrap();
+        let circuit = pac_pss_diode_circuit(None, true);
+        let pac_analysis = |trajectory_steps: usize| Analysis::Pac {
+            period: PAC_PSS_PERIOD,
+            harmonics: 5,
+            input_source: "IPROBE".to_string(),
+            start_frequency: PAC_PSS_F_IN,
+            stop_frequency: PAC_PSS_F_IN,
+            points: 1,
+            trajectory_steps,
+        };
+
+        // HB-trajectory contrast: refused by name (the core HB
+        // sine-only source rule naming the pulse source).
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &pac_analysis(0),
+            AccuracyMode::Liberal,
+            false,
+        )
+        .unwrap_err();
+        println!("pac-pss pulse HB rejection (expected): {error}");
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(error.message().contains("pulse"), "{error}");
+
+        let summary = run_bound(
+            &root,
+            &circuit,
+            "pac-pss-canonical",
+            "pacpss",
+            "open_demo_level1",
+            &pac_analysis(2_000),
+            AccuracyMode::Moderate,
+            true,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        println!("pac-pss pulse summary: {}", summary.to_json());
+        let counters = summary.pac().expect("pss pac counters");
+        assert_eq!(
+            counters.trajectory,
+            PacTrajectory::Pss {
+                steps_per_period: 2_000
+            }
+        );
+        assert_eq!(counters.trajectory_phase_time, 0.0);
+        assert!(counters.pss_period_evaluations > 0, "{counters:?}");
+        assert_eq!(counters.samples_per_period, 2_000);
+        assert!(counters.residual_ratio <= 1.0, "{counters:?}");
+        assert!(
+            summary.to_json().contains(
+                "\"trajectory\":\"pss\",\"trajectorySteps\":2000,\
+                 \"trajectoryPhaseTime\":0,\"pssPeriodEvaluations\":"
+            ),
+            "{}",
+            summary.to_json()
+        );
+        let k0 = pac_k0_node_magnitude(&summary, "out").unwrap();
+        assert!(k0.is_finite() && k0 > 0.0, "carrier {k0:e}");
+
+        // Persisted sidebands: every offset -5..=5 finite on `out`,
+        // the carrier equal to the summary k=0 magnitude, and real
+        // mixing present (a nonzero sideband).
+        let stored = ResultStore::open(&results_root(&root).join(summary.run_id())).unwrap();
+        let mut largest_nonzero = 0.0f64;
+        for offset in -5i32..=5 {
+            let name = format!("out|sb{offset:+}|mag|");
+            let signal = stored
+                .signals()
+                .get(&name)
+                .unwrap_or_else(|| panic!("missing persisted sideband {name}"));
+            assert_eq!(signal.values.len(), 1, "{name}");
+            let value = signal.values[0];
+            assert!(value.is_finite(), "{name} = {value:e}");
+            println!("pac-pss pulse {name} = {value:e}");
+            if offset == 0 {
+                assert_eq!(value, k0, "{name} must equal the summary k=0 magnitude");
+            } else {
+                largest_nonzero = largest_nonzero.max(value);
+            }
+        }
+        assert!(
+            largest_nonzero > 0.0,
+            "pulse LO must mix: largest nonzero sideband {largest_nonzero:e}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pxf_pss_trajectory_two_probe_spot_equals_pac_pss_single_probe() {
+        // Two-probe PXF about the PSS trajectory (2000 steps,
+        // shared by both probes) vs an independent single-probe
+        // PAC PSS run for the first probe, on the LTI two-probe RC
+        // fixture: the first probe's `k = 0` preview columns must
+        // agree at the S6 PXF-vs-PAC rounding band (1e-9 relative
+        // to the carrier; the two runs recompute the deterministic
+        // PSS trajectory independently).
+        let root = package_unique_temp();
+        let (circuit, period) = pxf_rc_two_probe_circuit();
+        let pac_summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Pac {
+                period,
+                harmonics: 1,
+                input_source: "VPROBE".to_string(),
+                start_frequency: 300.0,
+                stop_frequency: 1700.0,
+                points: 2,
+                trajectory_steps: 2_000,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        let pxf_summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Pxf {
+                period,
+                harmonics: 1,
+                input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+                start_frequency: 300.0,
+                stop_frequency: 1700.0,
+                points: 2,
+                trajectory_steps: 2_000,
+            },
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!("pxf-pss summary: {}", pxf_summary.to_json());
+        assert_eq!(pxf_summary.analysis(), "pxf");
+        let counters = pxf_summary.pxf().expect("pss pxf counters");
+        assert_eq!(
+            counters.trajectory,
+            PacTrajectory::Pss {
+                steps_per_period: 2_000
+            }
+        );
+        assert_eq!(counters.trajectory_phase_time, 0.0);
+        assert!(counters.pss_period_evaluations > 0, "{counters:?}");
+        assert_eq!(counters.samples_per_period, 2_000);
+        assert_eq!(counters.hb_tail_ratio, 0.0, "PSS path: no HB tail");
+        assert_eq!(counters.input_sources, vec!["VPROBE", "IPROBE"]);
+        assert_eq!(
+            pxf_summary.iterations(),
+            counters.hb_newton_iterations,
+            "iterations remains the trajectory (shooting) count"
+        );
+        assert!(
+            pxf_summary.to_json().contains(
+                "\"trajectory\":\"pss\",\"trajectorySteps\":2000,\
+                 \"trajectoryPhaseTime\":0,\"pssPeriodEvaluations\":"
+            ),
+            "{}",
+            pxf_summary.to_json()
+        );
+        assert_eq!(
+            pac_summary.pac().expect("pss pac counters").trajectory,
+            PacTrajectory::Pss {
+                steps_per_period: 2_000
+            }
+        );
+
+        let preview_values = |summary: &SimulationSummary, name: &str| -> Vec<f64> {
+            summary
+                .sweep()
+                .expect("sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == name)
+                .unwrap_or_else(|| panic!("missing preview signal {name}"))
+                .preview
+                .iter()
+                .map(|&(_, value)| value)
+                .collect()
+        };
+        let pxf_sweep = pxf_summary.sweep().expect("pxf sweep");
+        let carrier = pxf_sweep
+            .signals
+            .iter()
+            .flat_map(|signal| signal.preview.iter().map(|&(_, value)| value))
+            .fold(0.0f64, f64::max);
+        assert!(carrier > 0.0, "carrier suspiciously small");
+        let mut worst_rel = 0.0f64;
+        for signal in &pxf_sweep.signals {
+            let pac_values = preview_values(&pac_summary, &signal.name);
+            assert_eq!(pac_values.len(), signal.preview.len(), "{}", signal.name);
+            for (&(_, pxf_value), pac_value) in signal.preview.iter().zip(&pac_values) {
+                worst_rel = worst_rel.max((pxf_value - pac_value).abs() / carrier);
+            }
+        }
+        println!(
+            "pxf-pss vs pac-pss spot equality: carrier={carrier:e} worst_rel={worst_rel:e} \
+             (band 1e-9)"
+        );
+        assert!(
+            worst_rel <= 1e-9,
+            "PXF PSS first-probe preview must equal PAC PSS single-probe (worst rel {worst_rel:e})"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pac_pxf_pss_trajectory_named_step_rejections_and_adaptive_guard() {
+        // The core caps surface through `run_bound` as named runtime
+        // errors: steps below `4H + 1` (here `H = 1`, floor 5 —
+        // both `steps = 1` and the boundary `steps = 4H = 4` refuse)
+        // and steps above the `20_000` cap, for PAC and PXF alike.
+        // The adaptive guard is unchanged: PSS-trajectory PAC/PXF
+        // are still non-tran analyses.
+        let root = package_unique_temp();
+        let (pac_circuit, pac_period) = pac_rc_sine_circuit(false);
+        let pac_at = |trajectory_steps: usize| Analysis::Pac {
+            period: pac_period,
+            harmonics: 1,
+            input_source: "VPROBE".to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps,
+        };
+        for steps in [1usize, 4] {
+            let error = run_bound_for_test(
+                &root,
+                &pac_circuit,
+                &pac_at(steps),
+                AccuracyMode::Moderate,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+            assert!(
+                error
+                    .message()
+                    .contains(&format!("steps_per_period {steps} is below the minimum 5")),
+                "steps={steps}: {error}"
+            );
+        }
+        let error = run_bound_for_test(
+            &root,
+            &pac_circuit,
+            &pac_at(20_001),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error
+                .message()
+                .contains("steps_per_period 20001 exceeds the cap 20000"),
+            "{error}"
+        );
+
+        let (pxf_circuit, pxf_period) = pxf_rc_two_probe_circuit();
+        let pxf_at = |trajectory_steps: usize| Analysis::Pxf {
+            period: pxf_period,
+            harmonics: 1,
+            input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps,
+        };
+        for steps in [1usize, 4, 20_001] {
+            let error = run_bound_for_test(
+                &root,
+                &pxf_circuit,
+                &pxf_at(steps),
+                AccuracyMode::Moderate,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+            if steps == 20_001 {
+                assert!(
+                    error.message().contains("exceeds the cap 20000"),
+                    "steps={steps}: {error}"
+                );
+            } else {
+                assert!(
+                    error
+                        .message()
+                        .contains(&format!("steps_per_period {steps} is below the minimum 5")),
+                    "steps={steps}: {error}"
+                );
+            }
+        }
+
+        // The admitted floor itself (`steps = 4H + 1 = 5` for
+        // `H = 1`): the cap admits it on the LTI RC fixture.
+        let floor_summary = run_bound_for_test(
+            &root,
+            &pac_circuit,
+            &pac_at(5),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        let floor_counters = floor_summary.pac().expect("floor pac counters");
+        assert_eq!(
+            floor_counters.trajectory,
+            PacTrajectory::Pss {
+                steps_per_period: 5
+            }
+        );
+        assert_eq!(floor_counters.samples_per_period, 5);
+
+        // Adaptive guard unchanged on the PSS path (both analyses).
+        for analysis in [pac_at(2_000), pxf_at(2_000)] {
+            let direct = validate_adaptive(true, &analysis).unwrap_err();
+            assert_eq!(direct.kind(), SimulationErrorKind::Request);
+            assert!(
+                direct
+                    .message()
+                    .contains("adaptive is only supported for tran"),
+                "{}",
+                direct.message()
+            );
+            let (circuit, _period) = if analysis.name() == "pac" {
+                (&pac_circuit, pac_period)
+            } else {
+                (&pxf_circuit, pxf_period)
+            };
+            let error = run_bound_for_test(&root, circuit, &analysis, AccuracyMode::Moderate, true)
+                .unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Request, "{error}");
+            assert!(
+                error
+                    .message()
+                    .contains("adaptive is only supported for tran"),
+                "{error}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
