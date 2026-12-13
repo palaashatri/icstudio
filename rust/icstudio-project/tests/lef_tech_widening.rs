@@ -136,9 +136,12 @@ fn tech_shaped_file_parses_with_census_in_order() {
             "ANTENNADIFFSIDEAREARATIO",
             "ANTENNADIFFAREARATIO",
             "DCCURRENTDENSITY",
-            "VIARULE",
         ]
     );
+    // VIARULE blocks are parsed into the model since S3 (no longer
+    // censused as skipped).
+    assert_eq!(library.viarules.len(), 1);
+    assert_eq!(library.viarules[0].name, "M1M2");
     assert_eq!(library.layers.len(), 5);
     assert_eq!(library.layers[0].layer_type, LefLayerType::Masterslice);
     assert_eq!(library.layers[1].layer_type, LefLayerType::Overlap);
@@ -179,7 +182,6 @@ fn tech_file_write_round_trip_drops_skipped_and_keeps_retained() {
     let text = write_lef(&library).unwrap();
     // Skipped kinds are never emitted (existing census contract).
     for gone in [
-        "VIARULE",
         "PROPERTYDEFINITIONS",
         "SITE unithd",
         "OFFSET",
@@ -190,6 +192,7 @@ fn tech_file_write_round_trip_drops_skipped_and_keeps_retained() {
         assert!(!text.contains(gone), "{gone} in:\n{text}");
     }
     // Retained statements are emitted, canonically.
+    assert!(text.contains("VIARULE M1M2 GENERATE\n"), "{text}");
     assert!(text.contains("  MINWIDTH 0.14 ;\n"), "{text}");
     assert!(
         text.contains("  SPACINGTABLE PARALLELRUNLENGTH 0.0 WIDTH 0.0 0.14 WIDTH 3.0 0.28 ;\n"),
@@ -557,11 +560,14 @@ fn skipped_top_level_blocks_require_matching_end() {
     assert!(viarule.contains("unterminated VIARULE 'V1'"), "{viarule}");
 
     // END <kind> alias terminators are accepted, mirroring VIA/MACRO.
+    // (The VIARULE references a declared layer: parsed VIARULEs are
+    // layer-validated at end of parse like VIA/MACRO references.)
     let aliased = parse_lef(
-        "SITE a\n SIZE 1 BY 1 ;\nEND SITE\nVIARULE V1 GENERATE\n LAYER m ;\nEND VIARULE\n",
+        "LAYER m\n TYPE ROUTING ;\nEND m\nSITE a\n SIZE 1 BY 1 ;\nEND SITE\nVIARULE V1 GENERATE\n LAYER m ;\nEND VIARULE\n",
     )
     .unwrap();
-    assert_eq!(aliased.skipped, ["SITE", "VIARULE"]);
+    assert_eq!(aliased.skipped, ["SITE"]);
+    assert_eq!(aliased.viarules.len(), 1);
 }
 
 #[test]

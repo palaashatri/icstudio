@@ -477,3 +477,202 @@ parity path, refusal paths) is verified unchanged by the 5 passing
 tests and harness section 5 above. MCP/UI generated-deck doc
 paragraphs and their count expectations likewise remain follow-ups
 outside this slice.
+
+## S3 VIARULE model + enclosure generation (measured)
+
+Slice: `VIARULE name GENERATE` blocks are now parsed into the retained
+`LefViaRule` model in `rust/icstudio-project/src/lefdef.rs`
+(`LefLibrary::viarules`, in file order; carried tech-first by
+`merge_tech` with a duplicate-name refusal; emitted by `write_lef`
+after the `VIA` blocks and before the macros). Fields:
+`{ name, generate, cut_layer: Option<String>,
+rects: Vec<(x1, y1, x2, y2)>, spacing_by: Option<(x, y)>,
+enclosures: Vec<(layer, across, along)> }`. Parser grammar, exactly as
+measured in the local `sky130_fd_sc_hd__nom.tlef` (read in place,
+nothing vendored): each block is one or more `LAYER <enclosing> ;` +
+`ENCLOSURE <ex> <ey> ;` pairs, then `LAYER <cut> ;` + `RECT ... ;`(s),
+then optional `SPACING <x> BY <y> ;`, then `END <name>` (`END VIARULE`
+still accepted as alias; mismatched/unterminated ends remain named
+refusals). `RECT`s confined to a second layer, a `SPACING` without
+`BY`, a duplicate `SPACING`, or any other statement (e.g. `WIDTH`,
+which occurs 0 times in these blocks) are named refusals. Writer
+canonical order (documented in the module docs): all enclosure
+`LAYER`/`ENCLOSURE` pairs in stored order, then the cut
+`LAYER`/`RECT` group, then `SPACING ... BY ...` — a source file that
+interleaves the groups canonicalizes to this order and re-parses to
+the same model.
+
+Measured corrections to the research brief given to this slice:
+
+- The local hd (and hvl) `__nom.tlef` carries **25** `VIARULE` blocks,
+  not 30: 5 via pairs × 5 variants (`L1M1`, `M1M2`, `M2M3`, `M3M4`,
+  `M4M5`, each `_PR`/`_PR_R`/`_PR_M`/`_PR_MR`/`_PR_C`), matching the S0
+  census above. All 24 `*.tlef` files under the local ciel sky130 tree
+  (hd/hvl × nom/min/max(+rram) × sky130A/B) carry 25/25 `GENERATE`
+  blocks: the non-`GENERATE` explicit-rect form occurs **0** times, so
+  it is a named refusal (`expected GENERATE ... only the GENERATE
+  form is retained`), never a silent drop, and a hand-built
+  `generate: false` is refused by the writer.
+- No `WIDTH` statement occurs inside any measured `VIARULE` block
+  (block statement census: `LAYER` 75, `ENCLOSURE` 50, `RECT` 25,
+  `SPACING` 25 per hd file).
+
+Census change: parsed `VIARULE` blocks no longer add `"VIARULE"`
+entries to `LefLibrary::skipped` (hd file: 25 entries gone, total
+skipped 103 → 78); the writer now emits the blocks back (25 in the
+merged export below).
+
+Generator decisions (`drc_deck_text`, module docs carry the full
+text):
+
+- **Isotropic-min enclosure collapse.** The engine's `enclosure` kind
+  takes one margin for all sides, rule fields `(enclosing, enclosed)`
+  (verified in `icstudio-drc/src/deck.rs`). Variants naming the same
+  `(enclosing, cut)` pair collapse to `min` over variants and both
+  axes of their anisotropic `ENCLOSURE ex ey`, scaled once. Sound:
+  geometry satisfying any one variant's `(ex, ey)` satisfies this
+  minimum on every side, so the rule never flags compliant geometry.
+  Incomplete by exactly the axis gap: e.g. Sky130 `met1`/`via` variants
+  require `(0.085, 0.055)` or swapped; the pair emits 0.055, so a
+  0.07 x-margin shortfall against the 0.085 variant is missed.
+  Rules are named `<cut>.ENC_<enclosing>`, emitted after all
+  per-layer width/spacing rules ordered by (enclosed, enclosing)
+  included index; a layer participating in a surviving pair emits its
+  `layer` line even with no width/spacing rule. Only
+  `ROUTING` enclosing × `CUT` enclosed pairs generate; a pair
+  collapsing to 0 emits nothing.
+- **CUT-layer `ENCLOSURE BELOW`/`ABOVE`: included.** Deterministic
+  adjacency inference: `BELOW` = previous included layer in file
+  order, `ABOVE` = next included layer, generated only when that
+  neighbour exists and is `ROUTING` (absent or CUT neighbour ⇒ that
+  side generates nothing; retention only). Evidence in the measured
+  hd stack (included order `licon, li1, mcon, met1, via, met2, via2,
+  met3, via3, met4, via4, met5`): every CUT-derived pair and axis
+  minimum coincides with an independently named VIARULE pair —
+  `mcon` below `li1` 0/above `met1` 0.03, `via` below `met1`
+  0.055/above `met2` 0.055, `via2` below `met2` 0.04/above `met3`
+  0.065, `via3` below `met3` 0.06/above `met4` 0.065, `via4` below
+  `met4` 0.19/above `met5` 0.31 — so in Sky130 the CUT candidates
+  change no emitted value (the same collapse without them is
+  identical), while covering files that carry only CUT enclosures.
+  The inference (included file order = stack order) is documented
+  with the deck's numbering-provenance caveat.
+- **VIARULE `SPACING x BY y` → CUT spacing, last tier only.**
+  Precedence per layer is scalar `SPACING` > present `SPACINGTABLE`
+  (routing interim base cell; a present table blocks the VIARULE tier
+  even on CUT, where the table itself emits nothing) > VIARULE
+  envelope `min` over variants and axes, scaled once — the same
+  never-over-flag weakening. Exactly one `<cut>.SPACE` rule ever
+  emits. In Sky130 every CUT layer already has a scalar (mcon 0.19,
+  via 0.17, via2/via3 0.2, via4 0.8), so VIARULE spacing (0.36/0.32/
+  0.4/0.4/1.6) adds nothing: the real deck's CUT `SPACE` values below
+  are the scalars, unchanged from T2.
+- **Byte-identity constraint.** With no VIARULE data and no surviving
+  enclosure pair, the deck is byte-identical to T2 (the 22-rule deck
+  is a strict prefix; enclosure rules append after it). The T2
+  synthetic golden shape (met1 + mcon with `BELOW 0 0` and no layer
+  above) still emits no enclosure rule.
+
+Real merged sky130-hd deck (measured by calling `drc_deck_text(1000)`
+on the in-place `sky130_fd_sc_hd__nom.tlef` via a temporary probe
+test, deleted after capture; nothing vendored). Parses 25 VIARULEs,
+0 `VIARULE` census entries, writer round-trips to the same model.
+11 layer lines, 31 rules = T2's 22 width/spacing rules + 9 enclosure
+rules. Pair collapse table (µm minima; the `(li1, mcon)` 0.0 pair
+emits no rule, `licon` still emits nothing):
+
+```text
+ICSTUDIO_DRC	1
+layer	li1	2	1
+rule	li1.WIDTH	min_width	li1	170
+rule	li1.SPACE	min_spacing	li1	li1	170
+layer	mcon	3	2
+rule	mcon.WIDTH	min_width	mcon	170
+rule	mcon.SPACE	min_spacing	mcon	mcon	190
+layer	met1	4	3
+rule	met1.WIDTH	min_width	met1	140
+rule	met1.SPACE	min_spacing	met1	met1	140
+layer	via	5	4
+rule	via.WIDTH	min_width	via	150
+rule	via.SPACE	min_spacing	via	via	170
+layer	met2	6	5
+rule	met2.WIDTH	min_width	met2	140
+rule	met2.SPACE	min_spacing	met2	met2	140
+layer	via2	7	6
+rule	via2.WIDTH	min_width	via2	200
+rule	via2.SPACE	min_spacing	via2	via2	200
+layer	met3	8	7
+rule	met3.WIDTH	min_width	met3	300
+rule	met3.SPACE	min_spacing	met3	met3	300
+layer	via3	9	8
+rule	via3.WIDTH	min_width	via3	200
+rule	via3.SPACE	min_spacing	via3	via3	200
+layer	met4	10	9
+rule	met4.WIDTH	min_width	met4	300
+rule	met4.SPACE	min_spacing	met4	met4	300
+layer	via4	11	10
+rule	via4.WIDTH	min_width	via4	800
+rule	via4.SPACE	min_spacing	via4	via4	800
+layer	met5	12	11
+rule	met5.WIDTH	min_width	met5	1600
+rule	met5.SPACE	min_spacing	met5	met5	1600
+rule	mcon.ENC_met1	enclosure	met1	mcon	30
+rule	via.ENC_met1	enclosure	met1	via	55
+rule	via.ENC_met2	enclosure	met2	via	55
+rule	via2.ENC_met2	enclosure	met2	via2	40
+rule	via2.ENC_met3	enclosure	met3	via2	65
+rule	via3.ENC_met3	enclosure	met3	via3	60
+rule	via3.ENC_met4	enclosure	met4	via3	65
+rule	via4.ENC_met4	enclosure	met4	via4	190
+rule	via4.ENC_met5	enclosure	met5	via4	310
+```
+
+Harness section 6 of `exercise.sh` (full run, exit 0 end to end;
+sections 1–4 unchanged, section 5's expected summary updated to the
+new deck): the merged export now retains 25 `VIARULE` blocks (stored
+merged LEF 1,697,557 bytes, +4,716 vs T1's 1,692,841; exported
+`RECT`=34,706 = T1's 34,681 + the 25 viarule cut rects). Section 5's
+`t2probe` now reports `checkedRules=31, violationCount=3`
+(`met1.SPACE`, `mcon.WIDTH`, plus `mcon.ENC_met1` — the lone mcon
+rect is enclosed by no met1 rect). Section 6's `s3probe` (two via
+clusters: A with a 40-DBU left margin inside met1 and 240 inside
+met2; B at exactly 55 DBU inside both metals):
+
+```text
+{"layout":"s3probe","checkedRules":31,"checkedShapes":6,"violationCount":1,"byRule":{"via.ENC_met1":1},…}
+  via.ENC_met1  "enclosure: via is not inside met1 by 55 DBU on all sides"
+```
+
+Exactly one violation: the under-enclosed (40 < 55, x-axis) cluster-A
+via flags `via.ENC_met1`; the at-minimum (exactly 55) cluster-B via
+and every `via.ENC_met2` margin pass.
+
+Gates (targeted project+CLI only; workspace tests were not run):
+`cargo test -p icstudio-project --test lef_viarule_enclosure` — 13
+new synthetic tests pass (parse model + no census entry, writer
+round-trip/canonical order, interleaved-group canonicalization,
+exact 2-variant deck with 55-DBU minima, no-VIARULE byte-identical
+deck, CUT spacing envelope/scalar/table precedence, CUT adjacency
+generation + stack-end/zero + CUT-neighbour skips, enclosure-only
+participant layer line, 11 named refusals, `merge_tech` carriage +
+duplicate refusal, writer hand-built refusals);
+`--test lef_drc_generation` 11 pass (incl. the T2 CUT-enclosure
+golden, unchanged by the adjacency tier for that shape);
+`--lib` 260 pass; `cargo test -p icstudio-cli drc` 8 pass (the
+attached fixture has no VIARULE/CUT-enclosure data, so its deck and
+explicit-deck parity are byte-identical);
+`cargo clippy -p icstudio-project -p icstudio-cli --all-targets`
+clean; `rustfmt --edition 2024` clean on `lefdef.rs` and the new test
+file. One known-red suite remains outside this slice's scoped files:
+`cargo test -p icstudio-project` fails only
+`tests/lef_tech_widening.rs` (13 pass / 3 fail —
+`tech_shaped_file_parses_with_census_in_order`,
+`tech_file_write_round_trip_drops_skipped_and_keeps_retained`,
+`skipped_top_level_blocks_require_matching_end`), whose S0
+expectations that `VIARULE` is censused and dropped by the writer are
+superseded by this slice; the mechanical fix is removing `"VIARULE"`
+from its expected census and its writer-gone list and from the
+aliased-terminator census assertion (the unterminated/mismatched-END
+assertions in that test still pass unchanged). Every other project
+test binary passes (lib 260; collaboration 4; formats_oracle 1;
+lef_macro_widening 11; lef_pin_model 10; oracle 5).

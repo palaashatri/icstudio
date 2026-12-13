@@ -39,6 +39,15 @@
 #      unchanged CLI compile/run path. No CLI surface prints the
 #      generated deck text itself; the deck lines are recorded in
 #      README.md (T2 section).
+#   6. S3: the same merged deck now carries 9 enclosure rules (31 rules
+#      total; the (li1, mcon) pair collapses to 0 and emits nothing) from
+#      the 25 retained VIARULE ... GENERATE blocks. A scratch `s3probe`
+#      layout carries two via clusters: cluster A has its via only
+#      40 DBU inside its met1 rect (< 55 required by via.ENC_met1) while
+#      comfortably inside its met2 rect, and cluster B sits at exactly
+#      55 DBU inside both. Expected: checkedRules=31, checkedShapes=6,
+#      exactly one violation (via.ENC_met1) -- the under-enclosed via
+#      flags on the x axis and the at-minimum via passes.
 set -u
 
 export PATH="/opt/homebrew/bin:$PATH"
@@ -158,8 +167,34 @@ echo "-- met1 rects are 1000 DBU wide with edge gaps 139 (0->1139) and 140 (1139
 echo "   exactly one met1.SPACE violation (139 < 140 base cell; the 140 gap is clean)"
 echo "   proves the met1 SPACE threshold is 140 DBU (0.14 um, the table minimum cell)."
 echo "-- the 100x100 mcon CUT rect violates mcon.WIDTH (170), proving CUT rules compile+run."
-echo "-- expected summary: checkedRules=22, violationCount=2 (met1.SPACE, mcon.WIDTH)."
+echo "-- S3 update: the deck now also carries 9 enclosure rules (31 total), and the lone"
+echo "   mcon rect is enclosed by no met1 rect, so mcon.ENC_met1 (30 DBU) also flags."
+echo "-- expected summary: checkedRules=31, violationCount=3 (met1.SPACE, mcon.WIDTH, mcon.ENC_met1)."
 run "$CLI" drc run --path "$PROJECT" --layout t2probe --rules-from-attached
+
+echo "== 6. S3 VIARULE enclosure via CLI: drc run --rules-from-attached (merged hd tech) =="
+echo "-- VIARULE blocks retained in the exported merged LEF: $(grep -c '^VIARULE' "$SCRATCH/sky130-merged_exported.lef") (expect 25)"
+# Scratch layout `s3probe` at 1000 DBU/um. Deck pairs (section 5 note):
+# met1 (4,3), via CUT (5,4), met2 (6,5). Cluster A (y 0..1000): met1
+# x 0..1000, met2 x -200..1200 (both h 1000); via x 40..340, y 400..600
+# -- left margin 40 inside met1 (< 55, flags via.ENC_met1), 240 inside
+# met2 (clean). Cluster B: met1/met2 x 5000..6000, y 0..1000; via
+# x 5055..5355, y 400..600 -- left margin exactly 55 inside both (clean).
+run "$CLI" layout create --path "$PROJECT" --name s3probe --top TOP --dbu 1e-9
+cat > "$SCRATCH/s3probe_ops.json" <<'JSON'
+[{"op":"add_rectangle","cell":"TOP","layer":4,"datatype":3,"x":0,"y":0,"w":1000,"h":1000},
+ {"op":"add_rectangle","cell":"TOP","layer":6,"datatype":5,"x":-200,"y":0,"w":1400,"h":1000},
+ {"op":"add_rectangle","cell":"TOP","layer":5,"datatype":4,"x":40,"y":400,"w":300,"h":200},
+ {"op":"add_rectangle","cell":"TOP","layer":4,"datatype":3,"x":5000,"y":0,"w":1000,"h":1000},
+ {"op":"add_rectangle","cell":"TOP","layer":6,"datatype":5,"x":5000,"y":0,"w":1000,"h":1000},
+ {"op":"add_rectangle","cell":"TOP","layer":5,"datatype":4,"x":5055,"y":400,"w":300,"h":200}]
+JSON
+run "$CLI" layout patch --path "$PROJECT" --name s3probe --expected-revision 1 --ops "$SCRATCH/s3probe_ops.json"
+echo "-- expected: checkedRules=31 (22 width/space + 9 enclosure), checkedShapes=6,"
+echo "   exactly one violation: via.ENC_met1 (cluster A via is 40 DBU inside met1 on the"
+echo "   left, < 55 required; cluster B via at exactly 55 DBU inside both metals passes,"
+echo "   and every via.ENC_met2 margin is >= 55)."
+run "$CLI" drc run --path "$PROJECT" --layout s3probe --rules-from-attached
 
 echo "== stored + canonical sizes =="
 find "$PROJECT/.icstudio/technology" -type f -exec wc -c {} + | sort

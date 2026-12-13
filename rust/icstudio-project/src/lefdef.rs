@@ -12,18 +12,27 @@
 //!   `;` after these single-value statements is tolerated).
 //! - `UNITS DATABASE MICRONS n ; ... END UNITS`. Other unit categories inside
 //!   `UNITS` (for example `CAPACITANCE`, `TIME`) are skipped to their `;`.
-//! - Top-level `SITE name ... END name`,
-//!   `VIARULE name GENERATE ... END name`, and
+//! - Top-level `SITE name ... END name` and
 //!   `PROPERTYDEFINITIONS ... END PROPERTYDEFINITIONS` blocks are consumed
-//!   to their matching `END` and record-skipped (censused as `"SITE"`,
-//!   `"VIARULE"` and `"PROPERTYDEFINITIONS"` respectively, with no model
-//!   retention in this slice). A `VIARULE` in any other form is consumed
-//!   the same way: the block is flat `;`-terminated statements in the
-//!   `GENERATE` grammar, and no via-rule model is retained yet — the
-//!   census is what makes that loss visible, and the `VIARULE` model is a
-//!   later slice. `END SITE` / `END VIARULE` are accepted as terminator
-//!   aliases for `END name`, mirroring `VIA`/`MACRO`. A mismatched `END`
-//!   inside one of these blocks is a named refusal.
+//!   to their matching `END` and record-skipped (censused as `"SITE"` and
+//!   `"PROPERTYDEFINITIONS"` respectively, with no model retention in this
+//!   slice), and `VIARULE name GENERATE ... END name` blocks are parsed
+//!   into the retained [`LefViaRule`] model (see below). `END SITE` /
+//!   `END VIARULE` are accepted as terminator aliases for `END name`,
+//!   mirroring `VIA`/`MACRO`. A mismatched `END` inside one of these
+//!   blocks is a named refusal.
+//! - `VIARULE name GENERATE` blocks: `LAYER <layer> ;` statements each
+//!   followed by `ENCLOSURE <across> <along> ;` (an enclosing layer) or
+//!   `RECT <x1> <y1> <x2> <y2> ;` (the single cut layer of the rule), plus
+//!   one optional `SPACING <x> BY <y> ;` for the cut layer. This is the
+//!   exact shape of every `VIARULE` in the measured Sky130 tech LEFs
+//!   (25 per file, all `GENERATE`, enclosing `LAYER`/`ENCLOSURE` pairs
+//!   first, then the cut `LAYER`/`RECT`, then `SPACING ... BY ...`; see
+//!   the harness README in `.project/validation/lef-sky130-attach/`).
+//!   A `VIARULE` without `GENERATE` (the explicit-rect form) occurs zero
+//!   times in those files and is a named refusal — never a silent drop —
+//!   as are `RECT`s on more than one layer, a `SPACING` without `BY`,
+//!   and any other statement inside the block (for example `WIDTH`).
 //! - `LAYER name TYPE ROUTING|CUT|MASTERSLICE|OVERLAP ; WIDTH|MINWIDTH|
 //!   SPACING|PITCH|DIRECTION|RESISTANCE RPERSQ|CAPACITANCE CPERSQDIST|
 //!   MINENCLOSEDAREA|ENCLOSURE BELOW x y|ENCLOSURE ABOVE x y x ; END name`,
@@ -129,7 +138,7 @@
 //! `CLEARANCEMEASURE`, `NAMESCASESENSITIVE`, `NOWIREEXTENSIONATPIN`,
 //! `DIELECTRIC`, `MINFEATURE` in LEF; `NAMESCASESENSITIVE` in DEF;
 //! non-`DATABASE` `UNITS` categories; macro `SYMMETRY`; default-form macro
-//! `FOREIGN`; the top-level `SITE`/`VIARULE`/`PROPERTYDEFINITIONS` blocks
+//! `FOREIGN`; the top-level `SITE`/`PROPERTYDEFINITIONS` blocks
 //! consumed to their matching `END`; the enumerated `LAYER` statements
 //! `OFFSET`, `THICKNESS`, `EDGECAPACITANCE`, `AREA`, `DCCURRENTDENSITY`,
 //! `ACCURRENTDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`,
@@ -162,8 +171,9 @@
 //! not model it), `PROPERTY` statements in `VIA`/`MACRO` (in `LAYER` a
 //! `PROPERTY` is enumerated-skip, above), layer types other than
 //! `ROUTING`/`CUT`/`MASTERSLICE`/`OVERLAP`, a bare (non-`BELOW`/`ABOVE`)
-//! `ENCLOSURE` in a `LAYER`, malformed `SPACINGTABLE`s, and any other
-//! unknown statement in a `LAYER`/`VIA`/`MACRO` body.
+//! `ENCLOSURE` in a `LAYER`, malformed `SPACINGTABLE`s, a non-`GENERATE`
+//! `VIARULE`, and any other unknown statement in a
+//! `LAYER`/`VIA`/`VIARULE`/`MACRO` body.
 //!
 //! Rejected DEF constructs therefore include (among others): `TRACKS`,
 //! `GCELLGRID`, `ROWS`, `PINS`, `SPECIALNETS`, `VIAS`, `GROUPS`, `REGIONS`,
@@ -210,6 +220,13 @@
 //! `VIA` (`DEFAULT` after the name only when [`LefVia::is_default`], then
 //! `LAYER`/`RECT` groups in stored order, preceded by a restated
 //! `LAYER` whenever the rect layer changes, plus `RESISTANCE` when present),
+//! each `VIARULE` (`GENERATE` always — a hand-built rule without it is
+//! refused because the parser would not re-read it; then each enclosure
+//! as a `LAYER`/`ENCLOSURE` pair in stored order, then the cut
+//! `LAYER`/`RECT` group when both are present, then `SPACING ... BY ...`
+//! when present — this canonical order is documented here, so writer
+//! output may reorder enclosure and cut groups relative to a source
+//! file that interleaved them, while re-parsing to the same model),
 //! each `MACRO` (`CLASS`/`SIZE`/`SITE` only when present, `ORIGIN` always —
 //! an undeclared origin defaults to `(0, 0)` when parsed, so it cannot be
 //! distinguished from a declared `(0, 0)` — then each `PIN` when present
@@ -254,8 +271,10 @@
 //! `SPACING`/`PITCH`/`MINENCLOSEDAREA`/`ENCLOSURE` values, `SPACINGTABLE`
 //! run lengths/widths/spacings, or layer or via
 //! `RESISTANCE`/`CAPACITANCE` in LEF, an empty `SPACINGTABLE` (no rows, or
-//! a row with no `WIDTH` pair), non-finite numbers,
-//! duplicate layer/via/macro/component/net names, `VIA`/`OBS` layers not
+//! a row with no `WIDTH` pair), a `VIARULE` without `GENERATE` or with a
+//! cut layer but no rects (or rects but no cut layer), `VIARULE`
+//! `ENCLOSURE`/`SPACING` values, non-finite numbers,
+//! duplicate layer/via/viarule/macro/component/net names, `VIA`/`VIARULE`/`OBS` layers not
 //! declared in the library, an inverted DEF die area, and `END` as a LEF
 //! section name. A model those checks accept re-parses to an equal model.
 //!
@@ -365,16 +384,53 @@
 //! from `MINWIDTH` when present else `WIDTH` (one `min_width` per layer;
 //! see the generator documentation) and same-layer `min_spacing` from
 //! `SPACING`, named `<layer>.WIDTH` / `<layer>.SPACE`. CUT layers emit
-//! width/spacing rules only: enclosure evidence on them (`ENCLOSURE
-//! BELOW`/`ABOVE`, `MINENCLOSEDAREA`) is still not generated into any
-//! rule. Layer numbers reuse the [`LefLibrary::to_technology`] included
-//! order (MASTERSLICE and OVERLAP layers excluded before indexing; CUT
-//! layers counted in the index and emitting like routing layers): a
-//! routing or cut layer at included index `i` is emitted as `(i + 1, i)`
-//! and only when at least one of its rules survives.
+//! the same width/spacing conventions, plus enclosure rules (below).
+//! `MINENCLOSEDAREA` is still not generated into any rule. Layer numbers
+//! reuse the [`LefLibrary::to_technology`] included order (MASTERSLICE
+//! and OVERLAP layers excluded before indexing; CUT layers counted in
+//! the index and emitting like routing layers): a routing or cut layer
+//! at included index `i` is emitted as `(i + 1, i)` and only when at
+//! least one of its rules survives or it participates in a surviving
+//! enclosure rule.
+//!
+//! Enclosure generation (the engine's `enclosure` kind is isotropic —
+//! one margin applied on all sides, rule fields in deck order
+//! `(enclosing, enclosed)`) collapses every `VIARULE ... GENERATE`
+//! variant naming the same `(enclosing layer, cut layer)` pair to that
+//! pair's single margin: the minimum, in micrometres, over all variants
+//! and both axes of each variant's anisotropic `ENCLOSURE <ex> <ey>`
+//! for that enclosing layer, scaled once to DBU. Soundness and its
+//! exact limit: any geometry satisfying one variant's anisotropic
+//! enclosure (x-margin >= its `ex`, y-margin >= its `ey`) also satisfies
+//! this isotropic minimum on every side, so the collapsed rule never
+//! flags geometry compliant with at least one variant; it is
+//! incomplete, because a variant requiring more on one axis than the
+//! cross-variant minimum (for example `ex = 0.085` where another
+//! variant's `ey = 0.055` sets the pair minimum 55 DBU at 1000 DBU/um)
+//! can be violated on that axis between the minimum and the variant
+//! value without the generated rule flagging it. A collapsed margin of
+//! zero (or scaling to zero) emits no rule. Only pairs whose enclosing
+//! layer is `ROUTING` and whose enclosed layer is `CUT` generate.
+//! CUT-layer `ENCLOSURE BELOW`/`ABOVE` values join the same collapse
+//! (minimum of their two axes, then the pair minimum with any
+//! `VIARULE` candidates) under one deterministic adjacency inference:
+//! `BELOW` names the previous *included* layer in file order and
+//! `ABOVE` the next included layer, each generated only when that
+//! neighbour exists and is `ROUTING`. This assumes included file order
+//! is stack order — true of the measured Sky130 tech LEF, where every
+//! such pair is independently corroborated by a `VIARULE` variant
+//! naming the same enclosing/cut pair with the same axis minimum —
+//! and carries the same numbering-provenance caveat as the deck pairs
+//! themselves (see below); where the neighbour is absent or not
+//! routing, that side generates nothing (retention only). Rules are
+//! named `<cut>.ENC_<enclosing>` and emitted after all per-layer
+//! width/spacing rules, ordered by (enclosed, enclosing) included
+//! index; with no surviving enclosure rule (and no `VIARULE`-sourced
+//! cut spacing) the emitted deck is byte-identical to before this
+//! generation existed.
 //!
 //! This deck is partial by construction and is never complete signoff:
-//! there are no enclosure rules, no cross-layer spacing, and no
+//! there is no cross-layer spacing beyond enclosure, and no
 //! conditional/contextual spacing (for example end-of-line or
 //! parallel-run conditions). A `ROUTING` layer with a `SPACINGTABLE` but
 //! no plain `SPACING` emits one interim base-cell rule — same-layer
@@ -384,7 +440,21 @@
 //! partial: it misses the width-dependent widening beyond the threshold
 //! width (a full `spacing_table` engine rule kind is a later slice). A
 //! layer with a plain `SPACING` keeps the scalar and the generator
-//! ignores its table (scalar precedence). An empty table (no rows, or
+//! ignores its table (scalar precedence). For a `CUT` layer the
+//! same-layer spacing precedence is scalar `SPACING` > a present
+//! `SPACINGTABLE` > the `VIARULE` envelope: only when a cut layer has
+//! neither a scalar nor a table (presence of a table blocks the
+//! `VIARULE` tier even though a `CUT` table itself emits no interim
+//! rule — the table tier remains routing-only as before) does the
+//! generator emit one `min_spacing` for the cut layer equal to the
+//! minimum, over every `GENERATE` viarule naming that cut layer and
+//! both axes of its `SPACING <x> BY <y>`, scaled once — the same
+//! never-over-flag weakening as enclosure above (a cut spacing that
+//! satisfies its variant's anisotropic `x BY y` satisfies this minimum
+//! in every direction, while a shortfall on the larger axis alone can
+//! be missed). When the scalar (or a routing table) already emits a
+//! spacing rule, `VIARULE` spacing adds nothing, and exactly one
+//! `<layer>.SPACE` rule per layer is ever emitted. An empty table (no rows, or
 //! rows with no `WIDTH` pair — the parser and writer refuse both, so
 //! only hand-built models can carry one) is treated by the generator as
 //! no spacing rule. Modifiers that this parser already
@@ -405,8 +475,9 @@
 //!
 //! Scaling: the caller supplies `dbu_per_micron` explicitly (for a
 //! [`Layout`], [`layout_dbu_per_micron`] derives the exact integer or
-//! errors), and `WIDTH`/`MINWIDTH`/`SPACING` micrometres (and a
-//! spacing-table base cell, scaled as one `SPACINGTABLE` field) scale
+//! errors), and `WIDTH`/`MINWIDTH`/`SPACING` micrometres (a
+//! spacing-table base cell and a collapsed enclosure/`VIARULE`-spacing
+//! envelope each scale as one field) scale
 //! with the same rounding
 //! as the rest of this module (nearest DBU). A positive value below half a
 //! DBU therefore rounds to `0` and its rule is omitted as vacuous (the
@@ -526,10 +597,14 @@ pub struct LefLayer {
     /// `MINENCLOSEDAREA` value in square micrometres as written.
     pub min_enclosed_area: Option<f64>,
     /// `ENCLOSURE BELOW x y` values in micrometres, when declared.
-    /// Retention only in this slice: no generator rule consumes it yet.
+    /// Consumed by the generated-deck enclosure collapse only through
+    /// the included-order adjacency inference documented at the module
+    /// level and on [`LefLibrary::drc_deck_text`].
     pub enclosure_below: Option<(f64, f64)>,
     /// `ENCLOSURE ABOVE x y` values in micrometres, when declared.
-    /// Retention only in this slice: no generator rule consumes it yet.
+    /// Consumed by the generated-deck enclosure collapse only through
+    /// the included-order adjacency inference documented at the module
+    /// level and on [`LefLibrary::drc_deck_text`].
     pub enclosure_above: Option<(f64, f64)>,
 }
 
@@ -551,6 +626,35 @@ pub struct LefVia {
     pub rects: Vec<LefViaRect>,
     /// `RESISTANCE` value when declared.
     pub resistance: Option<f64>,
+}
+
+/// One LEF `VIARULE` definition in the supported `GENERATE` form
+/// (`VIARULE name GENERATE ... END name`; see the module documentation
+/// for the exact grammar and the named refusal of the non-`GENERATE`
+/// form). Distances are micrometres as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefViaRule {
+    pub name: String,
+    /// Whether the declaration carried the `GENERATE` token after the
+    /// viarule name. The parser only retains the `GENERATE` form
+    /// (`true`); a hand-built `false` is refused by [`write_lef`]
+    /// because it would not re-parse, and is ignored by the generated
+    /// deck.
+    pub generate: bool,
+    /// The single cut layer carrying this rule's `RECT`(s): the layer
+    /// of the first `RECT` in the block. `None` when the block declared
+    /// no `RECT`. Rects are a parser invariant confined to this one
+    /// layer (a second rect layer is a named refusal).
+    pub cut_layer: Option<String>,
+    /// `RECT`s on [`Self::cut_layer`], in file order, as
+    /// `(x1, y1, x2, y2)` micrometres as written.
+    pub rects: Vec<(f64, f64, f64, f64)>,
+    /// `SPACING <x> BY <y>` in micrometres when declared.
+    pub spacing_by: Option<(f64, f64)>,
+    /// `(layer, across, along)` per `LAYER`/`ENCLOSURE` pair, in file
+    /// order: the enclosing layer named by the preceding `LAYER`
+    /// statement and its two enclosure margins in micrometres.
+    pub enclosures: Vec<(String, f64, f64)>,
 }
 
 /// One `RECT` inside a macro `OBS` section, in micrometres `(x1, y1, x2, y2)`.
@@ -658,12 +762,16 @@ pub struct LefLibrary {
     pub dbu_per_micron: i64,
     pub layers: Vec<LefLayer>,
     pub vias: Vec<LefVia>,
+    /// `VIARULE ... GENERATE` definitions in file order. Empty for a
+    /// library that declared none, so such libraries serialize and
+    /// generate decks byte-identically to before this field existed.
+    pub viarules: Vec<LefViaRule>,
     pub macros: Vec<LefMacro>,
     /// Census of statement kinds the parser consumed without retaining in
     /// the model: one uppercased entry per skipped occurrence, in file
     /// order (for example `"FOREIGN"` for a default-form macro `FOREIGN`,
     /// `"SYMMETRY"`, a top-level ignored singleton such as
-    /// `"NOWIREEXTENSIONATPIN"`, a top-level `"SITE"`/`"VIARULE"`/
+    /// `"NOWIREEXTENSIONATPIN"`, a top-level `"SITE"`/
     /// `"PROPERTYDEFINITIONS"` block, or an enumerated skipped `LAYER`
     /// statement such as `"OFFSET"`). This is parse provenance, not model
     /// content: it is excluded from [`PartialEq`] (a canonical re-emission
@@ -684,6 +792,7 @@ impl PartialEq for LefLibrary {
             && self.dbu_per_micron == other.dbu_per_micron
             && self.layers == other.layers
             && self.vias == other.vias
+            && self.viarules == other.viarules
             && self.macros == other.macros
     }
 }
@@ -1202,6 +1311,7 @@ const LAYER_SKIPPED_STATEMENTS: &[&str] = &[
     "PROPERTY",
 ];
 const VIA_STOPS: &[&str] = &["LAYER", "RECT", "RESISTANCE", "END"];
+const VIARULE_STOPS: &[&str] = &["LAYER", "ENCLOSURE", "RECT", "SPACING", "END"];
 const MACRO_STOPS: &[&str] = &[
     "CLASS", "FOREIGN", "SIZE", "ORIGIN", "SITE", "PIN", "OBS", "SYMMETRY", "END",
 ];
@@ -1664,6 +1774,161 @@ fn parse_lef_via(
                     .value_nonnegative_f64(&format!("RESISTANCE in {context}"), "RESISTANCE")?;
                 resistance = Some(value);
                 parser.skip_to_statement_end(VIA_STOPS);
+            }
+            _ => {
+                return Err(err_line(
+                    token.line,
+                    format!("unsupported LEF statement '{}' in {context}", token.text),
+                ));
+            }
+        }
+    }
+}
+
+fn parse_lef_viarule(
+    parser: &mut Parser,
+    start_line: usize,
+    existing: &[LefViaRule],
+    refs: &mut Vec<LayerRef>,
+) -> Result<LefViaRule, LefDefError> {
+    let name_token = parser.value_token(&format!("VIARULE statement at line {start_line}"))?;
+    if name_token.text == ";" || is_kw(&name_token, "END") {
+        return Err(err_line(
+            name_token.line,
+            format!("expected viarule name after VIARULE at line {start_line}"),
+        ));
+    }
+    let name = name_token.text.clone();
+    if existing.iter().any(|viarule| viarule.name == name) {
+        return Err(err_line(
+            start_line,
+            format!("duplicate LEF viarule '{name}'"),
+        ));
+    }
+    // Only the GENERATE form is retained (see the module docs): every
+    // VIARULE in the measured Sky130 tech LEFs carries it, and the
+    // explicit-rect form is a named refusal, never a silent drop.
+    let generate_token = parser.value_token(&format!("VIARULE '{name}' at line {start_line}"))?;
+    if !is_kw(&generate_token, "GENERATE") {
+        return Err(err_line(
+            generate_token.line,
+            format!(
+                "unsupported VIARULE '{}' form: expected GENERATE after the viarule name, found '{}'; only the GENERATE form is retained by this subset, and the non-GENERATE form is a named refusal",
+                name, generate_token.text
+            ),
+        ));
+    }
+    let mut cut_layer: Option<String> = None;
+    let mut rects: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut spacing_by: Option<(f64, f64)> = None;
+    let mut enclosures: Vec<(String, f64, f64)> = Vec::new();
+    let mut current_layer: Option<String> = None;
+    loop {
+        let Some(token) = parser.next_token() else {
+            return Err(err_line(
+                start_line,
+                format!(
+                    "unterminated VIARULE '{name}' started at line {start_line}: missing END {name}"
+                ),
+            ));
+        };
+        if token.text == ";" && !token.quoted {
+            continue;
+        }
+        if is_kw(&token, "END") {
+            let end_token = parser.value_token(&format!("END of VIARULE '{name}'"))?;
+            if end_token.text != name && !end_token.text.eq_ignore_ascii_case("VIARULE") {
+                return Err(err_line(
+                    end_token.line,
+                    format!(
+                        "mismatched END '{}' for VIARULE '{name}' started at line {start_line}: expected END {name}",
+                        end_token.text
+                    ),
+                ));
+            }
+            parser.consume_optional_semicolon();
+            return Ok(LefViaRule {
+                name,
+                generate: true,
+                cut_layer,
+                rects,
+                spacing_by,
+                enclosures,
+            });
+        }
+        let context = format!("VIARULE '{name}'");
+        match token.text.to_ascii_uppercase().as_str() {
+            "LAYER" if !token.quoted => {
+                let layer_token = parser.value_token(&format!("LAYER in {context}"))?;
+                if layer_token.text == ";" || is_kw(&layer_token, "END") {
+                    return Err(err_line(
+                        layer_token.line,
+                        format!("expected layer name after LAYER in {context}"),
+                    ));
+                }
+                refs.push(LayerRef {
+                    layer: layer_token.text.clone(),
+                    line: token.line,
+                    context: context.clone(),
+                });
+                current_layer = Some(layer_token.text.clone());
+                parser.skip_to_statement_end(VIARULE_STOPS);
+            }
+            "ENCLOSURE" if !token.quoted => {
+                let Some(layer) = current_layer.clone() else {
+                    return Err(err_line(
+                        token.line,
+                        format!("ENCLOSURE in {context} appears before any LAYER statement"),
+                    ));
+                };
+                let (across, _) = parser
+                    .value_nonnegative_f64(&format!("ENCLOSURE in {context}"), "ENCLOSURE")?;
+                let (along, _) = parser
+                    .value_nonnegative_f64(&format!("ENCLOSURE in {context}"), "ENCLOSURE")?;
+                enclosures.push((layer, across, along));
+                parser.skip_to_statement_end(VIARULE_STOPS);
+            }
+            "RECT" if !token.quoted => {
+                let Some(layer) = current_layer.clone() else {
+                    return Err(err_line(
+                        token.line,
+                        format!("RECT in {context} appears before any LAYER statement"),
+                    ));
+                };
+                let rect = parse_rect4(parser, &format!("RECT in {context}"))?;
+                match &cut_layer {
+                    None => cut_layer = Some(layer),
+                    Some(existing) if *existing != layer => {
+                        return Err(err_line(
+                            token.line,
+                            format!(
+                                "RECT in {context} on layer '{layer}' follows RECTs on cut layer '{existing}': only a single cut-layer RECT group is retained in a VIARULE"
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+                rects.push(rect);
+                parser.skip_to_statement_end(VIARULE_STOPS);
+            }
+            "SPACING" if !token.quoted => {
+                ensure_not_duplicate(&spacing_by, &token, "SPACING")?;
+                let (x, _) =
+                    parser.value_nonnegative_f64(&format!("SPACING in {context}"), "SPACING")?;
+                let by_token = parser.value_token(&format!("SPACING in {context}"))?;
+                if !is_kw(&by_token, "BY") {
+                    return Err(err_line(
+                        by_token.line,
+                        format!(
+                            "expected BY in SPACING in {context}, found '{}': only SPACING <x> BY <y> is retained in a VIARULE",
+                            by_token.text
+                        ),
+                    ));
+                }
+                let (y, _) =
+                    parser.value_nonnegative_f64(&format!("SPACING in {context}"), "SPACING")?;
+                spacing_by = Some((x, y));
+                parser.skip_to_statement_end(VIARULE_STOPS);
             }
             _ => {
                 return Err(err_line(
@@ -2281,19 +2546,19 @@ fn parse_lef_macro(
     }
 }
 
-/// Consume a record-skipped top-level block (`SITE`, `VIARULE`, or
+/// Consume a record-skipped top-level block (`SITE` or
 /// `PROPERTYDEFINITIONS`; see the module docs) to its matching `END`.
 ///
-/// For the named kinds (`SITE name`, `VIARULE name ...`) the name is read
-/// first and the block is consumed until `END <name>` (or the lenient
-/// `END <kind>` alias, mirroring `VIA`/`MACRO`); the block bodies in these
-/// grammars are flat `;`-terminated statements (for `VIARULE ... GENERATE`
-/// that is `LAYER`/`ENCLOSURE`/`RECT`/`SPACING` statements), so consuming
-/// to the matching `END` — not to the first inner `;` — is the whole
-/// consumption. For `PROPERTYDEFINITIONS` there is no name and the block
-/// ends at `END PROPERTYDEFINITIONS`. An `END` naming anything else, or
-/// EOF before the matching `END`, is a named refusal. The caller records
-/// the census entry (`"SITE"` / `"VIARULE"` / `"PROPERTYDEFINITIONS"`).
+/// For the named kind (`SITE name`) the name is read first and the block
+/// is consumed until `END <name>` (or the lenient `END <kind>` alias,
+/// mirroring `VIA`/`MACRO`); the block body is flat `;`-terminated
+/// statements, so consuming to the matching `END` — not to the first
+/// inner `;` — is the whole consumption. For `PROPERTYDEFINITIONS`
+/// there is no name and the block ends at `END PROPERTYDEFINITIONS`.
+/// An `END` naming anything else, or EOF before the matching `END`, is
+/// a named refusal. The caller records the census entry (`"SITE"` /
+/// `"PROPERTYDEFINITIONS"`). (`VIARULE` blocks are parsed into the
+/// retained model by `parse_lef_viarule`, not skipped here.)
 fn skip_top_level_skipped_block(
     parser: &mut Parser,
     kind: &str,
@@ -2435,6 +2700,7 @@ impl LefLibrary {
             dbu_per_micron: DEFAULT_DBU_PER_MICRON,
             layers: Vec::new(),
             vias: Vec::new(),
+            viarules: Vec::new(),
             macros: Vec::new(),
             skipped: Vec::new(),
         };
@@ -2522,12 +2788,12 @@ impl LefLibrary {
                     library.skipped.push("SITE".to_string());
                 }
                 "VIARULE" if !token.quoted => {
-                    // Record-skip for this slice: consume the flat
-                    // GENERATE block to its matching END; a VIARULE model
-                    // lands in a later slice and the census makes the
-                    // loss visible. Never emitted by write_lef.
-                    skip_top_level_skipped_block(&mut parser, "VIARULE", token.line, true)?;
-                    library.skipped.push("VIARULE".to_string());
+                    // Retained GENERATE form (see parse_lef_viarule and
+                    // the module docs); no census entry is recorded for
+                    // a parsed block.
+                    let viarule =
+                        parse_lef_viarule(&mut parser, token.line, &library.viarules, &mut refs)?;
+                    library.viarules.push(viarule);
                 }
                 "PROPERTYDEFINITIONS" if !token.quoted => {
                     skip_top_level_skipped_block(
@@ -2597,8 +2863,8 @@ impl LefLibrary {
 
     /// Merge a parsed technology library into this (macro) library,
     /// returning the merged library: layers are `tech.layers` followed by
-    /// this library's layers, vias likewise, and macros are this library's
-    /// macros (the technology argument supplies structure, the receiver
+    /// this library's layers, vias and viarules likewise, and macros are
+    /// this library's macros (the technology argument supplies structure, the receiver
     /// supplies cells — ONE tech + ONE macro library per merge). The
     /// receiver is typically parsed with
     /// [`Self::parse_without_layer_validation`], because a macro-only LEF
@@ -2623,6 +2889,7 @@ impl LefLibrary {
     ///   `duplicate layer '<name>' declared in both technology and macro libraries`;
     /// - a via name declared in both libraries:
     ///   `duplicate via '<name>' declared in both technology and macro libraries`;
+    /// - a viarule name declared in both libraries, likewise;
     /// - differing declared `DATABASE MICRONS` values:
     ///   `conflicting DATABASE MICRONS values in merged libraries: macro
     ///   declares <A>, technology declares <B>` (likewise `BUSBITCHARS` /
@@ -2658,6 +2925,19 @@ impl LefLibrary {
                 )));
             }
         }
+        let tech_viarule_names: BTreeSet<&str> = tech
+            .viarules
+            .iter()
+            .map(|viarule| viarule.name.as_str())
+            .collect();
+        for viarule in &self.viarules {
+            if tech_viarule_names.contains(viarule.name.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "duplicate viarule '{}' declared in both technology and macro libraries",
+                    viarule.name
+                )));
+            }
+        }
         if let Some(mac) = tech.macros.first() {
             return Err(LefDefError::new(format!(
                 "technology library declares macro '{}': a technology library merged \
@@ -2685,6 +2965,8 @@ impl LefLibrary {
         layers.extend(self.layers);
         let mut vias = tech.vias;
         vias.extend(self.vias);
+        let mut viarules = tech.viarules;
+        viarules.extend(self.viarules);
         let mut skipped = tech.skipped;
         skipped.extend(self.skipped);
         Ok(LefLibrary {
@@ -2694,6 +2976,7 @@ impl LefLibrary {
             dbu_per_micron,
             layers,
             vias,
+            viarules,
             macros: self.macros,
             skipped,
         })
@@ -2983,8 +3266,26 @@ impl LefLibrary {
     /// minimum spacing cell over all rows and columns, scaled as a
     /// `SPACINGTABLE` field (an empty table yields no rule — see the
     /// module documentation); a present `SPACING` takes precedence and
-    /// the table is then ignored. CUT layers emit width/spacing only:
-    /// no enclosure rule is generated from `ENCLOSURE`/`MINENCLOSEDAREA`.
+    /// the table is then ignored. A `CUT` layer with neither a scalar
+    /// `SPACING` nor a `SPACINGTABLE` falls back to the `VIARULE`
+    /// envelope (minimum over variants and axes of `SPACING <x> BY
+    /// <y>`, scaled once) — see the module documentation for the full
+    /// precedence and its soundness limit.
+    ///
+    /// Enclosure rules (`<cut>.ENC_<enclosing>`, kind `enclosure`,
+    /// fields `(enclosing, enclosed)`) are emitted after all per-layer
+    /// rules, ordered by (enclosed, enclosing) included index, for
+    /// every surviving `(ROUTING enclosing, CUT enclosed)` pair
+    /// collapsed as described in the module documentation: the minimum
+    /// over all `GENERATE` viarule variants and both axes for that
+    /// pair, merged in the same collapse with CUT-layer
+    /// `ENCLOSURE BELOW`/`ABOVE` candidates named by included-order
+    /// adjacency (previous/next included layer, routing only). A layer
+    /// participating in a surviving enclosure rule emits its `layer`
+    /// line even when it has no width/spacing rule. `MINENCLOSEDAREA`
+    /// still generates nothing. With no surviving enclosure rule and
+    /// no `VIARULE`-sourced cut spacing, the output is byte-identical
+    /// to the deck generated before enclosure generation existed.
     ///
     /// Named [`LefDefError`]s (never a header-only deck) for:
     /// non-positive `dbu_per_micron`; a layer that would emit a rule whose
@@ -3003,6 +3304,130 @@ impl LefLibrary {
                 "dbu_per_micron for generated DRC deck must be positive, found {dbu_per_micron}"
             )));
         }
+        // --- Enclosure / VIARULE-spacing collapse (module docs) ---
+        // Included layers in file order (MASTERSLICE/OVERLAP excluded
+        // before indexing, exactly as in the emission loop below).
+        let included: Vec<&LefLayer> = self
+            .layers
+            .iter()
+            .filter(|layer| matches!(layer.layer_type, LefLayerType::Routing | LefLayerType::Cut))
+            .collect();
+        let mut layer_by_name_map: BTreeMap<&str, &LefLayer> = BTreeMap::new();
+        let mut included_index_of: BTreeMap<&str, usize> = BTreeMap::new();
+        for (position, layer) in included.iter().enumerate() {
+            layer_by_name_map
+                .entry(layer.name.as_str())
+                .or_insert(layer);
+            included_index_of
+                .entry(layer.name.as_str())
+                .or_insert(position);
+        }
+        // Isotropic weakening of an anisotropic (x, y) pair: the lesser
+        // axis. A non-finite axis (hand-built models only; the parser
+        // admits none) stays NaN so the scaling below names it as an
+        // error instead of silently discarding it via f64::min.
+        let axis_min = |x: f64, y: f64| {
+            if x.is_finite() && y.is_finite() {
+                x.min(y)
+            } else {
+                f64::NAN
+            }
+        };
+        // (enclosing, cut) -> minimum margin in micrometres over all
+        // candidates (VIARULE variants, CUT-layer adjacency below).
+        let mut enclosure_min_um: BTreeMap<(String, String), f64> = BTreeMap::new();
+        let mut record_enclosure = |enclosing: &str, cut: &str, margin_um: f64| {
+            let entry = enclosure_min_um
+                .entry((enclosing.to_string(), cut.to_string()))
+                .or_insert(margin_um);
+            *entry = entry.min(margin_um);
+        };
+        // cut layer name -> minimum VIARULE spacing envelope (um).
+        let mut viarule_spacing_min_um: BTreeMap<String, f64> = BTreeMap::new();
+        for viarule in &self.viarules {
+            if !viarule.generate {
+                continue;
+            }
+            let Some(cut_name) = &viarule.cut_layer else {
+                continue;
+            };
+            let Some(cut_layer) = layer_by_name_map.get(cut_name.as_str()) else {
+                continue;
+            };
+            if cut_layer.layer_type != LefLayerType::Cut {
+                continue;
+            }
+            for (enclosing, across, along) in &viarule.enclosures {
+                let Some(enclosing_layer) = layer_by_name_map.get(enclosing.as_str()) else {
+                    continue;
+                };
+                if enclosing_layer.layer_type != LefLayerType::Routing {
+                    continue;
+                }
+                record_enclosure(enclosing, cut_name, axis_min(*across, *along));
+            }
+            if let Some((x, y)) = viarule.spacing_by {
+                let margin = axis_min(x, y);
+                let entry = viarule_spacing_min_um
+                    .entry(cut_name.clone())
+                    .or_insert(margin);
+                *entry = entry.min(margin);
+            }
+        }
+        // CUT-layer ENCLOSURE BELOW/ABOVE candidates, under the
+        // included-order adjacency inference (module docs): BELOW is
+        // the previous included layer, ABOVE the next, each only when
+        // that neighbour exists and is ROUTING.
+        for (position, layer) in included.iter().enumerate() {
+            if layer.layer_type != LefLayerType::Cut {
+                continue;
+            }
+            if let Some((across, along)) = layer.enclosure_below
+                && position > 0
+                && included[position - 1].layer_type == LefLayerType::Routing
+            {
+                record_enclosure(
+                    &included[position - 1].name,
+                    &layer.name,
+                    axis_min(across, along),
+                );
+            }
+            if let Some((across, along)) = layer.enclosure_above
+                && position + 1 < included.len()
+                && included[position + 1].layer_type == LefLayerType::Routing
+            {
+                record_enclosure(
+                    &included[position + 1].name,
+                    &layer.name,
+                    axis_min(across, along),
+                );
+            }
+        }
+        // Scale each collapsed pair margin once; a pair scaling to 0 is
+        // vacuous and emits nothing (and makes nobody a participant).
+        let mut enclosure_rules: Vec<(String, String, i64)> = Vec::new();
+        let mut enclosure_participants: BTreeSet<&str> = BTreeSet::new();
+        for ((enclosing, cut), margin_um) in &enclosure_min_um {
+            let scaled = scale_generated_drc_field(*margin_um, dbu_per_micron, cut, "ENCLOSURE")?;
+            if scaled > 0 {
+                enclosure_rules.push((enclosing.clone(), cut.clone(), scaled));
+                enclosure_participants.insert(enclosing.as_str());
+                enclosure_participants.insert(cut.as_str());
+            }
+        }
+        enclosure_rules.sort_by_cached_key(|(enclosing, cut, _)| {
+            (
+                included_index_of
+                    .get(cut.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX),
+                included_index_of
+                    .get(enclosing.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX),
+            )
+        });
+
         let mut out = String::from("ICSTUDIO_DRC\t1\n");
         let mut included_index = 0usize;
         let mut rule_count = 0usize;
@@ -3036,9 +3461,11 @@ impl LefLibrary {
                 }
                 None => None,
             };
-            // Same-layer spacing: the plain SPACING scalar wins; a
-            // ROUTING layer with only a SPACINGTABLE falls back to the
-            // interim base cell (minimum cell over all rows/columns).
+            // Same-layer spacing precedence: the plain SPACING scalar
+            // wins; a ROUTING layer with only a SPACINGTABLE falls back
+            // to the interim base cell (minimum cell over all
+            // rows/columns); a CUT layer with neither scalar nor table
+            // falls back to the VIARULE spacing envelope (module docs).
             let spacing_source: Option<(f64, &'static str)> = match layer.spacing {
                 Some(value) => Some((value, "SPACING")),
                 None if layer.layer_type == LefLayerType::Routing => layer
@@ -3054,6 +3481,13 @@ impl LefLibrary {
                             })
                     })
                     .map(|value| (value, "SPACINGTABLE")),
+                // CUT tier: a present SPACINGTABLE blocks this tier
+                // (the table tier itself remains routing-only above).
+                None if layer.layer_type == LefLayerType::Cut && layer.spacing_table.is_none() => {
+                    viarule_spacing_min_um
+                        .get(layer.name.as_str())
+                        .map(|value| (*value, "VIARULE SPACING"))
+                }
                 None => None,
             };
             let spacing_rule = match spacing_source {
@@ -3064,7 +3498,10 @@ impl LefLibrary {
                 }
                 None => None,
             };
-            if width_rule.is_none() && spacing_rule.is_none() {
+            if width_rule.is_none()
+                && spacing_rule.is_none()
+                && !enclosure_participants.contains(layer.name.as_str())
+            {
                 continue;
             }
             if !is_usable_drc_deck_name(&layer.name) {
@@ -3102,9 +3539,19 @@ impl LefLibrary {
                 rule_count += 1;
             }
         }
+        // Enclosure rules come after every per-layer rule, so both the
+        // enclosing and enclosed layer lines above already exist when
+        // the deck compiler resolves these references. Deck order per
+        // the engine convention is (enclosing, enclosed).
+        for (enclosing, cut, value) in &enclosure_rules {
+            out.push_str(&format!(
+                "rule\t{cut}.ENC_{enclosing}\tenclosure\t{enclosing}\t{cut}\t{value}\n"
+            ));
+            rule_count += 1;
+        }
         if rule_count == 0 {
             return Err(LefDefError::new(
-                "generated DRC deck would contain no rules: no ROUTING or CUT layer has a WIDTH/MINWIDTH/SPACING (or, for ROUTING, a SPACINGTABLE base cell) scaling to a positive DBU value",
+                "generated DRC deck would contain no rules: no ROUTING or CUT layer has a WIDTH/MINWIDTH/SPACING (or, for ROUTING, a SPACINGTABLE base cell; or, for CUT, a VIARULE spacing envelope) scaling to a positive DBU value, and no enclosure pair survives",
             ));
         }
         Ok(out)
@@ -3881,6 +4328,64 @@ pub fn write_lef(library: &LefLibrary) -> Result<String, LefDefError> {
             }
         }
     }
+    let mut viarule_names: BTreeSet<&str> = BTreeSet::new();
+    for viarule in &library.viarules {
+        validate_write_section_name(&viarule.name, "LEF viarule name")?;
+        if !viarule_names.insert(viarule.name.as_str()) {
+            return Err(LefDefError::new(format!(
+                "duplicate LEF viarule '{}' would not re-parse",
+                viarule.name
+            )));
+        }
+        if !viarule.generate {
+            return Err(LefDefError::new(format!(
+                "LEF VIARULE '{}' without GENERATE would not re-parse: only the GENERATE form is accepted by the parser",
+                viarule.name
+            )));
+        }
+        match (&viarule.cut_layer, viarule.rects.is_empty()) {
+            (Some(cut), true) => {
+                return Err(LefDefError::new(format!(
+                    "LEF VIARULE '{}' declares cut layer '{cut}' but no RECT on it and would not re-parse to the same model",
+                    viarule.name
+                )));
+            }
+            (None, false) => {
+                return Err(LefDefError::new(format!(
+                    "LEF VIARULE '{}' carries RECTs but no cut layer and would not re-parse to the same model",
+                    viarule.name
+                )));
+            }
+            _ => {}
+        }
+        if let Some(cut) = &viarule.cut_layer {
+            validate_write_token(cut, &format!("cut layer of LEF VIARULE '{}'", viarule.name))?;
+            if !layer_names.contains(cut.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "unknown layer '{cut}' referenced by LEF VIARULE '{}': not declared in the library and would not re-parse",
+                    viarule.name
+                )));
+            }
+        }
+        for (layer, across, along) in &viarule.enclosures {
+            validate_write_token(
+                layer,
+                &format!(
+                    "enclosure layer referenced by LEF VIARULE '{}'",
+                    viarule.name
+                ),
+            )?;
+            if !layer_names.contains(layer.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "unknown layer '{layer}' referenced by LEF VIARULE '{}': not declared in the library and would not re-parse",
+                    viarule.name
+                )));
+            }
+            // Value checks (non-negative, finite) run at emission
+            // below via format_write_nonnegative_f64, as on layers.
+            let _ = (across, along);
+        }
+    }
     let mut macro_names: BTreeSet<&str> = BTreeSet::new();
     for mac in &library.macros {
         validate_write_section_name(&mac.name, "LEF macro name")?;
@@ -4149,6 +4654,47 @@ pub fn write_lef(library: &LefLibrary) -> Result<String, LefDefError> {
             ));
         }
         out.push_str(&format!("END {}\n", via.name));
+    }
+
+    for viarule in &library.viarules {
+        out.push_str(&format!("VIARULE {} GENERATE\n", viarule.name));
+        for (layer, across, along) in &viarule.enclosures {
+            let context = format!(
+                "ENCLOSURE on layer '{layer}' of LEF VIARULE '{}'",
+                viarule.name
+            );
+            out.push_str(&format!("  LAYER {layer} ;\n"));
+            out.push_str(&format!(
+                "  ENCLOSURE {} {} ;\n",
+                format_write_nonnegative_f64(*across, &context)?,
+                format_write_nonnegative_f64(*along, &context)?
+            ));
+        }
+        if let Some(cut) = &viarule.cut_layer {
+            out.push_str(&format!("  LAYER {cut} ;\n"));
+            let rect_context = format!(
+                "RECT on cut layer '{cut}' of LEF VIARULE '{}'",
+                viarule.name
+            );
+            for rect in &viarule.rects {
+                out.push_str(&format!(
+                    "  RECT {} {} {} {} ;\n",
+                    format_write_f64(rect.0, &rect_context)?,
+                    format_write_f64(rect.1, &rect_context)?,
+                    format_write_f64(rect.2, &rect_context)?,
+                    format_write_f64(rect.3, &rect_context)?,
+                ));
+            }
+        }
+        if let Some((x, y)) = viarule.spacing_by {
+            let context = format!("SPACING of LEF VIARULE '{}'", viarule.name);
+            out.push_str(&format!(
+                "  SPACING {} BY {} ;\n",
+                format_write_nonnegative_f64(x, &context)?,
+                format_write_nonnegative_f64(y, &context)?
+            ));
+        }
+        out.push_str(&format!("END {}\n", viarule.name));
     }
 
     for mac in &library.macros {
@@ -6444,6 +6990,7 @@ END metal2
                     resistance: None,
                 },
             ],
+            viarules: Vec::new(),
             macros: vec![
                 LefMacro {
                     name: "INVX1".to_string(),
@@ -6615,6 +7162,7 @@ END metal2
                     enclosure_above: None,
                 }],
                 vias: Vec::new(),
+                viarules: Vec::new(),
                 macros: vec![LefMacro {
                     name: "M1".to_string(),
                     class: None,
