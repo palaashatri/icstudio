@@ -1737,10 +1737,14 @@ fn library_attach_blocks_on_commit_lock_then_completes() {
         Some("other"),
         "attach persisted once the lock was released"
     );
+    // flock protocol: the lock file persists after release (only the
+    // kernel lock is dropped); a fresh acquire succeeds immediately.
     assert!(
-        !root.join(".icstudio").join("commit.lock").exists(),
-        "both guards released the commit lock sentinel"
+        root.join(".icstudio").join("commit.lock").exists(),
+        "commit.lock persists after release under the flock protocol"
     );
+    let _guard = icstudio_command::project_commit_lock(&root)
+        .expect("lock reacquires immediately after release");
 }
 
 #[test]
@@ -1773,7 +1777,9 @@ fn library_detach_blocks_on_commit_lock_then_completes() {
         "detach persisted once the lock was released"
     );
     assert!(
-        !root.join(".icstudio").join("commit.lock").exists(),
-        "both guards released the commit lock sentinel"
+        root.join(".icstudio").join("commit.lock").exists(),
+        "commit.lock persists after release under the flock protocol"
     );
+    let _guard = icstudio_command::project_commit_lock(&root)
+        .expect("lock reacquires immediately after release");
 }

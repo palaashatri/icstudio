@@ -265,7 +265,10 @@ fn bsim4_package_simulates_an_nmos_inverter_op_and_dc() {
 }
 
 #[test]
-fn bsim4_package_rejects_a_pmos_instance_explicitly() {
+fn bsim4_package_accepts_a_pmos_instance_via_polarity_mirror() {
+    // The demo BSIM4 package now carries a mirrored `pmos` card
+    // (BSIM4 PMOS polarity mirror slice): the CMOS inverter OP
+    // simulates successfully instead of the former named refusal.
     let root = project(&[cmos_inverter("0.9")]);
     let server = McpServer::new(root.clone(), Some(root));
     let responses = serve(
@@ -276,8 +279,15 @@ fn bsim4_package_rejects_a_pmos_instance_explicitly() {
             "{\"name\":\"inverter\",\"analysis\":\"op\",\"modelPackage\":\"open_demo_bsim4\"}",
         )],
     );
-    assert_eq!(error_code(&responses[0]), -32001);
-    assert!(error_message(&responses[0]).contains("pmos"));
+    let summary = structured(&responses[0]).clone();
+    let out = node_voltage(&summary, "out");
+    assert!(out.is_finite(), "pmos inverter OP out={out}");
+    let run = summary
+        .get("runId")
+        .and_then(JsonValue::as_str)
+        .expect("run id")
+        .to_string();
+    assert!(run.starts_with("inverter-op-"), "{run}");
 }
 
 #[test]
