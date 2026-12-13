@@ -145,8 +145,6 @@ const LVS_DIRECTORY: &str = ".icstudio/lvs";
 /// Directory of persisted PEX reports under a project root (the CLI/MCP
 /// `pex run --persist` location the Signoff section writes).
 const PEX_DIRECTORY: &str = ".icstudio/pex";
-/// File name of a persisted PEX back-annotated netlist, beside its report.
-const PEX_ANNOTATED_FILE: &str = "backannotated.spice";
 /// Directory of persisted result sets under a project root.
 const RESULTS_DIRECTORY: &str = ".icstudio/results";
 /// File name of a persisted DRC report.
@@ -3154,11 +3152,12 @@ impl SimulationControls {
 ///
 /// Every engine fits the same run shape the section implements (see
 /// [`Workbench::run_signoff_with_rules_path`]): compile a tab-separated
-/// deck text, run it on the currently open layout (plus the currently
-/// open schematic where the engine needs it -- LVS always, PEX only for
-/// back-annotation under Persist), and render the engine's own report
-/// counts. No engine needed materially different inputs, so all three
-/// are implemented for real; there is no stub chip.
+/// deck text, run it on the stored layout (plus the currently open
+/// schematic where the engine needs it -- LVS always; PEX never in the
+/// GUI, matching the CLI default without `--schematic`), and render
+/// the engine's own report counts. No engine needed materially
+/// different inputs, so all three are implemented for real; there is
+/// no stub chip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SignoffTool {
     /// `icstudio-drc` over the open layout.
@@ -3205,8 +3204,7 @@ impl SignoffTool {
 
 /// Last completed Signoff run (`Workbench::run_signoff_with_rules_path`):
 /// the engine's counts as one summary line plus, when Persist was on,
-/// the persisted run id (and whether a PEX back-annotated netlist was
-/// written beside it). Kept (not cleared) by a later failed run -- a
+/// the persisted run id. Kept (not cleared) by a later failed run -- a
 /// failure lands in `last_error` and replaces only on the next success,
 /// exactly like the Simulation readouts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3217,9 +3215,6 @@ struct SignoffReadout {
     summary: String,
     /// Deterministic run id of the persisted report, when Persist was on.
     persisted_run: Option<String>,
-    /// Whether a PEX `backannotated.spice` was written beside the report
-    /// (only possible for PEX with an open schematic under Persist).
-    backannotated: bool,
 }
 
 /// Parses the Simulation section's run-only parameter overrides field.
@@ -17819,6 +17814,12 @@ impl Workbench {
         // provenance (see `LoadedExperimentProvenance`); a queued
         // load survives for the next form creation.
         self.experiment_loaded_provenance = None;
+        // A new schematic is now current, so the previous schematic's
+        // undo/redo snapshots must not survive it (see
+        // `install_schematic`).
+        self.schematic_undo.clear();
+        self.schematic_redo.clear();
+        self.cross_probe = None;
         self.drag_move = None;
         self.wire_drag = None;
         self.via_drag = None;
@@ -17879,6 +17880,15 @@ impl Workbench {
         // sets provenance, still subject to the record-time
         // schematic-name check.
         self.experiment_loaded_provenance = None;
+        // Installing a schematic makes it the current canvas: the
+        // previous schematic's undo/redo snapshots must not survive
+        // it. A stale snapshot saved under the new schematic's name
+        // and revision would corrupt the new schematic (or conflict
+        // forever) on the next undo -- the same clearing
+        // `open_project` does.
+        self.schematic_undo.clear();
+        self.schematic_redo.clear();
+        self.cross_probe = None;
         self.drag_move = None;
         self.wire_drag = None;
         self.via_drag = None;
@@ -17983,6 +17993,10 @@ impl Workbench {
     }
 
     fn install_layout(&mut self, root: &Path, name: &str, layout: Layout, revision: u64) {
+        // Installing a layout replaces the layout canvas, so any
+        // cross-probe computed against the previous one is stale
+        // (mirroring the descend/ascend clears).
+        self.cross_probe = None;
         let viewport = fitted_layout_viewport(&layout);
         let (can_undo, can_redo) = layout_history(root, name);
         self.layout = Some(LayoutCanvas {
@@ -18816,6 +18830,10 @@ impl Workbench {
     }
 
     fn install_symbol(&mut self, root: &Path, name: &str, symbol: Symbol) {
+        // Installing a symbol replaces the symbol canvas; clear any
+        // cross-probe computed against the previous canvases
+        // (mirroring the descend/ascend clears).
+        self.cross_probe = None;
         self.symbol = Some(SymbolCanvas {
             scene: SymbolScene::layout(&symbol),
             selected: None,
@@ -20176,6 +20194,14 @@ impl Workbench {
     }
 
     fn selected_shape_key(&self) -> Option<ShapeKey> {
+        // A layout shape selection may persist while the schematic
+        // canvas is active (switching canvases does not clear the
+        // other canvas's selection), but layout-shape actions must
+        // not cross canvases: the key is only visible to actions
+        // while the layout canvas is active.
+        if self.active_canvas() != ActiveCanvas::Layout {
+            return None;
+        }
         self.layout.as_ref()?.selected.as_ref()?.shape().cloned()
     }
 
@@ -20461,6 +20487,11 @@ impl Workbench {
         // provenance clears here and is not resurrected by a later
         // ascend (see `LoadedExperimentProvenance`).
         self.experiment_loaded_provenance = None;
+        // The master schematic is now current: the parent schematic's
+        // undo/redo snapshots must not survive into it (see
+        // `install_schematic`).
+        self.schematic_undo.clear();
+        self.schematic_redo.clear();
         self.schematic = Some(canvas);
         self.active_canvas = ActiveCanvas::Schematic;
         self.selection = None;
@@ -20518,6 +20549,11 @@ impl Workbench {
         // the parent's (cleared when it was descended from; see
         // `LoadedExperimentProvenance`).
         self.experiment_loaded_provenance = None;
+        // The parent schematic is current again: the descended
+        // canvas's undo/redo snapshots must not survive into it
+        // (see `install_schematic`).
+        self.schematic_undo.clear();
+        self.schematic_redo.clear();
         self.schematic = Some(parent);
         self.active_canvas = ActiveCanvas::Schematic;
         self.cross_probe = None;
@@ -23815,13 +23851,14 @@ impl Workbench {
     ///   engine clears it and toggling it there is a no-op) because
     ///   there is no honest generation source for their extraction
     ///   roles.
-    /// - **PEX**: the open layout. Rules are a deck FILE path or inline
-    ///   deck text only (same DRC-only bound as LVS). The open schematic
-    ///   is used only when Persist is on, to write the back-annotated
-    ///   SPICE beside
-    ///   the report exactly as CLI/MCP do when a schematic is given;
-    ///   with no schematic open (or Persist off) only the extraction
-    ///   runs, matching CLI `pex run` without `--schematic`.
+    /// - **PEX**: the stored layout only. Rules are a deck FILE path or
+    ///   inline deck text only (same DRC-only bound as LVS). The GUI
+    ///   never folds a schematic into a PEX run -- persisted or not --
+    ///   and writes no back-annotated netlist, matching the CLI
+    ///   default (`pex run` without `--schematic`). A schematic
+    ///   selector for the CLI's explicit `--schematic` fold is a
+    ///   future slice; until then an open (even ephemeral) schematic
+    ///   cannot change a GUI PEX run id.
     ///
     /// # Errors and the readout
     ///
@@ -23856,24 +23893,26 @@ impl Workbench {
     /// With the Persist chip on, the full report is written through
     /// the same on-disk format and run-id formulas CLI/MCP use --
     /// `<root>/.icstudio/<drc|lvs|pex>/<runId>/report.json` holding the
-    /// engine report's own `to_json()` bytes, plus PEX
-    /// `backannotated.spice` when a schematic was annotated -- so a
-    /// GUI-produced report opens in the existing stored-report viewer
+    /// engine report's own `to_json()` bytes (PEX writes no
+    /// `backannotated.spice` in the GUI; see the PEX bullet above) --
+    /// so a GUI-produced report opens in the existing stored-report viewer
     /// (`open_stored_drc` and the marker browser) unchanged, and the
     /// run id is the CLI/MCP id for the same inputs (CLI/MCP export no
     /// shared writer to call -- both duplicate this ~10-line write --
     /// so [`persist_signoff_report`] mirrors it byte-for-byte and the
     /// compatibility test proves the viewer opens the result). The
-    /// layout half of every run id hashes the STORED layout bytes
-    /// (`LayoutStore::read`, as CLI/MCP), which coincide with the open
-    /// layout because GUI layouts are store-authoritative (every edit
-    /// commits a revision before the session state changes); schematic
-    /// bytes are the canonical serialization of the open schematic,
-    /// exactly the bytes CLI/MCP derive from the stored schematic for
-    /// LVS, and for PEX only on the persisted-annotation path. Inline
+    /// engines run on the freshly read STORED layout and every run
+    /// id hashes those same stored bytes (`LayoutStore::read`, as
+    /// CLI/MCP, whose `load_stored_layout` returns the layout and
+    /// its bytes together), so the layout that ran and the layout
+    /// that was hashed can never diverge; a stored-read failure is
+    /// a named error and persists nothing. Schematic bytes (LVS
+    /// only) are the canonical serialization of the open schematic,
+    /// exactly the bytes CLI/MCP derive from the stored schematic;
+    /// PEX folds no schematic bytes. Inline
     /// deck text hashes verbatim exactly like file content, so the
     /// same deck bytes typed inline persist under the same run id as
-    /// the same bytes in a file. All engine/annotation computation
+    /// the same bytes in a file. All engine computation
     /// finishes before any file is created, so a failed run writes
     /// nothing.
     /// The CLI signoff argv honestly constructible at the Signoff
@@ -23901,13 +23940,9 @@ impl Workbench {
     /// re-compile any deck; LVS with no
     /// store-backed schematic session (the CLI reads the STORED
     /// schematic, so an ephemeral GUI copy would replay different
-    /// bytes); PEX under persist with an ephemeral schematic open
-    /// (the GUI back-annotates its session copy -- same bound).
-    /// PEX without persist never touches a schematic in the GUI
-    /// run either, so its argv carries no `--schematic`, and PEX
-    /// under persist with a store-backed schematic carries that
-    /// session's name (stored-files semantics on replay, as the
-    /// panel copy states). A failed run's entry still carries
+    /// bytes). PEX never touches a schematic in the GUI run, so its
+    /// argv never carries `--schematic` (the CLI-default form; a
+    /// schematic selector is a future slice). A failed run's entry still carries
     /// this argv when built: replaying it through the CLI fails
     /// the same way, which is the honest record of the attempt.
     fn signoff_replay_argv(
@@ -23971,22 +24006,9 @@ impl Workbench {
                 }
                 argv.push("--rules".to_string());
                 argv.push(rules.to_string());
-                if canvas.signoff_persist {
-                    match self.schematic.as_ref() {
-                        None => {}
-                        Some(schematic) => match schematic.session.as_ref() {
-                            Some(schematic_session) => {
-                                argv.push("--schematic".to_string());
-                                argv.push(schematic_session.name.clone());
-                            }
-                            None => {
-                                if schematic.ephemeral.is_some() {
-                                    return None;
-                                }
-                            }
-                        },
-                    }
-                }
+                // No `--schematic`: the GUI PEX run folds no
+                // schematic (CLI-default parity; a schematic
+                // selector is a future slice).
             }
         }
         if canvas.signoff_persist {
@@ -24089,7 +24111,6 @@ impl Workbench {
             .ok_or_else(|| "signoff run: no editable layout is open".to_string())?;
         let root = session.root.clone();
         let layout_name = session.name.clone();
-        let layout = session.layout.clone();
         let tool = canvas.signoff_tool;
         let from_attached = canvas.signoff_from_attached;
         let persist = canvas.signoff_persist;
@@ -24137,6 +24158,15 @@ impl Workbench {
                 }
             }
         }
+
+        // The engines run on the freshly read STORED layout, and the
+        // persisted run ids hash those same stored bytes -- CLI
+        // parity (`load_stored_layout` returns layout + bytes
+        // together). The session copy is never run or hashed, so a
+        // stored file changed since the layout was opened cannot
+        // split the run from its identity; a stored-read failure is
+        // the named error and persists nothing.
+        let (layout, layout_bytes) = signoff_stored_layout(&root, &layout_name)?;
 
         // LVS converts the open schematic before the deck is read,
         // mirroring the CLI order (layout, schematic, netlist, deck).
@@ -24198,7 +24228,7 @@ impl Workbench {
             }
         };
 
-        let (summary, persisted_run, backannotated) = match tool {
+        let (summary, persisted_run) = match tool {
             SignoffTool::Drc => {
                 let deck = icstudio_drc::RuleDeck::compile(&deck_text)
                     .map_err(|error| compile_error(error.0))?;
@@ -24211,16 +24241,15 @@ impl Workbench {
                 );
                 let report_text = report.to_json();
                 let persisted_run = if persist {
-                    // Stored bytes, as CLI/MCP hash (see the persist
-                    // compatibility docs on the runner).
-                    let layout_bytes = signoff_layout_bytes(&root, &layout_name)?;
+                    // `layout_bytes` are the exact bytes the engine
+                    // ran on (see `signoff_stored_layout` above).
                     let run_id = drc_signoff_run_id(&layout_name, &deck_text, &layout_bytes);
-                    persist_signoff_report(&root, "drc", &run_id, &report_text, None)?;
+                    persist_signoff_report(&root, "drc", &run_id, &report_text)?;
                     Some(run_id)
                 } else {
                     None
                 };
-                (summary, persisted_run, false)
+                (summary, persisted_run)
             }
             SignoffTool::Lvs => {
                 let (schematic_name, schematic_bytes, netlist) =
@@ -24238,7 +24267,6 @@ impl Workbench {
                 );
                 let report_text = report.to_json();
                 let persisted_run = if persist {
-                    let layout_bytes = signoff_layout_bytes(&root, &layout_name)?;
                     let run_id = lvs_signoff_run_id(
                         &layout_name,
                         &schematic_name,
@@ -24246,12 +24274,12 @@ impl Workbench {
                         &schematic_bytes,
                         &deck_text,
                     );
-                    persist_signoff_report(&root, "lvs", &run_id, &report_text, None)?;
+                    persist_signoff_report(&root, "lvs", &run_id, &report_text)?;
                     Some(run_id)
                 } else {
                     None
                 };
-                (summary, persisted_run, false)
+                (summary, persisted_run)
             }
             SignoffTool::Pex => {
                 let deck = icstudio_pex::PexRuleDeck::compile(&deck_text)
@@ -24267,54 +24295,26 @@ impl Workbench {
                     result.conflicts.len()
                 );
                 let report_text = result.to_json();
-                // Back-annotation (persist only, schematic open) is
-                // computed BEFORE any file is created, so an annotation
-                // failure persists nothing -- the CLI annotation
-                // failures leave the report behind, a documented
-                // tightening, never a format change.
-                let mut annotated_text: Option<String> = None;
-                let mut schematic_bytes: Option<Vec<u8>> = None;
-                if persist && let Some(schematic) = self.schematic_source() {
-                    let library = icstudio_spice::schematic_library(&root)
-                        .map_err(|error| error.to_string())?;
-                    let netlist = icstudio_schematic::netlist(&schematic, &library)
-                        .map_err(|error| error.to_string())?;
-                    let annotated =
-                        icstudio_pex::back_annotate(&netlist, &result).map_err(|error| error.0)?;
-                    annotated_text = Some(
-                        icstudio_netlist::SpiceWriter::canonical_text(&annotated)
-                            .map_err(|error| error.0)?,
-                    );
-                    schematic_bytes = Some(
-                        SchematicCodec::serialize(&schematic)
-                            .map_err(|error| error.to_string())?
-                            .into_bytes(),
-                    );
-                }
-                let backannotated = annotated_text.is_some();
+                // The GUI folds no schematic into PEX -- persisted
+                // or not -- and writes no back-annotated netlist:
+                // CLI-default parity (`pex run` without the explicit
+                // `--schematic`). A schematic selector is a future
+                // slice; until then no open schematic (store-backed
+                // or ephemeral) can change this run id.
                 let persisted_run = if persist {
-                    let layout_bytes = signoff_layout_bytes(&root, &layout_name)?;
-                    let run_id =
-                        pex_signoff_run_id(&layout_bytes, &deck_text, schematic_bytes.as_deref());
-                    persist_signoff_report(
-                        &root,
-                        "pex",
-                        &run_id,
-                        &report_text,
-                        annotated_text.as_deref(),
-                    )?;
+                    let run_id = pex_signoff_run_id(&layout_bytes, &deck_text, None);
+                    persist_signoff_report(&root, "pex", &run_id, &report_text)?;
                     Some(run_id)
                 } else {
                     None
                 };
-                (summary, persisted_run, backannotated)
+                (summary, persisted_run)
             }
         };
         Ok(SignoffReadout {
             tool,
             summary,
             persisted_run,
-            backannotated,
         })
     }
 
@@ -29016,6 +29016,19 @@ impl Workbench {
         }
     }
 
+    /// The startup-commands failure currently recorded in either
+    /// error slot (`workspace_error` first, then `last_error`), if
+    /// any. The headless launcher reads this after
+    /// [`Workbench::run_startup_commands_file`] so a failed startup
+    /// file (or a failing last line) is printed and exits nonzero
+    /// instead of being silently swallowed; the windowed launch
+    /// keeps the slots for the inspector/console surfaces.
+    pub fn startup_error(&self) -> Option<&str> {
+        self.workspace_error
+            .as_deref()
+            .or(self.last_error.as_deref())
+    }
+
     fn refresh_console_log(&mut self) {
         match self.console_log_root() {
             Some(root) => match ConsoleLogStore::read(&root) {
@@ -31263,7 +31276,11 @@ impl Workbench {
     /// selected wire (see `remove_selected_via`); else in Select mode
     /// on the schematic, the selected graphical wire as a whole (see
     /// `remove_selected_wire`); else the selected net label, else the
-    /// selected layout shape, else every selected instance. The
+    /// selected layout shape, else every selected instance. Layout
+    /// branches apply only while the layout canvas is active and
+    /// schematic branches only while the schematic canvas is active
+    /// (a selection may persist across a canvas switch, but actions
+    /// must not cross canvases). The
     /// selection kinds are mutually exclusive, so at most one branch
     /// can apply to a live selection. Delete never fires at a
     /// pending-via drag *start* (a press only records the drag); if
@@ -31292,10 +31309,17 @@ impl Workbench {
             && matches!(self.active_canvas(), ActiveCanvas::Schematic)
         {
             self.remove_selected_label();
-        } else if self.selected_shape_key().is_some() {
+        } else if self.selected_shape_key().is_some()
+            && matches!(self.active_canvas(), ActiveCanvas::Layout)
+        {
             self.remove_selected_shape();
-        } else {
+        } else if matches!(self.active_canvas(), ActiveCanvas::Schematic) {
+            // The instance fallback is schematic-only: with the
+            // layout canvas active, a persisting schematic selection
+            // must not be removed from here.
             self.remove_selected();
+        } else {
+            self.remove_selected_shape();
         }
     }
 
@@ -31308,10 +31332,11 @@ impl Workbench {
     /// from a store, or through the placement sidecar for an ephemeral
     /// schematic. Otherwise the arrows pan the canvas.
     fn nudge(&mut self, dx: i64, dy: i64) {
-        if self
-            .layout
-            .as_ref()
-            .is_some_and(|canvas| canvas.mode == CanvasMode::Move)
+        if self.active_canvas() == ActiveCanvas::Layout
+            && self
+                .layout
+                .as_ref()
+                .is_some_and(|canvas| canvas.mode == CanvasMode::Move)
             && let Some(key) = self.selected_shape_key()
         {
             let step = ds::NUDGE_DBU;
@@ -31323,10 +31348,11 @@ impl Workbench {
             });
             return;
         }
-        if self
-            .schematic
-            .as_ref()
-            .is_some_and(|canvas| canvas.mode == CanvasMode::Move)
+        if self.active_canvas() == ActiveCanvas::Schematic
+            && self
+                .schematic
+                .as_ref()
+                .is_some_and(|canvas| canvas.mode == CanvasMode::Move)
             && self.selected_instance_name().is_some()
         {
             self.move_selected_instance(dx, dy);
@@ -32783,22 +32809,56 @@ impl Workbench {
         self.viewport.unmap(x, y)
     }
 
-    /// Undo: the durable layout history when a layout is open, else the
-    /// in-memory schematic history saved through the revision-checked store.
+    /// Undo/redo availability of the ACTIVE canvas: the durable layout
+    /// history when the layout canvas is active, else the in-memory
+    /// schematic stacks. The toolbar enablement follows this, so it
+    /// always matches the history [`Workbench::undo`] /
+    /// [`Workbench::redo`] would step.
+    fn undo_redo_availability(&self) -> (bool, bool) {
+        match self.active_canvas() {
+            ActiveCanvas::Layout => self
+                .layout
+                .as_ref()
+                .map(|layout| (layout.can_undo, layout.can_redo))
+                .unwrap_or((false, false)),
+            ActiveCanvas::Schematic => {
+                let editable = self
+                    .schematic
+                    .as_ref()
+                    .is_some_and(|canvas| canvas.session.is_some());
+                (
+                    editable && !self.schematic_undo.is_empty(),
+                    editable && !self.schematic_redo.is_empty(),
+                )
+            }
+        }
+    }
+
+    /// Undo, routed by the active canvas: the durable layout history
+    /// when the layout canvas is active, else the in-memory schematic
+    /// history saved through the revision-checked store. An empty
+    /// active-canvas history reports nothing-to-undo for that canvas;
+    /// it never falls through to the other canvas's history.
     fn undo(&mut self) {
-        if self.layout.is_some() {
-            let _ = self.undo_layout();
-        } else {
-            let _ = self.undo_schematic();
+        match self.active_canvas() {
+            ActiveCanvas::Layout => {
+                let _ = self.undo_layout();
+            }
+            ActiveCanvas::Schematic => {
+                let _ = self.undo_schematic();
+            }
         }
     }
 
     /// Redo, symmetric with [`Workbench::undo`].
     fn redo(&mut self) {
-        if self.layout.is_some() {
-            let _ = self.redo_layout();
-        } else {
-            let _ = self.redo_schematic();
+        match self.active_canvas() {
+            ActiveCanvas::Layout => {
+                let _ = self.redo_layout();
+            }
+            ActiveCanvas::Schematic => {
+                let _ = self.redo_schematic();
+            }
         }
     }
 
@@ -38005,9 +38065,11 @@ impl Workbench {
     /// `experiment_delete_confirmation` — rendered in the
     /// `experiment-delete-confirmation` label — the shared
     /// `experiment_error` and the show/save confirmations are
-    /// cleared, any queued panel load from an earlier show is
-    /// discarded, an applied provenance naming the deleted setup is
-    /// cleared (deleting any other setup leaves it unchanged), the
+    /// cleared, a queued panel load naming the deleted setup is
+    /// discarded (deleting any other setup leaves a queued load for
+    /// another setup intact), an applied provenance naming the
+    /// deleted setup is cleared (likewise unchanged by any other
+    /// delete), the
     /// stored listing is refreshed so the deleted setup's buttons
     /// disappear, and the confirmation is returned. On failure the
     /// message is recorded in `experiment_error`, all confirmations
@@ -38016,8 +38078,16 @@ impl Workbench {
         match self.delete_experiment_inner(name) {
             Ok((confirmation, checked)) => {
                 // A queued load from an earlier show must not outlive
-                // the setup it came from.
-                self.experiment_panel_load = None;
+                // the setup it came from, but deleting an unrelated
+                // setup leaves a queued load for another setup intact
+                // (it still applies at the next form creation).
+                if self
+                    .experiment_panel_load
+                    .as_ref()
+                    .is_some_and(|load| load.name == checked)
+                {
+                    self.experiment_panel_load = None;
+                }
                 if self
                     .experiment_loaded_provenance
                     .as_ref()
@@ -38422,7 +38492,7 @@ impl Workbench {
             .as_ref()
             .and_then(|canvas| canvas.simulation.as_ref())
         {
-            Some(simulation) => format!("solver: {} done", simulation.analysis()).into(),
+            Some(simulation) => format!("solver: {} done", simulation.solver().name()).into(),
             None => "solver: idle".into(),
         }
     }
@@ -38616,14 +38686,23 @@ fn read_signoff_rules_file(root: &Path, display: &str) -> Result<String, String>
         .map_err(|error| format!("cannot read rules '{display}': {error}"))
 }
 
-/// The exact stored GDSII bytes of a stored layout, for Signoff run-id
-/// hashing -- the bytes CLI/MCP hash (`LayoutStore::read`), so a GUI
-/// persisted run lands in the same directory a CLI/MCP run over the
-/// same stored layout and deck would use.
-fn signoff_layout_bytes(root: &Path, layout_name: &str) -> Result<Vec<u8>, String> {
-    LayoutStore::read(root, layout_name)
-        .map(|(_, bytes)| bytes)
-        .map_err(|error| error.to_string())
+/// Loads a stored layout together with the exact stored GDSII bytes
+/// it was decoded from -- CLI parity (`load_stored_layout` in
+/// `icstudio-cli`): the engines run on the returned layout and every
+/// Signoff run id hashes the returned bytes, so the layout that ran
+/// and the layout that was hashed are the same read. A missing
+/// layout names the available stored layouts (CLI wording, bounded
+/// as there); any other stored-read failure is the store's named
+/// error. Callers persist nothing on `Err`.
+fn signoff_stored_layout(root: &Path, layout_name: &str) -> Result<(Layout, Vec<u8>), String> {
+    let available = LayoutStore::list(root).map_err(|error| error.to_string())?;
+    if !available.iter().any(|candidate| candidate == layout_name) {
+        return Err(format!(
+            "unknown layout '{layout_name}'; available: {}",
+            bounded_store_names(&available)
+        ));
+    }
+    LayoutStore::read(root, layout_name).map_err(|error| error.to_string())
 }
 
 /// Deterministic DRC run id, byte-identical to CLI `drc_run_identity` /
@@ -38660,7 +38739,9 @@ fn lvs_signoff_run_id(
 /// Deterministic PEX run id, byte-identical to CLI `pex_run_identity` /
 /// MCP `pex::run_identity`: the full 16-hex FNV-1a-64 digest over the
 /// stored layout bytes, the deck text, and (when a schematic was
-/// annotated) its canonical serialized bytes.
+/// annotated) its canonical serialized bytes. The GUI always passes
+/// `None` (CLI-default parity; a schematic selector is a future
+/// slice), so a GUI PEX run id never folds schematic bytes.
 fn pex_signoff_run_id(layout_bytes: &[u8], deck: &str, schematic_bytes: Option<&[u8]>) -> String {
     let mut input = Vec::with_capacity(
         layout_bytes.len() + deck.len() + schematic_bytes.map_or(0, <[u8]>::len),
@@ -38673,8 +38754,7 @@ fn pex_signoff_run_id(layout_bytes: &[u8], deck: &str, schematic_bytes: Option<&
     icstudio_platform::evidence::fnv1a64(&input)
 }
 
-/// Writes one Signoff report (and optional PEX back-annotated netlist)
-/// to `<root>/.icstudio/<kind>/<runId>/`.
+/// Writes one Signoff report to `<root>/.icstudio/<kind>/<runId>/`.
 ///
 /// This mirrors CLI `persist_report` (and the MCP inline equivalent)
 /// byte-for-byte -- same directory, same `report.json` name, same
@@ -38683,12 +38763,15 @@ fn pex_signoff_run_id(layout_bytes: &[u8], deck: &str, schematic_bytes: Option<&
 /// writer to call. The viewer compatibility test (a GUI-persisted DRC
 /// report opened through `open_stored_drc`) pins the format: if this
 /// writer ever drifts from `DrcReport::to_json`, that test fails.
+/// The GUI writes no PEX back-annotated netlist (CLI back-annotation
+/// happens only under an explicit `--schematic`, which the GUI has
+/// no selector for yet -- a future slice), so this writer writes
+/// `report.json` only, for every kind.
 fn persist_signoff_report(
     root: &Path,
     kind: &str,
     run_id: &str,
     report_text: &str,
-    annotated_text: Option<&str>,
 ) -> Result<(), String> {
     // `kind` is an internal literal at every call site (`drc`/`lvs`/
     // `pex`, matching the CLI directory names); the fallback keeps this
@@ -38713,14 +38796,6 @@ fn persist_signoff_report(
             destination.display()
         )
     })?;
-    if let Some(text) = annotated_text {
-        std::fs::write(directory.join(PEX_ANNOTATED_FILE), text).map_err(|error| {
-            format!(
-                "cannot write back-annotated netlist in '{}': {error}",
-                directory.display()
-            )
-        })?;
-    }
     Ok(())
 }
 
@@ -38935,16 +39010,10 @@ impl Render for Workbench {
             .as_ref()
             .is_some_and(|canvas| canvas.session.is_some());
         let drc_count = Some(self.markers.len()).filter(|count| *count > 0);
-        // Undo/redo availability follows the same state the handlers use:
-        // the durable layout history, or the in-memory schematic stacks.
-        let (can_undo, can_redo) = match (&self.layout, &self.schematic) {
-            (Some(layout), _) => (layout.can_undo, layout.can_redo),
-            (None, Some(schematic)) => (
-                schematic.session.is_some() && !self.schematic_undo.is_empty(),
-                schematic.session.is_some() && !self.schematic_redo.is_empty(),
-            ),
-            _ => (false, false),
-        };
+        // Undo/redo availability follows the ACTIVE canvas's history,
+        // the same state the `undo`/`redo` handlers step (see
+        // `undo_redo_availability`).
+        let (can_undo, can_redo) = self.undo_redo_availability();
         let mode = self.mode();
         let draw_tool = match (mode, self.active_canvas()) {
             (CanvasMode::Draw, ActiveCanvas::Layout) => {
@@ -42356,8 +42425,9 @@ const MAX_STORED_EXPERIMENTS_SHOWN: usize = 8;
 /// and the record-time schematic check above still refuses the name
 /// when the newly opened schematic is not the spec's target. A
 /// successful delete clears the applied provenance only when the
-/// deleted name is this setup's `name` (the queue is discarded by
-/// any successful delete, as before). A panel save does not load
+/// deleted name is this setup's `name` (a queued load likewise
+/// clears only on a name match, so deleting any other setup leaves
+/// a queued load intact). A panel save does not load
 /// anything and leaves the provenance unchanged.
 ///
 /// The `persist_toggle` carried beside `fields` is the load's
@@ -58574,6 +58644,10 @@ fn trajectory_summary_segment(
             ", trajectory pss steps {steps_per_period}, phase {trajectory_phase_time:e} s, \
              pss evaluations {pss_period_evaluations}"
         ),
+        icstudio_spice::PacTrajectory::PssAutonomous { steps_per_period } => format!(
+            ", trajectory pss-autonomous steps {steps_per_period}, phase {trajectory_phase_time:e} s, \
+             pss evaluations {pss_period_evaluations}"
+        ),
     }
 }
 
@@ -60306,6 +60380,313 @@ fn simulation_section(
     }
 }
 
+/// Merge-warning banner (held-back net merge confirmation), moved
+/// out of `inspector` unchanged.
+///
+/// `#[inline(never)]` helper outside `inspector` per the frame-size
+/// discipline (the chop test at the default stack is the regressor):
+/// construction here keeps its locals out of the `inspector` frame
+/// while rendering the identical tree.
+#[inline(never)]
+fn inspector_merge_warning(
+    pending: &PendingMerge,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    div()
+        .m(gpui_kit::px(space.md))
+        .p(gpui_kit::px(space.sm))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.warning))
+        .bg(wash(palette.warning, ds::alpha::FAINT))
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .child(
+            // gpui has no aria-live property; the Alert role is the
+            // live-region signal screen readers announce.
+            div()
+                .id("inspector-merge-warning")
+                .test_support()
+                .role(Role::Alert)
+                .aria_label(format!("merge warning: {}", pending.warning))
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.warning))
+                .child(format!("merge warning: {}", pending.warning)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    Button::new("merge-confirm")
+                        .label("Merge anyway")
+                        .compact()
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.confirm_merge();
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("merge-cancel")
+                        .label("Cancel")
+                        .compact()
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.cancel_merge();
+                                cx.notify();
+                            },
+                        )),
+                ),
+        )
+}
+
+/// Layout -> schematic cross-reference rows and their "Open in
+/// schematic" buttons, moved out of the inspector cross-probe
+/// section unchanged (the section's other rows stay in `inspector`).
+///
+/// `#[inline(never)]` helper outside `inspector` per the frame-size
+/// discipline (the chop test at the default stack is the regressor):
+/// it takes the section's accumulating column and returns it with
+/// the same rows/buttons appended as direct children, so the
+/// rendered tree is identical.
+#[inline(never)]
+fn inspector_cross_ref_buttons(
+    probe: gpui_kit::Div,
+    schematic: Option<&SchematicCanvas>,
+    labels: &BTreeSet<String>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let mut probe = probe;
+    match schematic {
+        None => {
+            probe = probe.child(info_row("inspector-cross-ref-none", "no schematic open"));
+        }
+        Some(canvas) => {
+            let matches =
+                crate::cross_probe::schematic_instances_for_layout_shape(&canvas.scene, labels);
+            if matches.is_empty() {
+                probe = probe.child(info_row(
+                    "inspector-cross-ref-nomatch",
+                    "no matching schematic instance",
+                ));
+            } else {
+                for name in matches {
+                    let mut nets: Vec<&str> = Vec::new();
+                    if let Some(instance) = canvas.scene.instance(&name) {
+                        for pin in instance.pins() {
+                            if !nets.contains(&pin.terminal()) {
+                                nets.push(pin.terminal());
+                            }
+                        }
+                    }
+                    let nets = nets.join(", ");
+                    probe = probe.child(info_row(
+                        format!("inspector-cross-ref-{name}"),
+                        format!("{name}: {nets}"),
+                    ));
+                    let open_name = name.clone();
+                    probe = probe.child(
+                        Button::new(SharedString::from(format!(
+                            "inspector-cross-ref-open-{name}"
+                        )))
+                        .label("Open in schematic")
+                        .compact()
+                        .tooltip(format!("Open {name} in the schematic"))
+                        .on_click(cx.listener(
+                            move |this: &mut Workbench,
+                                  _: &ClickEvent,
+                                  _: &mut Window,
+                                  cx: &mut Context<Workbench>| {
+                                this.open_layout_match_in_schematic(&open_name);
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+            }
+        }
+    }
+    probe
+}
+
+/// Markers section (DRC/LVS/PEX marker readout, waiver reason, and
+/// waive/unwaive/important actions), moved out of `inspector`
+/// unchanged.
+///
+/// `#[inline(never)]` helper outside `inspector` per the frame-size
+/// discipline (the chop test at the default stack is the regressor):
+/// construction here keeps its locals out of the `inspector` frame
+/// while rendering the identical tree (the caller appends the
+/// section only when this returns `Some`, i.e. when markers exist).
+#[inline(never)]
+fn inspector_markers_section(
+    markers: &MarkerDb,
+    marker_selected: Option<MarkerId>,
+    marker_waiver_reason: Option<&Entity<InputState>>,
+    cx: &mut Context<Workbench>,
+) -> Option<impl IntoElement> {
+    if markers.is_empty() {
+        return None;
+    }
+    let mut section = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+    section = section.child(info_row(
+        "inspector-drc-count",
+        format!(
+            "markers: {} \u{00b7} {} group(s)",
+            markers.len(),
+            markers.groups().len()
+        ),
+    ));
+    match marker_selected.and_then(|id| markers.get(id)) {
+        Some(marker) => {
+            let tags = markers.tags(marker.id);
+            section = section
+                .child(info_row(
+                    "inspector-drc-run",
+                    format!("{} run: {}", marker.source.label(), marker.run.run_id),
+                ))
+                .child(info_row(
+                    "inspector-drc-layout",
+                    format!("revision: {}", marker.run.revision),
+                ))
+                .child(info_row(
+                    "inspector-marker-source",
+                    format!("source: {}", marker.source.label()),
+                ))
+                .child(info_row(
+                    "inspector-marker-id",
+                    format!("id: {}", marker.id.short()),
+                ))
+                .child(info_row(
+                    "inspector-drc-rule",
+                    format!("rule: {}", marker.rule),
+                ))
+                .child(info_row(
+                    "inspector-drc-kind",
+                    format!(
+                        "kind: {}",
+                        marker.kind.as_deref().unwrap_or(marker.source.label())
+                    ),
+                ))
+                .child(info_row(
+                    "inspector-drc-cell",
+                    match &marker.anchor {
+                        MarkerAnchor::Net(net) => format!("net: {net}"),
+                        MarkerAnchor::CellPath(path) => format!("cell: {path}"),
+                        MarkerAnchor::None => "anchor: \u{2014}".to_string(),
+                    },
+                ))
+                .child(info_row(
+                    "inspector-drc-marker",
+                    format!("marker: {}", marker_geometry_text(marker.geometry)),
+                ))
+                .child(info_row(
+                    "inspector-drc-layers",
+                    format!(
+                        "layers: {}",
+                        if marker.layers.is_empty() {
+                            "none".to_string()
+                        } else {
+                            marker.layers.join(", ")
+                        }
+                    ),
+                ))
+                .child(info_row(
+                    "inspector-drc-message",
+                    format!("message: {}", marker.message),
+                ))
+                .child(info_row(
+                    "inspector-marker-tags",
+                    format!(
+                        "tags: visited={} important={} waived={}",
+                        tags.visited, tags.important, tags.waived
+                    ),
+                ));
+            if let Some(waiver) = markers.waiver(marker.id) {
+                section = section.child(info_row(
+                    "inspector-marker-waiver",
+                    format!("waiver: {}", waiver.reason),
+                ));
+            }
+        }
+        None => {
+            section = section.child(info_row("inspector-drc-none", "marker: none"));
+        }
+    }
+    if marker_selected.is_some() {
+        if let Some(state) = marker_waiver_reason {
+            section = section.child(
+                div().h(gpui_kit::px(metrics.field_height)).child(
+                    Input::new(state)
+                        .id("marker-waiver-reason")
+                        .aria_label("Waiver reason"),
+                ),
+            );
+        }
+        section = section.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    Button::new("marker-waive")
+                        .label("Waive")
+                        .compact()
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             window: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.waive_selected_marker(window, cx);
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("marker-unwaive")
+                        .label("Unwaive")
+                        .compact()
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.unwaive_selected_marker();
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("marker-important")
+                        .label("Important")
+                        .compact()
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                if let Some(id) = this.marker_selected {
+                                    this.markers.toggle_important(id);
+                                }
+                                cx.notify();
+                            },
+                        )),
+                ),
+        );
+    }
+    Some(inspector_section("Markers", section))
+}
+
 fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
     let InspectorPanels {
         snapshot,
@@ -60392,64 +60773,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     }
 
     if let Some(pending) = pending_merge {
-        panel = panel.child(
-            div()
-                .m(gpui_kit::px(space.md))
-                .p(gpui_kit::px(space.sm))
-                .rounded(gpui_kit::px(radii.md))
-                .border(gpui_kit::px(space.hairline))
-                .border_color(ink(palette.warning))
-                .bg(wash(palette.warning, ds::alpha::FAINT))
-                .flex()
-                .flex_col()
-                .gap(gpui_kit::px(space.xs))
-                .child(
-                    // gpui has no aria-live property; the Alert role is the
-                    // live-region signal screen readers announce.
-                    div()
-                        .id("inspector-merge-warning")
-                        .test_support()
-                        .role(Role::Alert)
-                        .aria_label(format!("merge warning: {}", pending.warning))
-                        .text_size(gpui_kit::px(type_.label))
-                        .text_color(ink(palette.warning))
-                        .child(format!("merge warning: {}", pending.warning)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(gpui_kit::px(space.xs))
-                        .child(
-                            Button::new("merge-confirm")
-                                .label("Merge anyway")
-                                .compact()
-                                .on_click(cx.listener(
-                                    |this: &mut Workbench,
-                                     _: &ClickEvent,
-                                     _: &mut Window,
-                                     cx: &mut Context<Workbench>| {
-                                        this.confirm_merge();
-                                        cx.notify();
-                                    },
-                                )),
-                        )
-                        .child(
-                            Button::new("merge-cancel")
-                                .label("Cancel")
-                                .compact()
-                                .on_click(cx.listener(
-                                    |this: &mut Workbench,
-                                     _: &ClickEvent,
-                                     _: &mut Window,
-                                     cx: &mut Context<Workbench>| {
-                                        this.cancel_merge();
-                                        cx.notify();
-                                    },
-                                )),
-                        ),
-                ),
-        );
+        panel = panel.child(inspector_merge_warning(pending, cx));
     }
 
     // --- Properties ---
@@ -60883,57 +61207,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             && layout_canvas.selected.is_some()
         {
             let labels = layout_selection_labels(layout_canvas).unwrap_or_default();
-            match schematic {
-                None => {
-                    probe = probe.child(info_row("inspector-cross-ref-none", "no schematic open"));
-                }
-                Some(canvas) => {
-                    let matches = crate::cross_probe::schematic_instances_for_layout_shape(
-                        &canvas.scene,
-                        &labels,
-                    );
-                    if matches.is_empty() {
-                        probe = probe.child(info_row(
-                            "inspector-cross-ref-nomatch",
-                            "no matching schematic instance",
-                        ));
-                    } else {
-                        for name in matches {
-                            let mut nets: Vec<&str> = Vec::new();
-                            if let Some(instance) = canvas.scene.instance(&name) {
-                                for pin in instance.pins() {
-                                    if !nets.contains(&pin.terminal()) {
-                                        nets.push(pin.terminal());
-                                    }
-                                }
-                            }
-                            let nets = nets.join(", ");
-                            probe = probe.child(info_row(
-                                format!("inspector-cross-ref-{name}"),
-                                format!("{name}: {nets}"),
-                            ));
-                            let open_name = name.clone();
-                            probe = probe.child(
-                                Button::new(SharedString::from(format!(
-                                    "inspector-cross-ref-open-{name}"
-                                )))
-                                .label("Open in schematic")
-                                .compact()
-                                .tooltip(format!("Open {name} in the schematic"))
-                                .on_click(cx.listener(
-                                    move |this: &mut Workbench,
-                                          _: &ClickEvent,
-                                          _: &mut Window,
-                                          cx: &mut Context<Workbench>| {
-                                        this.open_layout_match_in_schematic(&open_name);
-                                        cx.notify();
-                                    },
-                                )),
-                            );
-                        }
-                    }
-                }
-            }
+            probe = inspector_cross_ref_buttons(probe, schematic, &labels, cx);
         }
         panel = panel.child(inspector_section("Cross-probe", probe));
     }
@@ -60956,154 +61230,10 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     }
 
     // --- Markers ---
-    if !markers.is_empty() {
-        let mut section = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
-        section = section.child(info_row(
-            "inspector-drc-count",
-            format!(
-                "markers: {} \u{00b7} {} group(s)",
-                markers.len(),
-                markers.groups().len()
-            ),
-        ));
-        match marker_selected.and_then(|id| markers.get(id)) {
-            Some(marker) => {
-                let tags = markers.tags(marker.id);
-                section = section
-                    .child(info_row(
-                        "inspector-drc-run",
-                        format!("{} run: {}", marker.source.label(), marker.run.run_id),
-                    ))
-                    .child(info_row(
-                        "inspector-drc-layout",
-                        format!("revision: {}", marker.run.revision),
-                    ))
-                    .child(info_row(
-                        "inspector-marker-source",
-                        format!("source: {}", marker.source.label()),
-                    ))
-                    .child(info_row(
-                        "inspector-marker-id",
-                        format!("id: {}", marker.id.short()),
-                    ))
-                    .child(info_row(
-                        "inspector-drc-rule",
-                        format!("rule: {}", marker.rule),
-                    ))
-                    .child(info_row(
-                        "inspector-drc-kind",
-                        format!(
-                            "kind: {}",
-                            marker.kind.as_deref().unwrap_or(marker.source.label())
-                        ),
-                    ))
-                    .child(info_row(
-                        "inspector-drc-cell",
-                        match &marker.anchor {
-                            MarkerAnchor::Net(net) => format!("net: {net}"),
-                            MarkerAnchor::CellPath(path) => format!("cell: {path}"),
-                            MarkerAnchor::None => "anchor: \u{2014}".to_string(),
-                        },
-                    ))
-                    .child(info_row(
-                        "inspector-drc-marker",
-                        format!("marker: {}", marker_geometry_text(marker.geometry)),
-                    ))
-                    .child(info_row(
-                        "inspector-drc-layers",
-                        format!(
-                            "layers: {}",
-                            if marker.layers.is_empty() {
-                                "none".to_string()
-                            } else {
-                                marker.layers.join(", ")
-                            }
-                        ),
-                    ))
-                    .child(info_row(
-                        "inspector-drc-message",
-                        format!("message: {}", marker.message),
-                    ))
-                    .child(info_row(
-                        "inspector-marker-tags",
-                        format!(
-                            "tags: visited={} important={} waived={}",
-                            tags.visited, tags.important, tags.waived
-                        ),
-                    ));
-                if let Some(waiver) = markers.waiver(marker.id) {
-                    section = section.child(info_row(
-                        "inspector-marker-waiver",
-                        format!("waiver: {}", waiver.reason),
-                    ));
-                }
-            }
-            None => {
-                section = section.child(info_row("inspector-drc-none", "marker: none"));
-            }
-        }
-        if marker_selected.is_some() {
-            if let Some(state) = marker_waiver_reason {
-                section = section.child(
-                    div().h(gpui_kit::px(metrics.field_height)).child(
-                        Input::new(state)
-                            .id("marker-waiver-reason")
-                            .aria_label("Waiver reason"),
-                    ),
-                );
-            }
-            section = section.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(gpui_kit::px(space.xs))
-                    .child(
-                        Button::new("marker-waive")
-                            .label("Waive")
-                            .compact()
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 window: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.waive_selected_marker(window, cx);
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .child(
-                        Button::new("marker-unwaive")
-                            .label("Unwaive")
-                            .compact()
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 _: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.unwaive_selected_marker();
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .child(
-                        Button::new("marker-important")
-                            .label("Important")
-                            .compact()
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 _: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    if let Some(id) = this.marker_selected {
-                                        this.markers.toggle_important(id);
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                    ),
-            );
-        }
-        panel = panel.child(inspector_section("Markers", section));
+    if let Some(markers_section) =
+        inspector_markers_section(markers, marker_selected, marker_waiver_reason, cx)
+    {
+        panel = panel.child(markers_section);
     }
 
     // --- Editing forms ---
@@ -61175,6 +61305,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
 }
 
 /// Cursor state, exact-X entry, and the per-signal readout table.
+#[inline(never)]
 fn waveform_cursor_inspector(
     view: &WaveformView,
     x_input: Option<&Entity<InputState>>,
@@ -62190,6 +62321,7 @@ fn schematic_parameter_def_form_controls(
 /// The forms are real gpui-kit [`Input`] fields bound to the session's
 /// [`InputState`]s; a button reads them and runs the corresponding
 /// revision-checked workbench action.
+#[inline(never)]
 fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
     let mut section = div()
         .flex()
@@ -62624,11 +62756,7 @@ fn signoff_panel(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
             readout.summary.clone(),
         ));
         if let Some(run_id) = readout.persisted_run.as_ref() {
-            let text = if readout.backannotated {
-                format!("persisted run: {run_id} (back-annotated netlist written)")
-            } else {
-                format!("persisted run: {run_id}")
-            };
+            let text = format!("persisted run: {run_id}");
             section = section.child(info_row("inspector-signoff-persisted-run", text));
         }
     }
@@ -62642,6 +62770,7 @@ fn signoff_panel(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
 /// The forms are real gpui-kit [`Input`] fields bound to the session's
 /// [`InputState`]s; every button reads them and runs the corresponding
 /// revision-checked workbench action.
+#[inline(never)]
 fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
     let section = div()
         .flex()
@@ -63006,6 +63135,7 @@ fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
 /// The forms are real gpui-kit [`Input`] fields bound to the session's
 /// [`InputState`]s; every button reads them and runs the corresponding
 /// revision-checked workbench action.
+#[inline(never)]
 fn symbol_editor(canvas: &SymbolCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
     let section = div()
         .flex()
@@ -112683,6 +112813,60 @@ END LIBRARY
     }
 
     #[test]
+    fn deleting_another_experiment_preserves_the_queued_panel_load() {
+        let root = TempRoot::new();
+        save_saved_experiment(
+            root.path(),
+            "keep-setup",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+        );
+        save_saved_experiment(
+            root.path(),
+            "other-setup",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+        );
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+
+        // Show with no schematic form open: the load stays queued
+        // for the next form creation (`ensure_form` seeds fields
+        // from it on schematic open).
+        workbench
+            .show_experiment("keep-setup")
+            .expect("show queues load");
+        assert_eq!(
+            workbench
+                .experiment_panel_load
+                .as_ref()
+                .map(|load| load.name.as_str()),
+            Some("keep-setup")
+        );
+
+        // Deleting an unrelated setup leaves the queued load intact.
+        workbench
+            .delete_experiment("other-setup")
+            .expect("delete other");
+        assert_eq!(
+            workbench
+                .experiment_panel_load
+                .as_ref()
+                .map(|load| load.name.as_str()),
+            Some("keep-setup"),
+            "deleting another setup preserves the queued load"
+        );
+
+        // Deleting the queued setup itself clears it.
+        workbench
+            .delete_experiment("keep-setup")
+            .expect("delete queued");
+        assert!(
+            workbench.experiment_panel_load.is_none(),
+            "deleting the queued setup clears its queued load"
+        );
+    }
+
+    #[test]
     fn experiment_summary_renders_question_mark_for_missing_spec_fields() {
         // Defensive fallback only: `open`/`list` validation guarantees
         // string `schematic`/`measure` for every kind, so a spec
@@ -120607,6 +120791,243 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             assert_eq!(LayoutStore::revision(root.path(), "chip").unwrap(), 2);
         })
         .unwrap();
+    }
+
+    // --- Schematic undo lifetime and active-canvas routing ---
+
+    /// A second stored schematic ("other": port in/out, one resistor
+    /// R9), beside the `stored_fixture` "amp", for install tests.
+    fn other_schematic_fixture() -> Schematic {
+        let r9 = Instance::primitive(
+            "R9",
+            DeviceKind::Resistor,
+            vec!["in".into(), "out".into()],
+            "2k",
+        )
+        .expect("R9");
+        Schematic::new("other")
+            .expect("schematic")
+            .with_port("in")
+            .expect("in")
+            .with_port("out")
+            .expect("out")
+            .with_instance(r9)
+            .expect("add R9")
+    }
+
+    /// Both canvases open over `root` (whose layout fixture is saved
+    /// as "chip" at revision 1): layout "chip" plus schematic "amp"
+    /// at revision 1.
+    fn both_canvases_workbench(root: &Path) -> Workbench {
+        let saved = SchematicStore::save(root, 0, &stored_fixture()).expect("save amp");
+        assert_eq!(saved.revision(), 1);
+        let mut workbench = Workbench::open_layout(root, "chip").expect("open layout");
+        workbench.install_schematic(root, "amp", saved);
+        workbench
+    }
+
+    #[test]
+    fn schematic_install_clears_undo_history_so_undo_cannot_cross_schematics() {
+        let root = TempRoot::new();
+        let saved_amp = SchematicStore::save(root.path(), 0, &stored_fixture()).expect("save amp");
+        assert_eq!(saved_amp.revision(), 1);
+        let saved_other =
+            SchematicStore::save(root.path(), 0, &other_schematic_fixture()).expect("save other");
+        assert_eq!(saved_other.revision(), 1);
+
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        workbench.install_schematic(root.path(), "amp", saved_amp);
+        // Edit A: removing R1 commits revision 2 and pushes the
+        // revision-1 schematic onto the undo stack.
+        workbench
+            .apply_patch(vec![PatchOp::remove_instance("R1").expect("remove op")])
+            .expect("edit amp");
+        assert_eq!(workbench.schematic_undo.len(), 1);
+        assert!(workbench.schematic_redo.is_empty());
+        let amp_after_edit = stored(root.path(), 2);
+        assert!(!amp_after_edit.instances().contains_key("R1"));
+
+        // Install B: the previous schematic's history must not
+        // survive the install.
+        workbench.install_schematic(root.path(), "other", saved_other.clone());
+        assert!(
+            workbench.schematic_undo.is_empty(),
+            "install clears the undo stack"
+        );
+        assert!(
+            workbench.schematic_redo.is_empty(),
+            "install clears the redo stack"
+        );
+
+        // Undo is refused for B and changes nothing: B's canvas, B's
+        // file, and A's file are all byte-for-byte the pre-undo state.
+        workbench.undo();
+        assert_eq!(workbench.last_error.as_deref(), Some("nothing to undo"));
+        let session = &workbench
+            .schematic
+            .as_ref()
+            .expect("schematic")
+            .session
+            .as_ref()
+            .expect("session");
+        assert_eq!(session.name, "other");
+        assert_eq!(session.revision, 1);
+        assert_eq!(session.schematic, saved_other);
+        assert_eq!(
+            SchematicStore::open(root.path(), "other").expect("reopen other"),
+            saved_other
+        );
+        assert_eq!(stored(root.path(), 2), amp_after_edit);
+    }
+
+    #[test]
+    fn with_schematic_clears_schematic_undo_history() {
+        let root = root_with_fixture();
+        let mut workbench = Workbench::open_schematic(root.path(), "amp").expect("open amp");
+        workbench
+            .apply_patch(vec![PatchOp::remove_instance("R1").expect("remove op")])
+            .expect("edit amp");
+        assert_eq!(workbench.schematic_undo.len(), 1);
+
+        let workbench = workbench.with_schematic(stored_fixture());
+        assert!(workbench.schematic_undo.is_empty());
+        assert!(workbench.schematic_redo.is_empty());
+    }
+
+    #[test]
+    fn undo_routes_to_active_canvas_when_both_canvases_open() {
+        let root = root_with_layout_fixture();
+        let mut workbench = both_canvases_workbench(root.path());
+        workbench
+            .apply_patch(vec![PatchOp::remove_instance("R1").expect("remove op")])
+            .expect("edit amp");
+        assert_eq!(workbench.schematic_undo.len(), 1);
+
+        // Schematic active (even with a layout also open): undo steps
+        // the schematic history, and availability follows it.
+        workbench.active_canvas = ActiveCanvas::Schematic;
+        assert_eq!(workbench.undo_redo_availability(), (true, false));
+        workbench.undo();
+        let session = &workbench
+            .schematic
+            .as_ref()
+            .expect("schematic")
+            .session
+            .as_ref()
+            .expect("session");
+        assert_eq!(session.revision, 3, "undo saved the snapshot as revision 3");
+        assert!(session.schematic.instances().contains_key("R1"));
+        assert!(stored(root.path(), 3).instances().contains_key("R1"));
+        assert_eq!(
+            LayoutStore::revision(root.path(), "chip").unwrap(),
+            1,
+            "layout file untouched by a schematic undo"
+        );
+        assert_eq!(workbench.undo_redo_availability(), (false, true));
+
+        // Layout active: undo steps the (empty) layout history and
+        // never falls through to the schematic stacks.
+        workbench.active_canvas = ActiveCanvas::Layout;
+        assert_eq!(workbench.undo_redo_availability(), (false, false));
+        workbench.undo();
+        let error = workbench.last_error.as_deref().expect("layout undo error");
+        assert!(
+            error.contains("nothing to undo for layout 'chip'"),
+            "{error}"
+        );
+        let session = &workbench
+            .schematic
+            .as_ref()
+            .expect("schematic")
+            .session
+            .as_ref()
+            .expect("session");
+        assert_eq!(session.revision, 3, "schematic untouched by a layout undo");
+        assert_eq!(workbench.schematic_redo.len(), 1);
+        assert_eq!(LayoutStore::revision(root.path(), "chip").unwrap(), 1);
+    }
+
+    /// Total shape count across every cell of a stored layout.
+    fn stored_shape_count(root: &Path) -> usize {
+        let (layout, _) = LayoutStore::open(root, "chip").expect("reopen layout");
+        layout.cells.values().map(|cell| cell.shapes.len()).sum()
+    }
+
+    /// Both canvases open with a layout shape and a schematic
+    /// instance selected (selections persist across a canvas switch).
+    fn both_selected_workbench(root: &Path) -> Workbench {
+        let mut workbench = both_canvases_workbench(root);
+        let key = workbench.layout.as_ref().expect("layout").scene.shapes()[0].key();
+        workbench.layout.as_mut().expect("layout").selected = Some(LayoutSelection::Shape(key));
+        workbench
+            .schematic
+            .as_mut()
+            .expect("schematic")
+            .select_only("R1");
+        workbench
+    }
+
+    #[test]
+    fn delete_with_layout_active_removes_shape_not_schematic_instance() {
+        let root = root_with_layout_fixture();
+        let mut workbench = both_selected_workbench(root.path());
+        let shapes_before = stored_shape_count(root.path());
+
+        workbench.active_canvas = ActiveCanvas::Layout;
+        workbench.delete_selection();
+
+        assert_eq!(stored_shape_count(root.path()), shapes_before - 1);
+        assert_eq!(LayoutStore::revision(root.path(), "chip").unwrap(), 2);
+        // The schematic instance selection persisted across the
+        // switch, but the delete must not cross canvases.
+        assert!(stored(root.path(), 1).instances().contains_key("R1"));
+    }
+
+    #[test]
+    fn delete_with_schematic_active_removes_instance_not_layout_shape() {
+        let root = root_with_layout_fixture();
+        let mut workbench = both_selected_workbench(root.path());
+        let shapes_before = stored_shape_count(root.path());
+
+        workbench.active_canvas = ActiveCanvas::Schematic;
+        workbench.delete_selection();
+
+        assert!(!stored(root.path(), 2).instances().contains_key("R1"));
+        assert_eq!(stored_shape_count(root.path()), shapes_before);
+        assert_eq!(LayoutStore::revision(root.path(), "chip").unwrap(), 1);
+    }
+
+    #[test]
+    fn nudge_moves_only_the_active_canvas_selection() {
+        let root = root_with_layout_fixture();
+        let mut workbench = both_selected_workbench(root.path());
+        workbench.layout.as_mut().expect("layout").mode = CanvasMode::Move;
+        let schematic = workbench.schematic.as_mut().expect("schematic");
+        schematic.mode = CanvasMode::Move;
+        schematic.select_only("M1");
+
+        // Schematic active: the nudge moves M1 in the schematic IR
+        // and leaves the layout file untouched.
+        workbench.active_canvas = ActiveCanvas::Schematic;
+        workbench.nudge(1, 0);
+        assert_eq!(
+            stored(root.path(), 2).position("M1"),
+            Some((SCHEMATIC_GRID, 0))
+        );
+        assert_eq!(LayoutStore::revision(root.path(), "chip").unwrap(), 1);
+
+        // Layout active: the nudge moves the selected shape through
+        // the store and leaves the schematic file untouched.
+        workbench.active_canvas = ActiveCanvas::Layout;
+        workbench.nudge(1, 0);
+        assert_eq!(
+            stored_layout(root.path(), 2).cells["TOP"].shapes[0].geometry,
+            Geometry::Rectangle(LayoutRect::new(110, 100, 310, 200).unwrap())
+        );
+        assert_eq!(
+            stored(root.path(), 2).position("M1"),
+            Some((SCHEMATIC_GRID, 0))
+        );
     }
 
     // --- Cross-probing between the schematic and layout views ---
@@ -134439,7 +134860,7 @@ END LIBRARY
     }
 
     #[gpui_kit::test]
-    fn signoff_pex_extracts_wire_and_persists_with_back_annotation(cx: &mut TestAppContext) {
+    fn signoff_pex_extracts_wire_and_persists_without_schematic(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let root = TempRoot::new();
         // At 1e-6 m/DBU a 10x1 rect is 10x1 um: R = 0.1 * 10/1 = 1 ohm,
@@ -134471,9 +134892,11 @@ END LIBRARY
                 .expect("R1 instance"),
             )
             .expect("add R1");
-        // Ephemeral schematic open, as in the LVS test above: same
-        // `schematic_source` read for back-annotation, without the
-        // session sections pushing Signoff below the tall fold.
+        // Ephemeral schematic open, as in the LVS test above, without
+        // the session sections pushing Signoff below the tall fold.
+        // The GUI PEX run folds no schematic (CLI-default parity):
+        // this open schematic must not change the persisted run id
+        // or produce a back-annotated netlist.
         let deck = signoff_write_file(
             &root,
             "pex.deck",
@@ -134503,7 +134926,8 @@ END LIBRARY
             assert!(readout.contains("0 conflict"), "{readout}");
             assert!(window.try_find("inspector-signoff-persisted-run").is_none());
 
-            // Persist on: report + back-annotated netlist appear.
+            // Persist on: the report appears, with no
+            // back-annotation claim in the readout row.
             window.click("inspector-signoff-persist-toggle", cx);
             window.click("inspector-signoff-run-button", cx);
             assert!(window.try_find("inspector-error").is_none());
@@ -134512,6 +134936,10 @@ END LIBRARY
                 .value()
                 .expect("persisted row")
                 .to_string();
+            assert!(
+                !persisted.contains("back-annotated"),
+                "GUI PEX persist makes no back-annotation claim: {persisted}"
+            );
             persisted_run = persisted
                 .trim_start_matches("persisted run: ")
                 .split(' ')
@@ -134527,10 +134955,22 @@ END LIBRARY
         assert!(report.contains("\"nets\":1"), "{report}");
         assert!(report.contains("\"totalResistance\":1"), "{report}");
         assert!(report.contains("\"totalGroundCapacitance\":10"), "{report}");
-        let annotated = std::fs::read_to_string(directory.join("backannotated.spice"))
-            .expect("back-annotated netlist");
-        assert!(annotated.contains("Rpar_A A A#par 1"), "{annotated}");
-        assert!(annotated.contains("Cgnd_A A#par 0 10"), "{annotated}");
+        // No back-annotated netlist beside the report, and the run
+        // id is the CLI/MCP id for the stored layout + deck with no
+        // schematic folded in (deliberately moved from the old
+        // schematic-folded identity when the ephemeral schematic
+        // above was folded into the hash).
+        assert!(
+            !directory.join("backannotated.spice").exists(),
+            "GUI PEX persist writes no back-annotated netlist"
+        );
+        let (_, layout_bytes) =
+            LayoutStore::read(root.path(), "wirechip").expect("read stored layout");
+        let deck_text = std::fs::read_to_string(&deck).expect("deck text");
+        let mut input = layout_bytes;
+        input.extend_from_slice(deck_text.as_bytes());
+        let digest = icstudio_platform::evidence::fnv1a64(&input);
+        assert_eq!(persisted_run, digest);
     }
 
     #[gpui_kit::test]

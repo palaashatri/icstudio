@@ -103,8 +103,11 @@ fn main() -> ExitCode {
     // `--startup-commands` file through the same allowlisted dispatch
     // as typed console input. Failures (a missing/unreadable file, a
     // refused or failing line) are named in the workbench's
-    // `workspace_error`/`last_error` slots and logged per line; they
-    // NEVER abort the open -- this call cannot fail the launch.
+    // `workspace_error`/`last_error` slots and logged per line. In the
+    // windowed launch they never abort the open (the slots surface in
+    // the UI); in headless mode the failure is printed to stderr and
+    // the process exits nonzero below, so a headless caller cannot
+    // mistake a failed startup file for a successful launch.
     if let Some(file) = &options.startup_commands {
         workbench.run_startup_commands_file(Path::new(file));
     }
@@ -114,7 +117,15 @@ fn main() -> ExitCode {
         for line in workbench.design_summary() {
             println!("{line}");
         }
-        return ExitCode::SUCCESS;
+        let startup_error = if options.startup_commands.is_some() {
+            workbench.startup_error()
+        } else {
+            None
+        };
+        if let Some(error) = startup_error {
+            eprintln!("icstudio-ui: {error}");
+        }
+        return headless_startup_exit_code(startup_error);
     }
 
     let title = window_title(project_root.as_deref());
@@ -221,6 +232,18 @@ fn headless_environment() -> bool {
     headless_without_display(current_platform(), display.as_deref(), wayland.as_deref())
 }
 
+/// Exit code of a headless launch after any startup commands ran:
+/// a recorded startup failure (`Some`) is `ExitCode::FAILURE` (1),
+/// so the failure is visible to the calling process instead of only
+/// landing in the workbench's error slots; no failure is success.
+fn headless_startup_exit_code(startup_error: Option<&str>) -> ExitCode {
+    if startup_error.is_some() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 /// Native window title: the product and the opened project.
 fn window_title(project: Option<&Path>) -> String {
     match project
@@ -253,6 +276,15 @@ mod tests {
         // macOS and Windows always have a window server.
         assert!(!headless_without_display(Platform::MacOs, None, None));
         assert!(!headless_without_display(Platform::Other, None, None));
+    }
+
+    #[test]
+    fn headless_startup_exit_code_fails_only_on_a_recorded_startup_error() {
+        assert_eq!(
+            headless_startup_exit_code(Some("cannot read startup commands 'x': nope")),
+            ExitCode::FAILURE
+        );
+        assert_eq!(headless_startup_exit_code(None), ExitCode::SUCCESS);
     }
 
     #[test]
