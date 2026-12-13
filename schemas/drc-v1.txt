@@ -16,6 +16,8 @@ layer<TAB>NAME<TAB>LAYER<TAB>DATATYPE
 rule<TAB>NAME<TAB>min_width<TAB>LAYER<TAB>DBU
 rule<TAB>NAME<TAB>min_spacing<TAB>LAYER_A<TAB>LAYER_B<TAB>DBU
 rule<TAB>NAME<TAB>enclosure<TAB>ENCLOSING<TAB>ENCLOSED<TAB>DBU
+rule<TAB>NAME<TAB>spacing_table<TAB>LAYER_A<TAB>LAYER_B<TAB>RUN<TAB>WIDTH<TAB>DBU
+rule<TAB>NAME<TAB>min_area<TAB>LAYER<TAB>DBU2
 
 - The header must be the first non-blank line, with exactly 2 fields; the
   version is a decimal u32 and must be 1.
@@ -24,9 +26,12 @@ rule<TAB>NAME<TAB>enclosure<TAB>ENCLOSING<TAB>ENCLOSED<TAB>DBU
 - Layer and rule names are non-empty printable ASCII without whitespace
   (every byte in 0x21..=0x7E) and are unique.
 - Every layer reference must name a declared layer.
-- A `min_width` rule has exactly 5 fields; `min_spacing` and `enclosure` have
-  exactly 6. Layers are kept in deck order (one for min_width, A then B for
-  min_spacing, enclosing then enclosed for enclosure).
+- A `min_width` or `min_area` rule has exactly 5 fields; `min_spacing` and
+  `enclosure` have exactly 6; `spacing_table` has exactly 8 (RUN and WIDTH
+  are the cell's run-length and wire-width thresholds in DBU, DBU is the
+  required spacing; for `min_area`, DBU2 is an area in square DBU). Layers
+  are kept in deck order (one for min_width/min_area, A then B for
+  min_spacing/spacing_table, enclosing then enclosed for enclosure).
 - A second `ICSTUDIO_DRC` line after the header is reported as an unknown
   directive (`expected 'layer' or 'rule'`), not as a duplicate header.
 
@@ -47,7 +52,7 @@ Documented deck errors
 - `invalid layer number '{text}'; expected 0..=65535`
 - `invalid datatype '{text}'; expected 0..=65535`
 - `rule directive needs a name and a kind`
-- `unknown rule kind '{kind}'; expected min_width, min_spacing, or enclosure`
+- `unknown rule kind '{kind}'; expected min_width, min_spacing, enclosure, spacing_table, or min_area`
 - `{kind} rule must have {expected} fields, found {n}`
 - `unknown layer '{name}'`
 - `invalid DBU value '{text}'`
@@ -62,7 +67,7 @@ marker coordinates, then cell.
 
 Shape (stable key order, one line):
 {"layout":"...","violations":[
-  {"rule":"...","kind":"min_width|min_spacing|enclosure",
+  {"rule":"...","kind":"min_width|min_spacing|enclosure|spacing_table|min_area",
    "layers":[{"name":"...","layer":N,"datatype":N}],
    "marker":{"minX":N,"minY":N,"maxX":N,"maxY":N},
    "cell":"...","message":"..."}],
@@ -80,3 +85,6 @@ missing integer field '{key}'`, `invalid DRC marker: {message}`.
 
 History: v1, 2026-12-08 - new contract documented from
 rust/icstudio-drc/src/deck.rs, report.rs, and lib.rs.
+History: v1, 2026-12-13 - spacing_table (8-field cell rules) and
+min_area (5-field, square-DBU) kinds added; generator emits both
+plus VIARULE-collapsed enclosure from retained LEF statements.

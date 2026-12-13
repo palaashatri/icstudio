@@ -15,7 +15,7 @@ failed = 0
 
 [[schema]]
 file = "drc-v1.txt"
-fnv1a64 = "1e53b331a0fbf049"
+fnv1a64 = "6b0fc6dcab995024"
 status = "frozen"
 
 [[schema]]

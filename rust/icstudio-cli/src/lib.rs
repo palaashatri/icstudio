@@ -21325,16 +21325,18 @@ const MAX_DRC_VIOLATIONS: usize = 32;
 ///
 /// The generated deck is partial by construction and is never
 /// complete signoff (see the `lefdef` module documentation, which is
-/// authoritative): `ROUTING` and `CUT` layers emit rules, `min_width`
-/// from LEF `MINWIDTH` when present else `WIDTH` and same-layer
-/// `min_spacing` from LEF `SPACING` (a `ROUTING` layer with no
-/// `SPACING` but a `SPACINGTABLE` emits the interim base-cell minimum
-/// over all table cells; a plain `SPACING` takes precedence over its
-/// table), with those LEF values treated as minima for these generated
-/// base rules only (`<layer>.WIDTH` / `<layer>.SPACE`). There are no
-/// enclosure rules, no cross-layer spacing, no full spacing-table or
-/// conditional/contextual spacing, and CUT layers emit width/spacing
-/// only (their enclosure evidence generates nothing). Layer numbers
+/// authoritative): `ROUTING` and `CUT` layers emit rules —
+/// `min_width` from LEF `MINWIDTH` when present else `WIDTH`,
+/// same-layer `min_spacing` from LEF `SPACING`, per-cell
+/// `spacing_table` rules for a `ROUTING` layer with a
+/// `SPACINGTABLE` but no scalar `SPACING` (scalar takes precedence),
+/// VIARULE-collapsed isotropic-minimum `enclosure` rules, and
+/// `min_area` from `MINENCLOSEDAREA` — with those LEF values treated
+/// as minima for these generated base rules only (`<layer>.WIDTH` /
+/// `<layer>.SPACE` / `<layer>.SPACE_TABLE.*` / `<cut>.ENC_<layer>` /
+/// `<layer>.MINAREA`). There is no cross-layer spacing generation
+/// and no conditional/contextual spacing beyond the spacing-table
+/// lookup. Layer numbers
 /// reuse the LEF included order (`(i + 1, i)`, MASTERSLICE and OVERLAP
 /// excluded), so they denote the LEF
 /// layer only under DEF-import provenance (the layout's numbering
