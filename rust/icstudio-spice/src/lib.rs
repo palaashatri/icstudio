@@ -84,7 +84,7 @@ pub use rf::Sparams;
 pub use simulate::{
     AdaptiveSummary, Analysis, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE, DcSummary, HbSummary,
     MAX_SUMMARY_NODES, MAX_SUMMARY_POINTS, MAX_SUMMARY_SIGNALS, NoiseSummary, PacSummary,
-    PssSummary, PxfSummary, SOLVER, SOLVER_VERSION, SignalSummary, SimulationError,
+    PnoiseSummary, PssSummary, PxfSummary, SOLVER, SOLVER_VERSION, SignalSummary, SimulationError,
     SimulationErrorKind, SimulationRequest, SimulationSummary, SweepSummary,
     UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS, ac_node_magnitude, adaptive_options_for_accuracy,
     build_run_manifest, dc_endpoint_node_voltage, device_model_package, device_package,

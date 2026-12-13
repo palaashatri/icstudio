@@ -28,9 +28,9 @@ use icstudio_schematic::{
 
 use crate::{
     AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, DiodeModel, Element, HbOptions,
-    MosfetModel, NoiseResult, PacOptions, PacSolution, PacTrajectory, PssOptions, PxfOptions,
-    PxfSolution, SimError, SolverKind, TransientSolution, VerilogAModule, from_netlist,
-    from_netlist_with_model_package,
+    MosfetModel, NoiseParameters, NoiseResult, PacOptions, PacSolution, PacTrajectory,
+    PnoiseOptions, PnoiseSolution, PssOptions, PxfOptions, PxfSolution, SimError, SolverKind,
+    TransientSolution, VerilogAModule, from_netlist, from_netlist_with_model_package,
 };
 
 /// Structural primitive-device package used when a request does not name one.
@@ -281,6 +281,79 @@ pub enum Analysis {
         /// the core at run time; see the variant docs).
         trajectory_steps: usize,
     },
+    /// Periodic noise (PNoise): the one-sided output noise power
+    /// density (V^2/Hz) at `output_node` about a periodic
+    /// steady-state trajectory at the LO period (`1/period`,
+    /// exactly as in [`Self::Pac`]) selected by
+    /// `trajectory_steps`, for the output frequencies log-spaced
+    /// over `start_frequency..=stop_frequency` (`points` points,
+    /// through the core's `ac_frequencies`).
+    ///
+    /// Full mode is enabled by WG evidence: the density carried
+    /// by the summary sweep and the persisted result set is the
+    /// core's full density (all cyclostationary cross terms; see
+    /// [`crate::pnoise`]), while the diagonal density and the
+    /// per-frequency cross-term fraction remain available in the
+    /// core [`crate::PnoiseSolution`]; the summary block carries
+    /// the maximum cross-term fraction. Thermal (white) noise
+    /// only: flicker noise is excluded, and the Shockley diode,
+    /// capacitors, inductors, and Verilog-A instances are
+    /// excluded by name (noiseless here, exactly as in OP noise);
+    /// the included classes are resistors and MOSFETs (Level-1
+    /// and BSIM4-subset thermal). The core is handed
+    /// `NoiseParameters::default()`; its `temperature_k` is
+    /// validated but superseded inside the core by the circuit's
+    /// effective (HB-context) temperature for every `4 k T`
+    /// prefactor (the documented spike semantics), so a circuit
+    /// temperature corner still applies through the core.
+    ///
+    /// Trajectory selection matches [`Self::Pac`]:
+    /// `trajectory_steps == 0` selects the harmonic-balance
+    /// trajectory ([`PacTrajectory::Hb`]); `trajectory_steps > 0`
+    /// selects the driven-PSS shooting trajectory
+    /// ([`PacTrajectory::Pss`] with
+    /// `steps_per_period == trajectory_steps`), subject to the
+    /// core caps `4 * harmonics + 1 <= trajectory_steps <=
+    /// 20_000`. Cost is one adjoint LU per output point — PAC
+    /// per point, with no noise-source multiplier — plus one
+    /// shared trajectory (HB, or one PSS shooting run). The
+    /// caps inherited from [`crate::PnoiseOptions::validate`]
+    /// (at most 64 output frequencies, the graded work cap
+    /// `points * block^3` with no source multiplier, and the
+    /// DC-crossing rejection) surface as named runtime errors.
+    ///
+    /// Experiments are deferred (Phase-1 surfaces only): no
+    /// experiment/measurement surface is wired to PNoise runs in
+    /// this slice (and no PSS-trajectory experiments, as in PAC),
+    /// only the analysis, its bounded PNoise summary block, its
+    /// summary sweep, and its persisted result set. The empty
+    /// `output_node` selects the first non-ground node (filled in
+    /// by `resolve`, mirroring the noise output-node default; see
+    /// [`Analysis::resolve`]).
+    Pnoise {
+        /// LO period in seconds (the trajectory period).
+        period: f64,
+        /// Number of retained sidebands each way, `H` (1..=10,
+        /// enforced by the core PNoise validation at run time).
+        harmonics: usize,
+        /// Named output node whose noise density is reported. The
+        /// empty string selects the first non-ground node of the
+        /// bound circuit (filled in by `resolve`, mirroring the
+        /// noise output-node `None` default in `String` form, as
+        /// PAC's empty `input_source` selects the first source).
+        output_node: String,
+        /// First output frequency in hertz.
+        start_frequency: f64,
+        /// Last output frequency in hertz.
+        stop_frequency: f64,
+        /// Number of output-frequency points.
+        points: usize,
+        /// Trajectory selection: `0` = HB trajectory (default);
+        /// `n > 0` = PSS shooting trajectory with `n` steps per
+        /// period (`4 * harmonics + 1 <= n <= 20_000`, enforced by
+        /// the core at run time; see the variant docs).
+        trajectory_steps: usize,
+    },
     /// Small-signal noise sweep at the operating point.
     Noise {
         /// First frequency in hertz.
@@ -310,6 +383,7 @@ impl Analysis {
             Analysis::Ac { .. } => "ac",
             Analysis::Pac { .. } => "pac",
             Analysis::Pxf { .. } => "pxf",
+            Analysis::Pnoise { .. } => "pnoise",
             Analysis::Noise { .. } => "noise",
         }
     }
@@ -396,6 +470,22 @@ impl Analysis {
                 canonical_number(*stop_frequency),
                 pac_trajectory_identity(*trajectory_steps)
             ),
+            Analysis::Pnoise {
+                period,
+                harmonics,
+                output_node,
+                start_frequency,
+                stop_frequency,
+                points,
+                trajectory_steps,
+            } => format!(
+                "analysis: pnoise period={} harmonics={harmonics} output={output_node} \
+                 start={} stop={} points={points}{}\n",
+                canonical_number(*period),
+                canonical_number(*start_frequency),
+                canonical_number(*stop_frequency),
+                pac_trajectory_identity(*trajectory_steps)
+            ),
             Analysis::Noise {
                 start_frequency,
                 stop_frequency,
@@ -414,8 +504,13 @@ impl Analysis {
 
     /// Fills in the defaults that need the loaded circuit: the noise output
     /// node (the first non-ground node) and input source (the first
-    /// independent source), and the PAC input source (an empty
-    /// `input_source` selects the first independent source), and
+    /// independent source), the PAC input source (an empty
+    /// `input_source` selects the first independent source), and the
+    /// PNoise output node (an empty `output_node` selects the first
+    /// non-ground node — the noise output-node default in the
+    /// `String` form this variant carries, as PAC's empty
+    /// `input_source` is the noise input-source default in `String`
+    /// form), and
     /// rejects names the circuit does not have. PXF has no default:
     /// each non-blank named probe must name an independent source of
     /// the bound circuit (the PAC check per source, in the noise
@@ -456,6 +551,23 @@ impl Analysis {
                 period: *period,
                 harmonics: *harmonics,
                 input_sources: resolve_pxf_input_sources(circuit, input_sources)?,
+                start_frequency: *start_frequency,
+                stop_frequency: *stop_frequency,
+                points: *points,
+                trajectory_steps: *trajectory_steps,
+            }),
+            Analysis::Pnoise {
+                period,
+                harmonics,
+                output_node,
+                start_frequency,
+                stop_frequency,
+                points,
+                trajectory_steps,
+            } => Ok(Analysis::Pnoise {
+                period: *period,
+                harmonics: *harmonics,
+                output_node: resolve_pnoise_output_node(circuit, output_node)?,
                 start_frequency: *start_frequency,
                 stop_frequency: *stop_frequency,
                 points: *points,
@@ -601,6 +713,41 @@ fn resolve_pxf_input_sources(
         }
     }
     Ok(input_sources.to_vec())
+}
+
+/// The PNoise output node of a bound circuit: `output_node` when it
+/// names a circuit node, or — when it is empty or blank (the
+/// documented default) — the first non-ground node in circuit node
+/// order. This mirrors the landed noise output-node resolve in
+/// `String` form (noise carries `Option<String>`: `None` selects
+/// `circuit.node_names().get(1)`, exactly the first non-ground
+/// node, and `Some(name)` is kept), with the same named runtime
+/// errors in the noise voice, adapted only by the analysis name:
+/// `pnoise analysis needs a non-ground node` when the circuit has
+/// no non-ground node at all, and `unknown output node '<name>'`
+/// when the name is not a circuit node. The landed noise error
+/// carries no available-node list, and neither does this one.
+/// Entry points resolve before dispatch, and the `run_bound`
+/// PNoise arm resolves again so a direct caller gets the same
+/// default and the same rejection.
+fn resolve_pnoise_output_node(
+    circuit: &Circuit,
+    output_node: &str,
+) -> Result<String, SimulationError> {
+    let resolved =
+        if output_node.trim().is_empty() {
+            circuit.node_names().get(1).cloned().ok_or_else(|| {
+                SimulationError::runtime("pnoise analysis needs a non-ground node")
+            })?
+        } else {
+            output_node.to_string()
+        };
+    if !circuit.node_names().contains(&resolved) {
+        return Err(SimulationError::runtime(format!(
+            "unknown output node '{resolved}'"
+        )));
+    }
+    Ok(resolved)
 }
 
 /// The PAC/PXF trajectory selection as folded into the run identity
@@ -925,6 +1072,46 @@ impl SimulationRequest {
                 period,
                 harmonics,
                 input_sources,
+                start_frequency,
+                stop_frequency,
+                points,
+                trajectory_steps,
+            },
+        )
+    }
+
+    /// A periodic-noise (PNoise) request: the one-sided output
+    /// noise density (V^2/Hz, full mode — see [`Analysis::Pnoise`]
+    /// for the WG evidence) at `output_node` about the trajectory
+    /// at `period` (seconds) selected by `trajectory_steps`
+    /// (`0` = HB trajectory; `n > 0` = PSS shooting trajectory
+    /// with `n` steps per period, subject to the core caps
+    /// `4 * harmonics + 1 <= n <= 20_000`), swept log-spaced over
+    /// `start_frequency..=stop_frequency` at `points` output
+    /// frequencies. An empty `output_node` selects the first
+    /// non-ground node of the bound circuit (the documented
+    /// default, filled in by `resolve` before the run identity is
+    /// hashed, mirroring the noise output-node default). Cost is
+    /// one adjoint LU per output point (no noise-source
+    /// multiplier) plus one shared trajectory; experiments are
+    /// deferred (Phase-1 surfaces only). See [`Analysis::Pnoise`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn pnoise(
+        schematic_name: impl Into<String>,
+        period: f64,
+        harmonics: usize,
+        output_node: impl Into<String>,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+        trajectory_steps: usize,
+    ) -> Self {
+        Self::new(
+            schematic_name,
+            Analysis::Pnoise {
+                period,
+                harmonics,
+                output_node: output_node.into(),
                 start_frequency,
                 stop_frequency,
                 points,
@@ -1400,6 +1587,94 @@ pub struct PxfSummary {
     pub pss_period_evaluations: usize,
 }
 
+/// Bounded PNoise counters of a periodic-noise run.
+///
+/// Only the LO period, harmonic count, the resolved output node,
+/// the output-point count, the trajectory selection, the
+/// convergence counters, the included/excluded noise-source
+/// metadata, the maximum cross-term fraction, and the integrated
+/// output variance are carried: no per-frequency density leaves
+/// the engine through this block (the full-mode densities are in
+/// the sweep summary preview and, when persisted, in the result
+/// set). Full mode is enabled by WG evidence (see
+/// [`Analysis::Pnoise`]): the diagonal density and per-frequency
+/// fraction stay in the core solution, and this block carries
+/// `cross_term_max_fraction`, the maximum fraction over the
+/// output frequencies. Flicker, diode, capacitor, inductor, and
+/// Verilog-A noise are excluded by name; the included/excluded
+/// counts and class lists are the core solution's metadata
+/// verbatim. The `residual_ratio`/`tail_ratio` pair is the adjoint
+/// block acceptance (reported tail, as in PAC); the `hb_*` fields
+/// and the `trajectory` / `trajectory_phase_time` /
+/// `pss_period_evaluations` fields mirror the solution's (see
+/// [`PacSummary`], including the PSS-path reinterpretation); in
+/// summary JSON the trajectory keys are emitted ONLY on the PSS
+/// path (omitted when HB), and the struct fields are always
+/// present with the HB defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PnoiseSummary {
+    /// LO period in seconds.
+    pub period: f64,
+    /// Number of retained sidebands each way, `H`.
+    pub harmonics: usize,
+    /// Time samples per period of the trajectory: `M = 3 * (2H + 1)`
+    /// on the HB path (derived from `harmonics` by the core solver,
+    /// reported here for convenience), `steps_per_period` on the
+    /// PSS path.
+    pub samples_per_period: usize,
+    /// Resolved output node whose noise density was computed.
+    pub output_node: String,
+    /// Number of output-frequency points.
+    pub points: usize,
+    /// Final weighted PNoise adjoint block residual ratio,
+    /// maximum over the output frequencies (at most one on
+    /// acceptance).
+    pub residual_ratio: f64,
+    /// Adjoint sideband tail ratio, maximum over the output
+    /// frequencies (reported, not gated).
+    pub tail_ratio: f64,
+    /// Trajectory linearized about: [`PacTrajectory::Hb`] or
+    /// [`PacTrajectory::Pss`] with its `steps_per_period`.
+    pub trajectory: PacTrajectory,
+    /// Trajectory phase origin in seconds: `0.0` for HB, the PSS
+    /// `t_phase` otherwise.
+    pub trajectory_phase_time: f64,
+    /// PSS shooting period evaluations spent (`0` for HB).
+    pub pss_period_evaluations: usize,
+    /// Accepted block Newton updates of the underlying HB
+    /// trajectory, summed over its continuation stages (PSS path:
+    /// the PSS shooting iterations, per the solution
+    /// reinterpretation).
+    pub hb_newton_iterations: usize,
+    /// Final weighted HB residual ratio (at most one on
+    /// convergence) (PSS path: the PSS shooting residual ratio).
+    pub hb_residual_ratio: f64,
+    /// HB highest-retained-harmonic tail ratio (reported)
+    /// (PSS path: `0.0`).
+    pub hb_tail_ratio: f64,
+    /// Number of included (thermal-noise) sources: resistors and
+    /// MOSFETs (Level-1 and BSIM4-subset thermal).
+    pub included_source_count: usize,
+    /// Number of excluded-by-name sources: diodes, capacitors,
+    /// inductors, and Verilog-A instances.
+    pub excluded_source_count: usize,
+    /// Included source-class names actually present, in
+    /// first-appearance order (e.g. `resistor thermal`).
+    pub included_source_classes: Vec<String>,
+    /// Excluded source-class names actually present, in
+    /// first-appearance order (e.g. `diode`, `capacitor`).
+    pub excluded_source_classes: Vec<String>,
+    /// Maximum over the output frequencies of the cross-term
+    /// fraction `(full - diagonal) / full` (`0` where `full`
+    /// is `0`); the full density summary/persisted signals carry
+    /// is the WG-evidence-enabled mode.
+    pub cross_term_max_fraction: f64,
+    /// Log-trapezoidal integral of the full output density over
+    /// the output frequencies (V^2), from
+    /// [`PnoiseSolution::integrate`].
+    pub integrated_output_variance: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimulationSummary {
     analysis: String,
@@ -1412,6 +1687,7 @@ pub struct SimulationSummary {
     hb: Option<HbSummary>,
     pac: Option<PacSummary>,
     pxf: Option<PxfSummary>,
+    pnoise: Option<PnoiseSummary>,
     iterations: usize,
     converged: bool,
     warning: Option<String>,
@@ -1423,7 +1699,7 @@ pub struct SimulationSummary {
 
 impl SimulationSummary {
     /// Analysis name (`op`, `dc`, `tran`, `pss`, `pss-auto`, `hb`, `ac`,
-    /// `pac`, `pxf`, or `noise`).
+    /// `pac`, `pxf`, `pnoise`, or `noise`).
     pub fn analysis(&self) -> &str {
         &self.analysis
     }
@@ -1471,6 +1747,11 @@ impl SimulationSummary {
     /// PXF counters, for a periodic-transfer-function run only.
     pub fn pxf(&self) -> Option<&PxfSummary> {
         self.pxf.as_ref()
+    }
+
+    /// PNoise counters, for a periodic-noise run only.
+    pub fn pnoise(&self) -> Option<&PnoiseSummary> {
+        self.pnoise.as_ref()
     }
 
     /// Newton iterations spent by the analysis (the operating-point solve for
@@ -1665,10 +1946,57 @@ impl SimulationSummary {
                     ),
                     None => String::new(),
                 };
+                // Emitted only for PNoise runs, so every legacy summary JSON
+                // stays byte-identical. The trajectory keys are emitted
+                // only on the PSS path (see `pac_trajectory_json`), so
+                // HB PNoise JSON carries no trajectory keys. The block
+                // sits after `pxf` and before the flat noise fields.
+                let pnoise = match &self.pnoise {
+                    Some(pnoise) => format!(
+                        ",\"pnoise\":{{\"period\":{},\"harmonics\":{},\"samplesPerPeriod\":{},\
+\"outputNode\":\"{}\",\"points\":{},\"residualRatio\":{},\"tailRatio\":{},\
+\"hbNewtonIterations\":{},\"hbResidualRatio\":{},\"hbTailRatio\":{}{},\
+\"includedSourceCount\":{},\"excludedSourceCount\":{},\
+\"includedSourceClasses\":[{}],\"excludedSourceClasses\":[{}],\
+\"crossTermMaxFraction\":{},\"integratedOutputVariance\":{}}}",
+                        format_voltage(pnoise.period),
+                        pnoise.harmonics,
+                        pnoise.samples_per_period,
+                        escape(&pnoise.output_node),
+                        pnoise.points,
+                        format_voltage(pnoise.residual_ratio),
+                        format_voltage(pnoise.tail_ratio),
+                        pnoise.hb_newton_iterations,
+                        format_voltage(pnoise.hb_residual_ratio),
+                        format_voltage(pnoise.hb_tail_ratio),
+                        pac_trajectory_json(
+                            pnoise.trajectory,
+                            pnoise.trajectory_phase_time,
+                            pnoise.pss_period_evaluations
+                        ),
+                        pnoise.included_source_count,
+                        pnoise.excluded_source_count,
+                        pnoise
+                            .included_source_classes
+                            .iter()
+                            .map(|source| format!("\"{}\"", escape(source)))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        pnoise
+                            .excluded_source_classes
+                            .iter()
+                            .map(|source| format!("\"{}\"", escape(source)))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        format_voltage(pnoise.cross_term_max_fraction),
+                        format_voltage(pnoise.integrated_output_variance)
+                    ),
+                    None => String::new(),
+                };
                 let signals = sweep.signals.iter().map(signal_json).collect::<Vec<_>>();
                 format!(
                     "{{\"analysis\":\"{}\",\"runId\":\"{}\",{accuracy},\"points\":{},\
-\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{pss}{hb}{pac}{pxf}{noise},\"signals\":[{}]{persisted}}}",
+\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{pss}{hb}{pac}{pxf}{pnoise}{noise},\"signals\":[{}]{persisted}}}",
                     escape(&self.analysis),
                     escape(&self.run_id),
                     sweep.points,
@@ -3385,6 +3713,7 @@ fn run_bound(
         hb: None,
         pac: None,
         pxf: None,
+        pnoise: None,
         iterations: 0,
         converged: true,
         warning: None,
@@ -3811,6 +4140,100 @@ fn run_bound(
                 )?);
             }
         }
+        Analysis::Pnoise {
+            period,
+            harmonics,
+            output_node,
+            start_frequency,
+            stop_frequency,
+            points,
+            trajectory_steps,
+        } => {
+            // Periodic noise about the selected trajectory at
+            // these options (library trajectory budgets; the
+            // run's accuracy mode threads into the core solve):
+            // `trajectory_steps == 0` is the HB trajectory, any
+            // positive count is the PSS shooting trajectory (see
+            // `pac_trajectory_for_steps`). The output node is
+            // resolved here with the `resolve_pnoise_output_node`
+            // pattern as well as in `Analysis::resolve`: entry
+            // points resolve before dispatch, so this is
+            // idempotent there, and a direct `run_bound` caller
+            // naming no output node (empty string) still gets the
+            // documented default (the first non-ground node), and
+            // an unknown name the named unknown-output-node
+            // rejection. The output frequencies are the AC sweep's
+            // log-spaced vector; the single-point (64), graded
+            // work (no source multiplier), and DC-crossing caps
+            // are inherited from `PnoiseOptions::validate` inside
+            // the core entry, and the PSS step caps
+            // (`4H + 1..=20_000`) from `PacTrajectory::validate`,
+            // all surfacing by name as runtime simulation errors.
+            // Noise parameters are the library defaults: only
+            // `gamma` is consumed by the thermal-only core, its
+            // flicker fields are validated but ignored (flicker
+            // excluded), and its `temperature_k` is validated but
+            // superseded inside the core by the circuit effective
+            // (HB-context) temperature — the documented spike
+            // semantics, so a circuit temperature corner applies.
+            // Full mode (WG evidence): the summary sweep and the
+            // persisted set carry the full `output_density` as the
+            // single `outputDensity` signal (V^2/Hz, the noise
+            // precedent), over the output-frequency axis. Cost is
+            // one adjoint LU per output point (no source
+            // multiplier). Experiments are deferred (Phase-1
+            // surfaces only): no experiment wiring reaches this
+            // arm. `summary.iterations` remains the trajectory's
+            // `hb_newton_iterations` (PSS path: shooting
+            // iterations, per the solution reinterpretation).
+            let output_node = resolve_pnoise_output_node(circuit, output_node)?;
+            let output_frequencies =
+                crate::ac_frequencies(*start_frequency, *stop_frequency, *points)?;
+            let options = PnoiseOptions {
+                period: *period,
+                harmonics: *harmonics,
+                output_node: output_node.clone(),
+                output_frequencies,
+                noise: NoiseParameters::default(),
+            };
+            let solution = circuit.periodic_noise_with_trajectory(
+                &options,
+                pac_trajectory_for_steps(*trajectory_steps),
+                accuracy,
+            )?;
+            summary.iterations = solution.hb_newton_iterations;
+            summary.pnoise = Some(PnoiseSummary {
+                period: solution.period,
+                harmonics: solution.harmonics,
+                samples_per_period: solution.samples_per_period,
+                output_node: solution.output_node.clone(),
+                points: solution.frequencies.len(),
+                residual_ratio: solution.residual_ratio,
+                tail_ratio: solution.tail_ratio,
+                trajectory: solution.trajectory,
+                trajectory_phase_time: solution.trajectory_phase_time,
+                pss_period_evaluations: solution.pss_period_evaluations,
+                hb_newton_iterations: solution.hb_newton_iterations,
+                hb_residual_ratio: solution.hb_residual_ratio,
+                hb_tail_ratio: solution.hb_tail_ratio,
+                included_source_count: solution.included_source_count,
+                excluded_source_count: solution.excluded_source_count,
+                included_source_classes: solution.included_source_classes.clone(),
+                excluded_source_classes: solution.excluded_source_classes.clone(),
+                cross_term_max_fraction: solution.cross_term_fraction_max,
+                integrated_output_variance: solution.integrate(),
+            });
+            summary.sweep = Some(pnoise_summary(&solution));
+            if persist {
+                let signals = vec![Signal {
+                    name: "outputDensity".to_string(),
+                    unit: "V^2/Hz".to_string(),
+                    axis: solution.frequencies.clone(),
+                    values: solution.output_density.clone(),
+                }];
+                stored = Some(ResultSet::new(manifest.clone(), signals)?);
+            }
+        }
         Analysis::Ac {
             start_frequency,
             stop_frequency,
@@ -4114,6 +4537,27 @@ fn noise_summary(noise: &NoiseResult, input_unit: &str) -> SweepSummary {
         start: noise.frequencies.first().copied().unwrap_or(0.0),
         stop: noise.frequencies.last().copied().unwrap_or(0.0),
         truncated: noise.frequencies.len() > MAX_SUMMARY_POINTS,
+        signals,
+    }
+}
+
+/// Sweep summary of a PNoise analysis: the single full-mode output
+/// density. Mirrors `noise_summary`'s `outputDensity` signal (name
+/// and `V^2/Hz` unit, the OP-noise precedent) over the output
+/// frequencies; PNoise has no input-referred signal.
+fn pnoise_summary(solution: &PnoiseSolution) -> SweepSummary {
+    let signals = vec![signal_summary(
+        "outputDensity",
+        "V^2/Hz",
+        &solution.frequencies,
+        &solution.output_density,
+    )];
+    SweepSummary {
+        points: solution.frequencies.len(),
+        sampled: solution.frequencies.len().min(MAX_SUMMARY_POINTS),
+        start: solution.frequencies.first().copied().unwrap_or(0.0),
+        stop: solution.frequencies.last().copied().unwrap_or(0.0),
+        truncated: solution.frequencies.len() > MAX_SUMMARY_POINTS,
         signals,
     }
 }
@@ -5189,6 +5633,7 @@ mod tests {
             hb: None,
             pac: None,
             pxf: None,
+            pnoise: None,
             iterations: 0,
             converged: true,
             warning: None,
@@ -9375,6 +9820,730 @@ mod tests {
                 "{error}"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- Analysis::Pnoise (periodic noise) ---
+
+    /// LTI resistive divider on a large 1 kHz sine LO (`VLO`, 2 V,
+    /// period 1 ms): `R1` (lo->out) and `R2` (out->gnd), 1 k each,
+    /// no reactive element. `out` is registered first so the empty
+    /// output-node default (first non-ground node) is `out`. The
+    /// analytic output PSD is `4 k T (R1||R2)` at every frequency.
+    fn pnoise_resistive_circuit() -> (Circuit, f64) {
+        let period = 1.0e-3;
+        let mut circuit = Circuit::new();
+        let output = circuit.node("out");
+        let lo = circuit.node("lo");
+        let ground = circuit.ground();
+        circuit.voltage_waveform(
+            "VLO",
+            lo,
+            ground,
+            crate::Waveform::Sine {
+                offset: 0.0,
+                amplitude: 2.0,
+                frequency: 1.0e3,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        circuit.resistor("R1", lo, output, 1_000.0);
+        circuit.resistor("R2", output, ground, 1_000.0);
+        (circuit, period)
+    }
+
+    fn pnoise_test_analysis(period: f64, output_node: &str) -> Analysis {
+        Analysis::Pnoise {
+            period,
+            harmonics: 2,
+            output_node: output_node.to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 2,
+            trajectory_steps: 0,
+        }
+    }
+
+    /// Saturation common-source stage on a sine LO (the
+    /// `tests/pnoise.rs` G3 fixture shape): 3.3 V rail, 1 k drain
+    /// resistor, bare Level-1 card, gate LO amplitude 0.3 about
+    /// 1.0 V at 1 MHz, so `gm(t)` genuinely varies along the
+    /// trajectory with no triode/cutoff kink.
+    fn pnoise_mosfet_circuit() -> (Circuit, f64) {
+        let mut circuit = Circuit::new();
+        let vdd = circuit.node("vdd");
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_source("VDD", vdd, ground, 3.3);
+        circuit.voltage_waveform(
+            "VIN",
+            input,
+            ground,
+            crate::Waveform::Sine {
+                offset: 1.0,
+                amplitude: 0.3,
+                frequency: 1.0e6,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        circuit.resistor("RD", vdd, output, 1_000.0);
+        let model = MosfetModel {
+            lambda: 0.02,
+            gamma: 0.0,
+            kt1: 0.0,
+            ute: 0.0,
+            ..MosfetModel::nmos(0.4, 2.0e-6)
+        };
+        circuit.mosfet("M1", output, input, ground, ground, 1.0e-3, 1.0e-6, model);
+        (circuit, 1.0e-6)
+    }
+
+    fn endpoint_pnoise_block() -> PnoiseSummary {
+        PnoiseSummary {
+            period: 1e-3,
+            harmonics: 2,
+            samples_per_period: 15,
+            output_node: "out".to_string(),
+            points: 3,
+            residual_ratio: 0.5,
+            tail_ratio: 0.25,
+            trajectory: PacTrajectory::Hb,
+            trajectory_phase_time: 0.0,
+            pss_period_evaluations: 0,
+            hb_newton_iterations: 3,
+            hb_residual_ratio: 0.125,
+            hb_tail_ratio: 0.0625,
+            included_source_count: 2,
+            excluded_source_count: 1,
+            included_source_classes: vec!["resistor thermal".to_string()],
+            excluded_source_classes: vec!["capacitor".to_string()],
+            cross_term_max_fraction: 0.375,
+            integrated_output_variance: 0.25,
+        }
+    }
+
+    #[test]
+    fn pnoise_identity_folds_all_fields_and_trajectory_only_when_positive() {
+        let variant = |period: f64,
+                       harmonics: usize,
+                       output_node: &str,
+                       start_frequency: f64,
+                       stop_frequency: f64,
+                       points: usize,
+                       trajectory_steps: usize| {
+            Analysis::Pnoise {
+                period,
+                harmonics,
+                output_node: output_node.to_string(),
+                start_frequency,
+                stop_frequency,
+                points,
+                trajectory_steps,
+            }
+        };
+        let analysis = variant(1e-3, 1, "out", 300.0, 1700.0, 2, 0);
+        assert_eq!(analysis.name(), "pnoise");
+        // The exact fold at `trajectory_steps == 0`: every stored
+        // field, no trajectory token (the legacy-shaped identity
+        // for this variant, exactly as PAC at 0).
+        assert_eq!(
+            analysis.identity_text(),
+            "analysis: pnoise period=0.001 harmonics=1 output=out \
+             start=300 stop=1700 points=2\n"
+        );
+        // `> 0` folds only the trajectory selection, appended
+        // after `points=<n>` (the PAC fold).
+        assert_eq!(
+            variant(1e-3, 1, "out", 300.0, 1700.0, 2, 2000).identity_text(),
+            "analysis: pnoise period=0.001 harmonics=1 output=out \
+             start=300 stop=1700 points=2 trajectory=pss steps=2000\n"
+        );
+        let others = [
+            variant(2e-3, 1, "out", 300.0, 1700.0, 2, 0),
+            variant(1e-3, 2, "out", 300.0, 1700.0, 2, 0),
+            variant(1e-3, 1, "in", 300.0, 1700.0, 2, 0),
+            variant(1e-3, 1, "", 300.0, 1700.0, 2, 0),
+            variant(1e-3, 1, "out", 301.0, 1700.0, 2, 0),
+            variant(1e-3, 1, "out", 300.0, 1701.0, 2, 0),
+            variant(1e-3, 1, "out", 300.0, 1700.0, 3, 0),
+            variant(1e-3, 1, "out", 300.0, 1700.0, 2, 2000),
+        ];
+        let base = "model-package: open_demo_level1\n";
+        let run = |text: &str| run_identity("pnoiserc", "pnoise", &format!("{base}{text}"));
+        for other in &others {
+            assert_ne!(analysis.identity_text(), other.identity_text(), "{other:?}");
+            assert_ne!(
+                run(&analysis.identity_text()),
+                run(&other.identity_text()),
+                "{other:?}"
+            );
+        }
+        assert_eq!(analysis.identity_text(), analysis.identity_text());
+        // PNoise does not collide with PAC/PXF/noise at like fields.
+        assert_ne!(
+            analysis.identity_text(),
+            pac_test_analysis_for(1e-3, "VPROBE").identity_text()
+        );
+        assert_ne!(
+            analysis.identity_text(),
+            Analysis::Noise {
+                start_frequency: 300.0,
+                stop_frequency: 1700.0,
+                points: 2,
+                output_node: Some("out".to_string()),
+                input_source: None,
+            }
+            .identity_text()
+        );
+
+        // The builder mirrors `pac()`: same defaults, PNoise
+        // analysis only, trailing `trajectory_steps`, generic
+        // setters chain onto it, an empty output node is carried
+        // as the empty string (the documented default).
+        let request = SimulationRequest::pnoise("pnoiserc", 1e-3, 1, "out", 300.0, 1700.0, 2, 0);
+        assert_eq!(request.schematic_name, "pnoiserc");
+        assert_eq!(request.analysis, analysis);
+        assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
+        assert_eq!(request.model_package, DEFAULT_MODEL_PACKAGE);
+        assert!(!request.persist);
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.temperature_k, None);
+        assert!(request.with_persist(true).persist);
+        let defaulted = SimulationRequest::pnoise("pnoiserc", 1e-3, 1, "", 300.0, 1700.0, 2, 0);
+        assert_eq!(
+            defaulted.analysis,
+            variant(1e-3, 1, "", 300.0, 1700.0, 2, 0)
+        );
+    }
+
+    #[test]
+    fn pnoise_json_block_is_absent_from_legacy_summaries_and_present_for_pnoise() {
+        // `endpoint_test_summary` carries `pnoise: None`, exactly
+        // as every non-PNoise run_bound arm does, so legacy shapes
+        // emit no pnoise block (byte-identical legacy JSON).
+        let op = endpoint_test_summary("op", None, None);
+        let times = vec![0.0, 1e-3];
+        let mut traces = BTreeMap::new();
+        traces.insert("out".to_string(), vec![0.0, 1.0]);
+        let sweep = || {
+            transient_summary(&TransientSolution {
+                times: times.clone(),
+                traces: traces.clone(),
+            })
+        };
+        let tran = endpoint_test_summary("tran", None, Some(sweep()));
+        let pss = endpoint_test_summary("pss", Some(endpoint_pss_block()), Some(sweep()));
+        let mut hb = endpoint_test_summary("hb", None, Some(sweep()));
+        hb.hb = Some(endpoint_hb_block());
+        let mut pac = endpoint_test_summary("pac", None, Some(sweep()));
+        pac.pac = Some(endpoint_pac_block());
+        let mut pxf = endpoint_test_summary("pxf", None, Some(sweep()));
+        pxf.pxf = Some(endpoint_pxf_block());
+        for summary in [&op, &tran, &pss, &hb, &pac, &pxf] {
+            assert!(
+                !summary.to_json().contains("\"pnoise\":{"),
+                "legacy {} JSON gained a pnoise block: {}",
+                summary.analysis(),
+                summary.to_json()
+            );
+            assert!(summary.pnoise().is_none());
+        }
+        // The op shape is pinned byte-for-byte at its legacy form
+        // (unmodified by the pnoise block), as in the PAC pin.
+        assert_eq!(
+            op.to_json(),
+            "{\"analysis\":\"op\",\"runId\":\"endpoint-test\",\"accuracy\":\
+             {\"mode\":\"moderate\",\"reltol\":1.00000e-6,\"abstol\":1.00000e-9,\
+             \"vntol\":1.00000e-9,\"maxIterations\":200},\"iterations\":0,\
+             \"converged\":true,\"solver\":\"dense\",\"nodeVoltages\":[]}"
+        );
+
+        // A PNoise summary emits exactly one pnoise block, with the
+        // PAC-style key naming; the trajectory keys are omitted on
+        // the HB path.
+        let mut pnoise = endpoint_test_summary("pnoise", None, Some(sweep()));
+        pnoise.pnoise = Some(endpoint_pnoise_block());
+        let json = pnoise.to_json();
+        assert!(
+            json.contains(
+                "\"pnoise\":{\"period\":0.001,\"harmonics\":2,\"samplesPerPeriod\":15,\
+                 \"outputNode\":\"out\",\"points\":3,\"residualRatio\":0.5,\"tailRatio\":0.25,\
+                 \"hbNewtonIterations\":3,\"hbResidualRatio\":0.125,\"hbTailRatio\":0.0625,\
+                 \"includedSourceCount\":2,\"excludedSourceCount\":1,\
+                 \"includedSourceClasses\":[\"resistor thermal\"],\
+                 \"excludedSourceClasses\":[\"capacitor\"],\
+                 \"crossTermMaxFraction\":0.375,\"integratedOutputVariance\":0.25}"
+            ),
+            "{json}"
+        );
+        assert!(!json.contains("\"trajectory\":"), "{json}");
+        assert!(pnoise.pnoise().is_some());
+
+        // On the PSS path the block gains exactly the PAC/PXF
+        // trajectory keys, immediately after `hbTailRatio`.
+        let mut pss_block = endpoint_pnoise_block();
+        pss_block.trajectory = PacTrajectory::Pss {
+            steps_per_period: 2000,
+        };
+        pss_block.trajectory_phase_time = 0.0005;
+        pss_block.pss_period_evaluations = 7;
+        pnoise.pnoise = Some(pss_block);
+        let json = pnoise.to_json();
+        assert!(
+            json.contains(
+                "\"hbTailRatio\":0.0625,\"trajectory\":\"pss\",\"trajectorySteps\":2000,\
+                 \"trajectoryPhaseTime\":0.0005,\"pssPeriodEvaluations\":7,\
+                 \"includedSourceCount\":2"
+            ),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn pnoise_resolve_defaults_empty_output_to_the_first_non_ground_node() {
+        // Landed Noise contract (read from `Analysis::resolve`):
+        // `output_node: None` selects `circuit.node_names().get(1)`
+        // — the first non-ground node — else the runtime error
+        // `noise analysis needs a non-ground node`; a `Some(name)`
+        // not among the circuit nodes is the runtime error
+        // `unknown output node '<name>'` (no available-node list).
+        // PNoise carries `output_node: String`, so the empty/blank
+        // string is the `None` analogue, with the same errors
+        // (analysis name adapted): `pnoise analysis needs a
+        // non-ground node`, and `unknown output node '<name>'`.
+        let (circuit, period) = pnoise_resistive_circuit();
+        // `out` was registered first, so it is the first
+        // non-ground node.
+        let resolved = pnoise_test_analysis(period, "").resolve(&circuit).unwrap();
+        assert_eq!(resolved, pnoise_test_analysis(period, "out"));
+        assert_eq!(
+            resolved.identity_text(),
+            pnoise_test_analysis(period, "out").identity_text(),
+            "the defaulted and explicit runs are the same analysis"
+        );
+        // A blank (whitespace-only) name is the same default, as
+        // PAC's blank input source is.
+        assert_eq!(
+            pnoise_test_analysis(period, "  ")
+                .resolve(&circuit)
+                .unwrap(),
+            pnoise_test_analysis(period, "out")
+        );
+        // An explicit valid node is kept unchanged (ground too: it
+        // is a circuit node, and the core defines its density 0).
+        for node in ["out", "lo", "0"] {
+            assert_eq!(
+                pnoise_test_analysis(period, node)
+                    .resolve(&circuit)
+                    .unwrap(),
+                pnoise_test_analysis(period, node),
+                "{node}"
+            );
+        }
+        // Unknown names are named runtime errors in the noise
+        // voice, never silently replaced.
+        let error = pnoise_test_analysis(period, "NOPE")
+            .resolve(&circuit)
+            .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert_eq!(error.message(), "unknown output node 'NOPE'");
+
+        // No non-ground node at all: the empty default has nothing
+        // to select.
+        let ground_only = Circuit::new();
+        let error = pnoise_test_analysis(period, "")
+            .resolve(&ground_only)
+            .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert_eq!(error.message(), "pnoise analysis needs a non-ground node");
+    }
+
+    #[test]
+    fn pnoise_run_bound_resistive_matches_analytic_and_op_noise_and_persists() {
+        // Bands (mirroring the spike `tests/pnoise.rs` G1b
+        // derivation): the PNoise block stamps carry the
+        // `GMIN = 1e-12` S shunt on every node while the analytic
+        // form and the OP `Circuit::noise` matrix do not; against
+        // the fixture's ~1e-3 S branch admittances that perturbs a
+        // transfer by ~1e-9 relative and a density by ~2e-9, and
+        // dense-LU roundoff at this size is orders below. Asserted
+        // relative band 5e-9 on the PSD (`output_density` is a PSD
+        // in V^2/Hz; its square root is the density in V/sqrt(Hz),
+        // so a relative PSD band of 5e-9 is ~2.5e-9 on the root).
+        const BAND: f64 = 5.0e-9;
+        let root = package_unique_temp();
+        ProjectStore::create(
+            &root,
+            "pnoise-demo",
+            icstudio_project::ObjectId::new(0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa),
+        )
+        .unwrap();
+        let (circuit, period) = pnoise_resistive_circuit();
+        let analysis = pnoise_test_analysis(period, "out");
+        let summary = run_bound(
+            &root,
+            &circuit,
+            "pnoise-canonical",
+            "pnoiserc",
+            "open_demo_level1",
+            &analysis,
+            AccuracyMode::Conservative,
+            true,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        println!("pnoise summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "pnoise");
+        assert!(summary.pac().is_none());
+        assert!(summary.pxf().is_none());
+        assert!(summary.hb().is_none());
+        assert!(summary.pss().is_none());
+        assert!(summary.noise().is_none());
+        let counters = summary.pnoise().expect("pnoise counters");
+        assert!((counters.period - period).abs() <= 1e-12 * period);
+        assert_eq!(counters.harmonics, 2);
+        assert_eq!(counters.samples_per_period, 3 * (2 * 2 + 1));
+        assert_eq!(counters.output_node, "out");
+        assert_eq!(counters.points, 2);
+        assert!(counters.residual_ratio <= 1.0, "{counters:?}");
+        assert!(counters.hb_residual_ratio <= 1.0, "{counters:?}");
+        assert!(counters.hb_newton_iterations >= 1, "{counters:?}");
+        assert_eq!(
+            summary.iterations(),
+            counters.hb_newton_iterations,
+            "summary iterations must be the HB Newton count"
+        );
+        assert_eq!(counters.included_source_count, 2);
+        assert_eq!(counters.excluded_source_count, 0);
+        assert_eq!(counters.included_source_classes, vec!["resistor thermal"]);
+        assert!(counters.excluded_source_classes.is_empty());
+        assert!(counters.cross_term_max_fraction.is_finite(), "{counters:?}");
+        // Constant intensities: full == diagonal to rounding, so
+        // the cross fraction is ~0.
+        assert!(
+            counters.cross_term_max_fraction.abs() <= 1e-9,
+            "LTI cross fraction {}",
+            counters.cross_term_max_fraction
+        );
+        assert!(counters.integrated_output_variance > 0.0, "{counters:?}");
+
+        let json = summary.to_json();
+        assert!(json.contains("\"analysis\":\"pnoise\""), "{json}");
+        assert!(json.contains("\"pnoise\":{\"period\":"), "{json}");
+        assert!(json.contains("\"outputNode\":\"out\""), "{json}");
+        assert!(json.contains("\"includedSourceCount\":2"), "{json}");
+        assert!(json.contains("\"crossTermMaxFraction\":"), "{json}");
+        assert!(!json.contains("\"trajectory\":"), "{json}");
+        assert!(!json.contains("\"pac\":{"), "{json}");
+        assert!(!json.contains("\"hb\":{"), "{json}");
+
+        // The sweep is the single full-mode density signal.
+        let sweep = summary.sweep().expect("pnoise sweep");
+        assert_eq!(sweep.points, 2);
+        assert_eq!(sweep.start, 300.0);
+        assert_eq!(sweep.stop, 1700.0);
+        assert_eq!(sweep.signals.len(), 1);
+        let signal = &sweep.signals[0];
+        assert_eq!(signal.name, "outputDensity");
+        assert_eq!(signal.unit, "V^2/Hz");
+        assert_eq!(signal.samples, 2);
+        assert_eq!(signal.preview[0].0, 300.0);
+        assert_eq!(signal.preview[1].0, 1700.0);
+
+        // Analytic PSD: `4 k T (R1||R2)` with `R1 = R2 = 1 k` at
+        // the nominal (circuit-effective) temperature.
+        let r_th = 1_000.0 * 1_000.0 / 2_000.0;
+        let analytic_psd = 4.0
+            * icstudio_models::BOLTZMANN_CONSTANT
+            * icstudio_models::NOMINAL_TEMPERATURE_K
+            * r_th;
+        // LTI zero-LO equivalence spot (G1b): OP noise on the same
+        // circuit at the same frequencies, referred to `VLO`.
+        let op = circuit.noise("out", "VLO", 300.0, 1700.0, 2).unwrap();
+        assert_eq!(op.frequencies, vec![300.0, 1700.0]);
+        let mut worst_analytic = 0.0f64;
+        let mut worst_op = 0.0f64;
+        for (index, &(_, value)) in signal.preview.iter().enumerate() {
+            let rel_analytic = (value - analytic_psd).abs() / analytic_psd;
+            let rel_op = (value - op.output_density[index]).abs() / op.output_density[index];
+            worst_analytic = worst_analytic.max(rel_analytic);
+            worst_op = worst_op.max(rel_op);
+            println!(
+                "pnoise resistive f={}: psd={:e} analytic={:e} op={:e} \
+                 rel_analytic={:e} rel_op={:e}",
+                signal.preview[index].0,
+                value,
+                analytic_psd,
+                op.output_density[index],
+                rel_analytic,
+                rel_op
+            );
+            assert!(value > 0.0 && value.is_finite());
+        }
+        println!(
+            "pnoise resistive: worst rel vs analytic = {worst_analytic:e}, \
+             vs OP = {worst_op:e} (band {BAND:e})"
+        );
+        assert!(
+            worst_analytic <= BAND,
+            "PSDs vs analytic 4kT*Rth: worst rel {worst_analytic:e} over band {BAND:e}"
+        );
+        assert!(
+            worst_op <= BAND,
+            "PSDs vs OP noise (G1b LTI limit): worst rel {worst_op:e} over band {BAND:e}"
+        );
+
+        // Integrated variance is the log-trapezoidal integral of
+        // the carried densities (two points here).
+        let (f0, v0) = signal.preview[0];
+        let (f1, v1) = signal.preview[1];
+        let expected_integrated = 0.5 * (v0 * f0 + v1 * f1) * (f1 / f0).ln();
+        assert!(
+            (counters.integrated_output_variance - expected_integrated).abs()
+                <= 1e-12 * expected_integrated,
+            "integrated {} vs preview integral {expected_integrated:e}",
+            counters.integrated_output_variance
+        );
+
+        // Persisted: the single `outputDensity` signal (V^2/Hz)
+        // over the output-frequency axis, values equal to the
+        // summary preview.
+        assert_eq!(summary.persisted_run(), Some(summary.run_id()));
+        let stored = ResultStore::open(&results_root(&root).join(summary.run_id())).unwrap();
+        assert_eq!(stored.manifest().analysis, "pnoise");
+        assert_eq!(stored.manifest().run_id, summary.run_id());
+        assert_eq!(stored.signals().len(), 1);
+        let persisted = stored
+            .signals()
+            .get("outputDensity")
+            .expect("persisted outputDensity");
+        assert_eq!(persisted.unit, "V^2/Hz");
+        assert_eq!(persisted.axis, vec![300.0, 1700.0]);
+        assert_eq!(
+            persisted.values,
+            signal.preview.iter().map(|&(_, v)| v).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnoise_run_bound_mosfet_matches_the_core_solution() {
+        // The run_bound arm must reproduce a direct core run with
+        // the same options (defaults noise, HB trajectory) bit for
+        // bit in the carried fields: same deterministic HB solve,
+        // same adjoint solves, `integrate()` from the solution.
+        let root = package_unique_temp();
+        let (circuit, period) = pnoise_mosfet_circuit();
+        let analysis = Analysis::Pnoise {
+            period,
+            harmonics: 5,
+            output_node: "out".to_string(),
+            start_frequency: 1.3e6,
+            stop_frequency: 3.7e6,
+            points: 3,
+            trajectory_steps: 0,
+        };
+        let summary =
+            run_bound_for_test(&root, &circuit, &analysis, AccuracyMode::Moderate, false).unwrap();
+        println!("pnoise mosfet summary: {}", summary.to_json());
+        assert_eq!(summary.analysis(), "pnoise");
+        let counters = summary.pnoise().expect("pnoise counters");
+
+        let frequencies = crate::ac_frequencies(1.3e6, 3.7e6, 3).unwrap();
+        let solution = circuit
+            .periodic_noise_with_trajectory(
+                &PnoiseOptions {
+                    period,
+                    harmonics: 5,
+                    output_node: "out".to_string(),
+                    output_frequencies: frequencies,
+                    noise: NoiseParameters::default(),
+                },
+                PacTrajectory::Hb,
+                AccuracyMode::Moderate,
+            )
+            .unwrap();
+
+        assert_eq!(counters.period, solution.period);
+        assert_eq!(counters.harmonics, solution.harmonics);
+        assert_eq!(counters.samples_per_period, solution.samples_per_period);
+        assert_eq!(counters.output_node, solution.output_node);
+        assert_eq!(counters.points, solution.frequencies.len());
+        assert_eq!(counters.residual_ratio, solution.residual_ratio);
+        assert_eq!(counters.tail_ratio, solution.tail_ratio);
+        assert_eq!(counters.hb_newton_iterations, solution.hb_newton_iterations);
+        assert_eq!(counters.hb_residual_ratio, solution.hb_residual_ratio);
+        assert_eq!(counters.hb_tail_ratio, solution.hb_tail_ratio);
+        assert_eq!(counters.trajectory, solution.trajectory);
+        assert_eq!(
+            counters.included_source_count,
+            solution.included_source_count
+        );
+        assert_eq!(
+            counters.excluded_source_count,
+            solution.excluded_source_count
+        );
+        assert_eq!(
+            counters.included_source_classes,
+            solution.included_source_classes
+        );
+        assert_eq!(
+            counters.excluded_source_classes,
+            solution.excluded_source_classes
+        );
+        assert_eq!(
+            counters.cross_term_max_fraction,
+            solution.cross_term_fraction_max
+        );
+        assert!(counters.cross_term_max_fraction.is_finite());
+        assert_eq!(
+            counters.integrated_output_variance,
+            solution.integrate(),
+            "summary variance must be PnoiseSolution::integrate()"
+        );
+        assert_eq!(summary.iterations(), solution.hb_newton_iterations);
+
+        // Included/excluded metadata on this fixture (G3 shape):
+        // drain resistor and MOSFET thermal included, nothing
+        // excluded.
+        assert_eq!(counters.included_source_count, 2);
+        assert_eq!(counters.excluded_source_count, 0);
+        assert_eq!(
+            counters.included_source_classes,
+            vec!["resistor thermal", "Level-1 MOSFET thermal"]
+        );
+        assert_eq!(solution.included_sources, vec!["RD", "M1"]);
+
+        // The sweep preview carries the full-mode densities over
+        // the output axis (three points, all previewed).
+        let sweep = summary.sweep().expect("pnoise sweep");
+        assert_eq!(sweep.points, 3);
+        assert_eq!(sweep.signals.len(), 1);
+        let signal = &sweep.signals[0];
+        assert_eq!(signal.name, "outputDensity");
+        assert_eq!(signal.unit, "V^2/Hz");
+        assert_eq!(signal.samples, 3);
+        assert_eq!(
+            signal.preview.iter().map(|&(_, v)| v).collect::<Vec<_>>(),
+            solution.output_density,
+            "preview must be the core full-mode output_density"
+        );
+        assert_eq!(
+            signal.preview.iter().map(|&(f, _)| f).collect::<Vec<_>>(),
+            solution.frequencies
+        );
+        assert!(
+            signal
+                .preview
+                .iter()
+                .all(|&(_, v)| v >= 0.0 && v.is_finite())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnoise_run_bound_defaulting_named_rejections_and_adaptive_guard() {
+        let root = package_unique_temp();
+        let (circuit, period) = pnoise_resistive_circuit();
+
+        // Direct `run_bound` dispatch (entry points resolve
+        // first; the arm resolves idempotently too): an empty
+        // output node runs against the first non-ground node,
+        // `out` on this fixture.
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &pnoise_test_analysis(period, ""),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            summary.pnoise().expect("pnoise counters").output_node,
+            "out"
+        );
+
+        // Unknown output node: the same named runtime rejection
+        // as resolve, surfaced by the arm before any core work.
+        let error = run_bound_for_test(
+            &root,
+            &circuit,
+            &pnoise_test_analysis(period, "NOPE"),
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert_eq!(error.message(), "unknown output node 'NOPE'");
+
+        // Points cap (64) from the core validation, surfacing as
+        // a runtime error: validation precedes the trajectory, so
+        // this is cheap at 65 points.
+        let many = Analysis::Pnoise {
+            period,
+            harmonics: 2,
+            output_node: "out".to_string(),
+            start_frequency: 300.0,
+            stop_frequency: 1700.0,
+            points: 65,
+            trajectory_steps: 0,
+        };
+        let error =
+            run_bound_for_test(&root, &circuit, &many, AccuracyMode::Moderate, false).unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(error.message().contains("exceeds the cap 64"), "{error}");
+
+        // DC crossing from the core validation: `f = 2000` at
+        // `f0 = 1000` puts sideband `k = -2` at DC (H = 5).
+        let crossing = Analysis::Pnoise {
+            period,
+            harmonics: 5,
+            output_node: "out".to_string(),
+            start_frequency: 2_000.0,
+            stop_frequency: 2_000.0,
+            points: 1,
+            trajectory_steps: 0,
+        };
+        let error = run_bound_for_test(&root, &circuit, &crossing, AccuracyMode::Moderate, false)
+            .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
+        assert!(
+            error.message().contains("PNoise input frequency")
+                && error.message().contains("crosses DC"),
+            "{error}"
+        );
+
+        // Adaptive guard: generic (every non-tran analysis), a
+        // request error before any solve, direct and via
+        // run_bound.
+        let analysis = pnoise_test_analysis(period, "out");
+        let direct = validate_adaptive(true, &analysis).unwrap_err();
+        assert_eq!(direct.kind(), SimulationErrorKind::Request);
+        assert!(
+            direct
+                .message()
+                .contains("adaptive is only supported for tran"),
+            "{}",
+            direct.message()
+        );
+        let error = run_bound_for_test(&root, &circuit, &analysis, AccuracyMode::Moderate, true)
+            .unwrap_err();
+        assert_eq!(error.kind(), SimulationErrorKind::Request, "{error}");
+        assert!(
+            error
+                .message()
+                .contains("adaptive is only supported for tran"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
