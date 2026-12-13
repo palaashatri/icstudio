@@ -28,7 +28,7 @@ use icstudio_schematic::{
 
 use crate::{
     AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, DiodeModel, Element, HbOptions,
-    MosfetModel, NoiseParameters, NoiseResult, PacOptions, PacSolution, PacTrajectory,
+    MosfetKind, MosfetModel, NoiseParameters, NoiseResult, PacOptions, PacSolution, PacTrajectory,
     PnoiseOptions, PnoiseSolution, PssOptions, PxfOptions, PxfSolution, SimError, SolverKind,
     TransientSolution, VerilogAModule, from_netlist, from_netlist_with_model_package,
 };
@@ -3766,6 +3766,136 @@ fn diode_identity_text(diode_models: &BTreeMap<String, DiodeModel>) -> String {
     text
 }
 
+/// Renders one optional card field for [`bound_model_identity_text`]:
+/// [`canonical_number`] for a `Some` field and `-` for `None`, exactly
+/// the per-field rendering of [`flicker_card_identity`].
+fn bound_model_option(value: Option<f64>) -> String {
+    value.map_or("-".to_string(), canonical_number)
+}
+
+/// The bound-model card lines folded into the run identity of the
+/// netlist entry points (and only there): one line per card-carrying
+/// element of the bound circuit, sorted by element name (then by the
+/// rendered line, so element order never matters), rendering **all**
+/// fields of the element's owned card copy with [`canonical_number`]
+/// -- `Some` option fields via [`bound_model_option`], `None` as `-`:
+///
+/// ```text
+/// boundModels <name>:level1 kind=<nmos|pmos> vto=<v> kp=<v> lambda=<v> gamma=<v> phi=<v> cox=<v> cgso=<v> cgdo=<v> cj=<v> pb=<v> junction_length=<v> kt1=<v> ute=<v> flicker_kf=<v> flicker_af=<v>\n
+/// boundModels <name>:bsim4 vth0=<v> k1=<v> eta0=<v> nfactor=<v> u0=<v> vsat=<v> lambda=<v> width=<v> length=<v> toxe=<v> phi=<v> temperature_k=<v> kt1=<v> ute=<v> ua=<v> rds=<v> cgso=<v> cgdo=<v> cj=<v> pb=<v> junction_length=<v> flicker_kf=<v> flicker_af=<v>\n
+/// boundModels <name>:diode is=<v> n=<v> vt=<v> xti=<v>\n
+/// ```
+///
+/// Presence-keyed like the temperature/supply/Verilog-A/diode folds:
+/// a circuit with no foldable element (empty circuit, or only
+/// resistors/capacitors/inductors/sources/Verilog-A instances) folds
+/// `""`, preserving the legacy identity byte-identically. The
+/// elements carry owned card copies from binding
+/// ([`Element::Mosfet`] `model`, [`Element::Bsim4Mosfet`] `card`,
+/// [`Element::Diode`] `model`), so the fold is derived from the bound
+/// circuit itself -- no caller-supplied map is needed, which is how
+/// diode cards fold on the plain netlist entries too (the same four
+/// fields `diode_identity_text` renders, keyed by element name
+/// instead of model name). The `model-package:` line folds only the
+/// package *name*, so without this block two same-name packages whose
+/// cards differ (e.g. only in `KP`) collided on one run id -- and one
+/// persisted `results_root/<run_id>` directory -- at different
+/// operating points. The schematic path (`run_simulation*` via
+/// [`SimulationRequest`]) does not fold this block: its packages are
+/// named built-ins fully determined by the folded name line.
+fn bound_model_identity_text(circuit: &Circuit) -> String {
+    let mut lines: Vec<(&String, String)> = Vec::new();
+    for element in circuit.elements() {
+        match element {
+            Element::Mosfet { name, model, .. } => {
+                let kind = match model.kind {
+                    MosfetKind::Nmos => "nmos",
+                    MosfetKind::Pmos => "pmos",
+                };
+                lines.push((
+                    name,
+                    format!(
+                        "boundModels {name}:level1 kind={kind} vto={} kp={} lambda={} \
+                         gamma={} phi={} cox={} cgso={} cgdo={} cj={} pb={} \
+                         junction_length={} kt1={} ute={} flicker_kf={} flicker_af={}\n",
+                        canonical_number(model.vto),
+                        canonical_number(model.kp),
+                        canonical_number(model.lambda),
+                        canonical_number(model.gamma),
+                        canonical_number(model.phi),
+                        canonical_number(model.cox),
+                        canonical_number(model.cgso),
+                        canonical_number(model.cgdo),
+                        canonical_number(model.cj),
+                        canonical_number(model.pb),
+                        canonical_number(model.junction_length),
+                        canonical_number(model.kt1),
+                        canonical_number(model.ute),
+                        bound_model_option(model.flicker_kf),
+                        bound_model_option(model.flicker_af),
+                    ),
+                ));
+            }
+            Element::Bsim4Mosfet { name, card, .. } => {
+                lines.push((
+                    name,
+                    format!(
+                        "boundModels {name}:bsim4 vth0={} k1={} eta0={} nfactor={} u0={} \
+                         vsat={} lambda={} width={} length={} toxe={} phi={} \
+                         temperature_k={} kt1={} ute={} ua={} rds={} cgso={} cgdo={} \
+                         cj={} pb={} junction_length={} flicker_kf={} flicker_af={}\n",
+                        canonical_number(card.vth0),
+                        canonical_number(card.k1),
+                        canonical_number(card.eta0),
+                        canonical_number(card.nfactor),
+                        canonical_number(card.u0),
+                        canonical_number(card.vsat),
+                        canonical_number(card.lambda),
+                        canonical_number(card.width),
+                        canonical_number(card.length),
+                        canonical_number(card.toxe),
+                        canonical_number(card.phi),
+                        canonical_number(card.temperature_k),
+                        canonical_number(card.kt1),
+                        canonical_number(card.ute),
+                        canonical_number(card.ua),
+                        canonical_number(card.rds),
+                        canonical_number(card.cgso),
+                        canonical_number(card.cgdo),
+                        canonical_number(card.cj),
+                        canonical_number(card.pb),
+                        canonical_number(card.junction_length),
+                        bound_model_option(card.flicker_kf),
+                        bound_model_option(card.flicker_af),
+                    ),
+                ));
+            }
+            Element::Diode { name, model, .. } => {
+                lines.push((
+                    name,
+                    format!(
+                        "boundModels {name}:diode is={} n={} vt={} xti={}\n",
+                        canonical_number(model.saturation_current),
+                        canonical_number(model.emission),
+                        canonical_number(model.thermal_voltage),
+                        canonical_number(model.xti)
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    lines.sort_by(|left, right| left.0.cmp(right.0).then_with(|| left.1.cmp(&right.1)));
+    let mut text = String::new();
+    for (_, line) in lines {
+        text.push_str(&line);
+    }
+    text
+}
+
 /// The run-identity input text: canonical netlist, model package, accuracy,
 /// solver, the adaptive flag, an optional temperature line, an optional
 /// supply line, an optional Verilog-A registry block, an optional diode
@@ -4146,12 +4276,13 @@ pub fn run_netlist_simulation_with_supply_and_verilog_a(
 /// violation is rejected by name before binding (no run exists);
 /// when `None` this is exactly
 /// [`run_netlist_simulation_with_supply_and_verilog_a`], which
-/// delegates here. This entry supplies no diode cards: it delegates
-/// with an empty diode map to
-/// [`run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode_models`],
-/// so its run identity is the historical one byte-for-byte; callers
-/// running decks with extracted `.model` diode cards use that entry
-/// to fold the cards into the identity.
+/// delegates here. This entry supplies no caller diode map: it
+/// delegates with an empty diode map to
+/// [`run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode_models`];
+/// the bound diode (and MOSFET) cards still fold there through the
+/// derivation from the bound circuit, and callers running decks with
+/// extracted `.model` diode cards additionally pass the map at that
+/// entry.
 #[allow(clippy::too_many_arguments)]
 pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package(
     root: &Path,
@@ -4197,13 +4328,24 @@ pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package(
 /// registry, validation-only device package) behaves as there, and the
 /// netlist is bound from `models` exactly as there. The supplied map
 /// folds into the run identity presence-keyed (see `run_input_text`/
-/// `diode_identity_text`): empty adds nothing, so this entry with an
-/// empty map -- including the wrapper above, which delegates here --
-/// is byte-identical to the historical run identity; non-empty adds
-/// one canonical line per card (all four fields, sorted by name),
-/// independent of the analysis, so decks differing only in a diode
-/// card (for example only in `IS=`) never collide on one run id while
-/// producing different voltages.
+/// `diode_identity_text`): an empty map adds no diode-map lines;
+/// non-empty adds one canonical line per card (all four fields,
+/// sorted by name), independent of the analysis, so decks differing
+/// only in a diode card (for example only in `IS=`) never collide on
+/// one run id while producing different voltages.
+///
+/// Independently of the map, every netlist entry (this terminal entry
+/// and all wrappers delegating here, including the plain
+/// [`run_netlist_simulation`]) folds the bound circuit's card content
+/// derived from the bound elements themselves (see
+/// `bound_model_identity_text`): Level-1, BSIM4-subset and diode
+/// cards all fold every field, sorted by element name, presence-
+/// keyed (`""` -- byte-identical legacy identity -- when the bound
+/// circuit carries no foldable element). Two same-name packages
+/// whose cards differ therefore get different run ids on the plain
+/// entries with no caller-supplied map, and diode cards fold through
+/// this same derivation there; on this entry the caller map folds
+/// additionally, exactly as before.
 ///
 /// Contract: `diode_models` is an identity-supply channel, not a second
 /// binding channel. It must mirror the diode cards the caller has
@@ -4216,7 +4358,7 @@ pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package(
 /// extraction callers. This entry lives in `icstudio_spice::simulate`
 /// (the crate's public `simulate` module) rather than the crate-root
 /// re-export list, so existing callers of the unified wrapper keep
-/// their signatures and legacy identities untouched.
+/// their signatures.
 #[allow(clippy::too_many_arguments)]
 pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode_models(
     root: &Path,
@@ -4246,7 +4388,13 @@ pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode
     apply_temperature(&mut circuit, temperature_k);
     apply_supply(&mut circuit, supply)?;
     let analysis = analysis.resolve(&circuit)?;
-    run_bound(
+    // Bound-model content fold (netlist entries only): derived from
+    // the bound circuit's owned card copies, appended after the
+    // flicker fold inside `run_bound_with_extra_identity`. `""` when
+    // the bound circuit carries no foldable element, preserving the
+    // legacy identity byte-identically in that case.
+    let bound_models = bound_model_identity_text(&circuit);
+    run_bound_with_extra_identity(
         root,
         &circuit,
         &canonical,
@@ -4261,11 +4409,17 @@ pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode
         supply,
         registry,
         diode_models,
+        &bound_models,
     )
 }
 
 /// Shared tail of [`run_simulation_with_accuracy`] and
 /// [`run_netlist_simulation`]: identity, manifest, analysis and persistence.
+///
+/// The schematic path reaches this wrapper with no extra identity
+/// text, so its run ids are byte-identical to the historical form;
+/// only the netlist entries pass a derived block (see
+/// [`run_bound_with_extra_identity`]).
 #[allow(clippy::too_many_arguments)]
 fn run_bound(
     root: &Path,
@@ -4282,6 +4436,50 @@ fn run_bound(
     supply: Option<(&str, f64)>,
     verilog_a_registry: &BTreeMap<String, VerilogAModule>,
     diode_models: &BTreeMap<String, DiodeModel>,
+) -> Result<SimulationSummary, SimulationError> {
+    run_bound_with_extra_identity(
+        root,
+        circuit,
+        canonical,
+        schematic_name,
+        model_package_name,
+        analysis,
+        accuracy,
+        persist,
+        solver,
+        adaptive,
+        temperature_k,
+        supply,
+        verilog_a_registry,
+        diode_models,
+        "",
+    )
+}
+
+/// [`run_bound`] with an extra identity block appended after the
+/// flicker-card fold: `""` is byte-identical to [`run_bound`]. Only
+/// the netlist terminal entry passes a non-empty block -- the
+/// bound-model card fold derived from the bound circuit (see
+/// [`bound_model_identity_text`]) -- so netlist runs whose packages
+/// are same-name but content-different cannot collide, while the
+/// schematic path is unchanged.
+#[allow(clippy::too_many_arguments)]
+fn run_bound_with_extra_identity(
+    root: &Path,
+    circuit: &Circuit,
+    canonical: &str,
+    schematic_name: &str,
+    model_package_name: &str,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+    supply: Option<(&str, f64)>,
+    verilog_a_registry: &BTreeMap<String, VerilogAModule>,
+    diode_models: &BTreeMap<String, DiodeModel>,
+    extra_identity: &str,
 ) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(adaptive, analysis)?;
     validate_temperature(temperature_k)?;
@@ -4316,6 +4514,12 @@ fn run_bound(
     // existing identity text, `""` byte-identical when no device
     // carries an override (and for every other analysis).
     run_input.push_str(&flicker_card_identity(circuit, analysis));
+    // Entry-specific extra identity, appended last: `""` on the
+    // schematic path (byte-identical legacy ids); on the netlist
+    // path the bound-model card fold derived from the bound circuit
+    // (see `bound_model_identity_text`), itself `""` when the bound
+    // circuit carries no foldable element.
+    run_input.push_str(extra_identity);
     let (run_id, input_hash) = run_identity(schematic_name, analysis.name(), &run_input);
     let (project_id, project_revision) = project_identity(root, persist)?;
     let manifest = build_run_manifest(
@@ -6220,6 +6424,432 @@ mod tests {
             "an IS-only difference must fold into the HB run identity"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Audit repro package: both variants are named `custom` and differ
+    /// only in the Level-1 `KP` of their single `nmos` card.
+    fn custom_level1_package(kp: f64) -> DeviceModelPackage {
+        DeviceModelPackage::new(
+            "custom",
+            false,
+            vec![(
+                "nmos".to_string(),
+                DeviceModel::Level1(MosfetModel::nmos(0.4, kp)),
+            )],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn netlist_same_name_packages_differing_only_in_kp_fold_run_identity_and_persist_distinctly() {
+        // Two packages both named "custom" with KP 1e-3 vs 1e-5 over the
+        // same deck: the package-name-only fold gave both runs one id
+        // (and one persisted results directory) at different operating
+        // points. The bound card content must fold instead.
+        let root = package_unique_temp();
+        ProjectStore::create(
+            &root,
+            "bound-model-identity-demo",
+            icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+        )
+        .unwrap();
+        let text = "bound-model kp repro\n\
+                    .subckt top vdd g out 0\n\
+                    VDD vdd 0 1.8\n\
+                    VG g 0 1.2\n\
+                    M1 vdd g out 0 nmos\n\
+                    R1 out 0 100k\n\
+                    .ends top\n";
+        let netlist = SpiceParser::parse(text).unwrap();
+        let run = |kp: f64, persist: bool| {
+            let models = custom_level1_package(kp);
+            run_netlist_simulation(
+                &root,
+                &netlist,
+                "top",
+                &models,
+                &Analysis::Op,
+                AccuracyMode::Moderate,
+                persist,
+            )
+            .unwrap()
+        };
+        let out = |summary: &SimulationSummary| {
+            summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == "out")
+                .map(|(_, voltage)| *voltage)
+                .expect("out voltage")
+        };
+        let strong = run(1e-3, false);
+        let weak = run(1e-5, false);
+        let strong_again = run(1e-3, false);
+        println!(
+            "bound-model KP repro: kp=1e-3 run_id={} out={} ; kp=1e-5 run_id={} out={} ; \
+             kp=1e-3 again run_id={} out={}",
+            strong.run_id(),
+            out(&strong),
+            weak.run_id(),
+            out(&weak),
+            strong_again.run_id(),
+            out(&strong_again)
+        );
+        assert!(strong.converged() && weak.converged());
+        assert_ne!(
+            strong.run_id(),
+            weak.run_id(),
+            "same-name packages differing only in KP must not share a run id"
+        );
+        assert_eq!(
+            strong.run_id(),
+            strong_again.run_id(),
+            "the same deck and card keep one run id"
+        );
+        assert!(
+            out(&strong) > out(&weak) + 0.05,
+            "KP=1e-3 out {} must sit well above KP=1e-5 out {}",
+            out(&strong),
+            out(&weak)
+        );
+        // Persisted runs land in distinct results directories.
+        let strong_persisted = run(1e-3, true);
+        let weak_persisted = run(1e-5, true);
+        println!(
+            "bound-model KP persisted: kp=1e-3 run_id={} persisted={:?} ; kp=1e-5 run_id={} \
+             persisted={:?}",
+            strong_persisted.run_id(),
+            strong_persisted.persisted_run(),
+            weak_persisted.run_id(),
+            weak_persisted.persisted_run()
+        );
+        assert_ne!(strong_persisted.run_id(), weak_persisted.run_id());
+        for summary in [&strong_persisted, &weak_persisted] {
+            let directory = results_root(&root).join(summary.run_id());
+            assert!(directory.is_dir(), "persisted directory {directory:?}");
+            assert_eq!(summary.persisted_run(), Some(summary.run_id()));
+            let stored = ResultStore::open(&directory).unwrap();
+            assert_eq!(stored.manifest().run_id, summary.run_id());
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn netlist_plain_entry_folds_diode_is_difference_from_the_bound_package() {
+        // Gate 2: the plain entry (no caller diode map) must fold a
+        // diode card's IS-only difference from the bound package
+        // itself; same package name on both sides.
+        let root = package_unique_temp();
+        let text = "bound-model diode repro\n\
+                    .subckt top out 0\nI1 out 0 1m\nD1 out 0 dmod\n.ends top\n";
+        let netlist = SpiceParser::parse(text).unwrap();
+        let run = |card: DiodeModel| {
+            let models = DeviceModelPackage::new(
+                "custom",
+                false,
+                vec![("dmod".to_string(), DeviceModel::Diode(card))],
+            )
+            .unwrap();
+            run_netlist_simulation(
+                &root,
+                &netlist,
+                "top",
+                &models,
+                &Analysis::Op,
+                AccuracyMode::Moderate,
+                false,
+            )
+            .unwrap()
+        };
+        let low = run(DiodeModel::default());
+        let high = run(DiodeModel {
+            saturation_current: 1e-12,
+            ..DiodeModel::default()
+        });
+        let low_again = run(DiodeModel::default());
+        let vd = |summary: &SimulationSummary| {
+            summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == "out")
+                .map(|(_, voltage)| *voltage)
+                .expect("out voltage")
+        };
+        println!(
+            "bound-model diode plain-entry repro: IS=1e-14 run_id={} out={} ; IS=1e-12 \
+             run_id={} out={} ; IS=1e-14 again run_id={} out={}",
+            low.run_id(),
+            vd(&low),
+            high.run_id(),
+            vd(&high),
+            low_again.run_id(),
+            vd(&low_again)
+        );
+        assert!(low.converged() && high.converged());
+        assert_ne!(
+            low.run_id(),
+            high.run_id(),
+            "an IS-only diode difference must fold on the plain netlist entry"
+        );
+        assert_eq!(low.run_id(), low_again.run_id());
+        assert!(
+            vd(&high) < vd(&low) - 0.05,
+            "IS=1e-12 vd {} must sit well below IS=1e-14 vd {}",
+            vd(&high),
+            vd(&low)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bound_model_identity_is_empty_without_foldable_elements_and_keeps_netlist_legacy_id() {
+        // Gate 3: presence-keyed emptiness. The plain netlist entries
+        // take `&DeviceModelPackage` (never `None`), so the legacy
+        // pin is: no foldable bound element => `""` => byte-identical
+        // historical run id, end-to-end on a resistor-only deck.
+        assert_eq!(bound_model_identity_text(&Circuit::new()), "");
+        let mut resistor_only = Circuit::new();
+        let a = resistor_only.node("a");
+        let ground = resistor_only.ground();
+        resistor_only.resistor("R1", a, ground, 1_000.0);
+        assert_eq!(bound_model_identity_text(&resistor_only), "");
+
+        let root = package_unique_temp();
+        let text = "bound-model legacy divider\n\
+                    .subckt top in out 0\n\
+                    V1 in 0 1.8\n\
+                    R1 in out 1k\n\
+                    R2 out 0 1k\n\
+                    .ends top\n";
+        let netlist = SpiceParser::parse(text).unwrap();
+        let models = DeviceModelPackage::open_demo_level1();
+        let canonical = SpiceWriter::canonical_text(&netlist).unwrap();
+        let legacy_input = run_input_text(
+            &canonical,
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &Analysis::Op,
+        );
+        let (legacy_id, _) = run_identity("top", "op", &legacy_input);
+        let summary = run_netlist_simulation(
+            &root,
+            &netlist,
+            "top",
+            &models,
+            &Analysis::Op,
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!(
+            "bound-model legacy pin: resistor-only netlist run_id={} legacy={}",
+            summary.run_id(),
+            legacy_id
+        );
+        assert_eq!(
+            summary.run_id(),
+            legacy_id,
+            "no foldable elements must keep the historical run id byte-identically"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_run_bound_path_keeps_legacy_id_despite_bound_mosfet_card() {
+        // Gate 4: the schematic path (`run_bound` via
+        // `SimulationRequest`, exercised here through
+        // `run_bound_for_test`) folds no bound-model block, even
+        // when the circuit carries a MOSFET card that the netlist
+        // path would fold.
+        let mut circuit = Circuit::new();
+        let vdd = circuit.node("vdd");
+        let out = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_source("V1", vdd, ground, 1.8);
+        circuit.mosfet(
+            "M1",
+            vdd,
+            vdd,
+            out,
+            ground,
+            1.0,
+            1.0,
+            MosfetModel::nmos(0.4, 1.0e-3),
+        );
+        circuit.resistor("R1", out, ground, 1_000.0);
+        assert!(
+            !bound_model_identity_text(&circuit).is_empty(),
+            "fixture must carry a foldable card (netlist path would fold it)"
+        );
+        assert_eq!(flicker_card_identity(&circuit, &Analysis::Op), "");
+        let legacy_input = run_input_text(
+            "rcsine-canonical",
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &Analysis::Op,
+        );
+        let (legacy_id, _) = run_identity("rcsine", "op", &legacy_input);
+        let root = package_unique_temp();
+        let summary = run_bound_for_test(
+            &root,
+            &circuit,
+            &Analysis::Op,
+            AccuracyMode::Moderate,
+            false,
+        )
+        .unwrap();
+        println!(
+            "bound-model schematic pin: run_bound run_id={} legacy={}",
+            summary.run_id(),
+            legacy_id
+        );
+        assert_eq!(
+            summary.run_id(),
+            legacy_id,
+            "schematic-path identity must stay byte-identical (no bound-model fold)"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bound_model_identity_is_order_stable_and_folds_every_card_family() {
+        // Gate 5: element order never matters (sorted by element
+        // name), the exact line format is pinned, and representative
+        // single-field changes in each card family (Level-1 KP and
+        // flicker option, BSIM4 VTH0, diode XTI) each fold.
+        let build = |reverse: bool| {
+            let mut circuit = Circuit::new();
+            let output = circuit.node("out");
+            let input = circuit.node("in");
+            let ground = circuit.ground();
+            let level1 = MosfetModel {
+                flicker_kf: Some(4.0e-25),
+                ..MosfetModel::nmos(0.4, 1.0e-3)
+            };
+            let bsim = icstudio_models::Bsim4Subset {
+                vth0: 0.45,
+                ..icstudio_models::Bsim4Subset::default()
+            };
+            let add_all = |circuit: &mut Circuit| {
+                circuit.mosfet("M1", output, input, ground, ground, 1.0, 1.0, level1);
+                circuit.bsim4_mosfet("M0", output, input, ground, ground, bsim);
+                circuit.diode("D1", output, ground, DiodeModel::default());
+            };
+            if reverse {
+                circuit.diode("D1", output, ground, DiodeModel::default());
+                circuit.bsim4_mosfet("M0", output, input, ground, ground, bsim);
+                circuit.mosfet("M1", output, input, ground, ground, 1.0, 1.0, level1);
+            } else {
+                add_all(&mut circuit);
+            }
+            circuit
+        };
+        let forward = bound_model_identity_text(&build(false));
+        let reverse = bound_model_identity_text(&build(true));
+        println!("bound-model fold (order-stability fixture):\n{forward}");
+        assert_eq!(forward, reverse, "element order must not change the fold");
+        // Sorted by element name: D1, M0, M1.
+        assert!(forward.find("D1:diode").unwrap() < forward.find("M0:bsim4").unwrap());
+        assert!(forward.find("M0:bsim4").unwrap() < forward.find("M1:level1").unwrap());
+        // Exact pinned lines (mirrors the documented format).
+        let level1 = MosfetModel {
+            flicker_kf: Some(4.0e-25),
+            ..MosfetModel::nmos(0.4, 1.0e-3)
+        };
+        let expected_level1 = format!(
+            "boundModels M1:level1 kind=nmos vto={} kp={} lambda={} gamma={} phi={} \
+             cox={} cgso={} cgdo={} cj={} pb={} junction_length={} kt1={} ute={} \
+             flicker_kf={} flicker_af=-\n",
+            canonical_number(level1.vto),
+            canonical_number(level1.kp),
+            canonical_number(level1.lambda),
+            canonical_number(level1.gamma),
+            canonical_number(level1.phi),
+            canonical_number(level1.cox),
+            canonical_number(level1.cgso),
+            canonical_number(level1.cgdo),
+            canonical_number(level1.cj),
+            canonical_number(level1.pb),
+            canonical_number(level1.junction_length),
+            canonical_number(level1.kt1),
+            canonical_number(level1.ute),
+            canonical_number(4.0e-25),
+        );
+        assert!(forward.contains(&expected_level1), "{forward:?}");
+        assert!(
+            forward.contains("boundModels D1:diode is=0.00000000000001 n=1 vt=0.025852 xti=0\n"),
+            "{forward:?}"
+        );
+        assert!(
+            forward.contains("boundModels M0:bsim4 vth0=0.45 "),
+            "{forward:?}"
+        );
+        // Single-field sensitivity in each family.
+        let baseline = build(false);
+        let baseline_text = bound_model_identity_text(&baseline);
+        let tweaked = |mutate: &dyn Fn(&mut Element)| {
+            let mut circuit = baseline.clone();
+            for element in circuit.elements_mut() {
+                mutate(element);
+            }
+            bound_model_identity_text(&circuit)
+        };
+        assert_ne!(
+            tweaked(&|element| {
+                if let Element::Mosfet { name, model, .. } = element
+                    && name == "M1"
+                {
+                    model.kp = 2.0e-3;
+                }
+            }),
+            baseline_text,
+            "Level-1 KP must fold"
+        );
+        assert_ne!(
+            tweaked(&|element| {
+                if let Element::Mosfet { name, model, .. } = element
+                    && name == "M1"
+                {
+                    model.flicker_kf = None;
+                }
+            }),
+            baseline_text,
+            "Level-1 flicker option presence must fold"
+        );
+        assert_ne!(
+            tweaked(&|element| {
+                if let Element::Bsim4Mosfet { name, card, .. } = element
+                    && name == "M0"
+                {
+                    card.vth0 = 0.5;
+                }
+            }),
+            baseline_text,
+            "BSIM4 VTH0 must fold"
+        );
+        assert_ne!(
+            tweaked(&|element| {
+                if let Element::Diode { name, model, .. } = element
+                    && name == "D1"
+                {
+                    model.xti = 2.0;
+                }
+            }),
+            baseline_text,
+            "diode XTI must fold"
+        );
     }
 
     #[test]
