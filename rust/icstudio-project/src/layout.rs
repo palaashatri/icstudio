@@ -33,16 +33,18 @@
 //!
 //! # Model mapping
 //!
-//! - `UNITS` carries two real64 values: user units per database unit, then
-//!   metres per user unit; their product is `dbu_in_meters`. The default
-//!   user unit is the micrometre ([`GDS_DEFAULT_USER_UNIT_METERS`], 1e-6 m),
+//! - `UNITS` carries two real64 values: user units per database unit,
+//!   then metres per database unit (their quotient is metres per user
+//!   unit). This ordering is empirically pinned against KLayout's writer
+//!   and the Sky130 streams (both emit `(1e-3, 1e-9)` for a 1 nm DBU with
+//!   a micrometre user unit) — the `.project/validation/klayout-crosscheck`
+//!   harness reads this crate's output with KLayout. The default user
+//!   unit is the micrometre ([`GDS_DEFAULT_USER_UNIT_METERS`], 1e-6 m),
 //!   mirroring the LEF `layout_dbu_per_micron` precedent in
 //!   [`crate::lefdef`] (1000 DBU/micron is 1e-3 user units per DBU at the
 //!   default). [`write_gds`] uses the default; [`write_gds_with_units`]
 //!   takes the user unit in metres explicitly. The reader recovers
-//!   `dbu_in_meters` as the product of the two decoded reals, which is
-//!   bit-exact for common database units (1e-9 m and friends) and the
-//!   nearest `f64` in general. Streams written by older crate versions
+//!   `dbu_in_meters` as the second decoded real. Streams written by older crate versions
 //!   stored metres-per-DBU in the second field and decode differently.
 //! - Layers map directly: `LayoutShape.layer`/`datatype` (`u16`) are written
 //!   as the `LAYER`/`DATATYPE` int16 records and must fit `0..=32767`;
@@ -460,9 +462,10 @@ pub fn write_gds(layout: &Layout) -> Result<Vec<u8>, LayoutError> {
 ///
 /// The `UNITS` record carries user units per database unit
 /// (`layout.dbu_in_meters / user_unit_in_meters`) followed by metres per
-/// user unit (`user_unit_in_meters`), per the GDSII stream format. The user
-/// unit must be finite and positive; the conventional default is the
-/// micrometre ([`GDS_DEFAULT_USER_UNIT_METERS`], 1e-6 m).
+/// database unit (`layout.dbu_in_meters`), per the GDSII stream format
+/// (KLayout/Sky130-evidenced). The user unit must be finite and positive;
+/// the conventional default is the micrometre
+/// ([`GDS_DEFAULT_USER_UNIT_METERS`], 1e-6 m).
 pub fn write_gds_with_units(
     layout: &Layout,
     user_unit_in_meters: f64,
@@ -651,20 +654,21 @@ pub fn read_gds(bytes: &[u8]) -> Result<Layout, LayoutError> {
             "GDSII LIBNAME must be followed by UNITS with two 8-byte reals",
         ));
     }
-    // Per spec, UNITS is (user units per database unit, metres per user
-    // unit); one database unit in metres is their product.
+    // Per spec (KLayout/Sky130-evidenced), UNITS is (user units per
+    // database unit, metres per database unit): the second field IS
+    // dbu_in_meters; metres per user unit is the quotient of the two.
     let user_units_per_dbu = decode_real(&units.payload[..8])?;
-    let meters_per_user_unit = decode_real(&units.payload[8..])?;
+    let meters_per_dbu = decode_real(&units.payload[8..])?;
     if !user_units_per_dbu.is_finite()
         || user_units_per_dbu <= 0.0
-        || !meters_per_user_unit.is_finite()
-        || meters_per_user_unit <= 0.0
+        || !meters_per_dbu.is_finite()
+        || meters_per_dbu <= 0.0
     {
         return Err(LayoutError::new(format!(
-            "GDSII UNITS user units per database unit ({user_units_per_dbu}) and metres per user unit ({meters_per_user_unit}) must be finite and positive"
+            "GDSII UNITS user units per database unit ({user_units_per_dbu}) and metres per database unit ({meters_per_dbu}) must be finite and positive"
         )));
     }
-    let dbu_in_meters = user_units_per_dbu * meters_per_user_unit;
+    let dbu_in_meters = meters_per_dbu;
     if !dbu_in_meters.is_finite() || dbu_in_meters <= 0.0 {
         return Err(LayoutError::new(format!(
             "GDSII database unit must be finite and positive, found {dbu_in_meters}"
@@ -1160,9 +1164,12 @@ fn push_units(
     dbu_in_meters: f64,
     user_unit_in_meters: f64,
 ) -> Result<(), LayoutError> {
-    // UNITS payload: user units per database unit, then metres per user
-    // unit. layout.validate() and the caller check both inputs are finite
-    // and positive; the quotient can still overflow or underflow to zero.
+    // UNITS payload (empirically pinned against KLayout 0.30.14 and the
+    // Sky130 GDSII streams, which write (1e-3, 1e-9) for a 1 nm database
+    // unit): field 1 is user units per database unit, field 2 is metres
+    // per database unit; metres per user unit is their quotient.
+    // layout.validate() and the caller check both inputs are finite and
+    // positive; the quotient can still overflow or underflow to zero.
     let user_units_per_dbu = dbu_in_meters / user_unit_in_meters;
     if !user_units_per_dbu.is_finite() || user_units_per_dbu <= 0.0 {
         return Err(LayoutError::new(format!(
@@ -1171,7 +1178,7 @@ fn push_units(
     }
     let mut payload = [0u8; 16];
     payload[..8].copy_from_slice(&encode_real(user_units_per_dbu)?);
-    payload[8..].copy_from_slice(&encode_real(user_unit_in_meters)?);
+    payload[8..].copy_from_slice(&encode_real(dbu_in_meters)?);
     push_record(out, record::UNITS, DATA_REAL8, &payload);
     Ok(())
 }
@@ -1548,11 +1555,12 @@ mod tests {
         expected.extend_from_slice(&[0u8; 24]);
         // LIBNAME "LIB": odd length 3, one trailing NUL pad; length 8.
         expected.extend_from_slice(&[0x00, 0x08, 0x02, 0x06, b'L', b'I', b'B', 0x00]);
-        // UNITS: real64(1e-3) user units per DBU, then real64(1e-6) metres
-        // per micron (see the real64 vector test for the arithmetic).
+        // UNITS: real64(1e-3) user units per DBU, then real64(1e-9)
+        // metres per DBU (see the real64 vector test for the arithmetic;
+        // field order KLayout/Sky130-evidenced).
         expected.extend_from_slice(&[0x00, 0x14, 0x03, 0x05]);
         expected.extend_from_slice(&[0x3E, 0x41, 0x89, 0x37, 0x4B, 0xC6, 0xA7, 0xF0]);
-        expected.extend_from_slice(&[0x3C, 0x10, 0xC6, 0xF7, 0xA0, 0xB5, 0xED, 0x8D]);
+        expected.extend_from_slice(&[0x39, 0x44, 0xB8, 0x2F, 0xA0, 0x9B, 0x5A, 0x54]);
         // BGNSTR: 12 zeroed int16 timestamps again.
         expected.extend_from_slice(&[0x00, 0x1C, 0x05, 0x02]);
         expected.extend_from_slice(&[0u8; 24]);
@@ -1632,7 +1640,8 @@ mod tests {
             write_gds_with_units(&layout, GDS_DEFAULT_USER_UNIT_METERS).unwrap()
         );
         // With a 1-metre user unit: first real64 is user units per DBU
-        // (1e-9 / 1.0 = 1e-9), second is metres per user unit (1.0).
+        // (1e-9 / 1.0 = 1e-9), second is metres per DBU (1e-9) --
+        // independent of the user-unit choice.
         let bytes = write_gds_with_units(&layout, 1.0).unwrap();
         let records = gds::parse(&bytes).unwrap();
         let units = records
@@ -1643,7 +1652,7 @@ mod tests {
             units.payload,
             [
                 0x39, 0x44, 0xB8, 0x2F, 0xA0, 0x9B, 0x5A, 0x54, // real64(1e-9)
-                0x41, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // real64(1.0)
+                0x39, 0x44, 0xB8, 0x2F, 0xA0, 0x9B, 0x5A, 0x54, // real64(1e-9)
             ]
         );
         assert_eq!(read_gds(&bytes).unwrap(), layout);
