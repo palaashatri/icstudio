@@ -13376,8 +13376,9 @@ impl Marquee {
     }
 }
 
-/// An in-progress Move-mode drag of one schematic instance, in scene
-/// coordinates.
+/// An in-progress Move-mode drag of one schematic instance (or,
+/// when the grabbed instance is part of a multi-selection, every
+/// selected instance), in scene coordinates.
 ///
 /// gpui-kit 0.12 has no canvas drag gesture with cancellation: its
 /// `on_drag`/`on_drag_move` API carries drag-and-drop payloads between
@@ -13388,8 +13389,16 @@ impl Marquee {
 /// to the store until the pointer is released.
 #[derive(Debug, Clone, PartialEq)]
 struct DragMove {
-    /// Instance being dragged.
+    /// Instance being dragged (the grab target).
     name: String,
+    /// Every instance moving with this drag, as (name, canvas
+    /// origin at grab time), in selection order. Exactly one
+    /// entry for a single-instance drag (the legacy shape).
+    instances: Vec<(String, ScenePoint)>,
+    /// Current snapped preview origin per dragged instance, in
+    /// the same order as `instances` (each snapped to the
+    /// [`SCHEMATIC_GRID`] like the single-instance preview).
+    previews: Vec<(String, ScenePoint)>,
     /// Pointer scene position minus the instance origin, at grab time.
     grab_offset: (f32, f32),
     /// Instance canvas origin when the drag started.
@@ -16321,6 +16330,13 @@ pub struct Workbench {
     /// Pin whose synthesised click event must be ignored because a
     /// press-drag-release wire gesture already consumed it.
     suppress_next_pin_click: Option<(String, usize)>,
+    /// Instance whose synthesised click event must be ignored
+    /// because a moved multi-instance drag already consumed it:
+    /// the click that follows a drag release would otherwise
+    /// collapse the preserved multi-selection to the grab target
+    /// (the pin-click precedent above). Cleared on consumption
+    /// and at the next `begin_drag_move`.
+    suppress_next_instance_click: Option<String>,
     /// Inline label editor opened on empty canvas, if any.
     label_edit: Option<LabelEdit>,
     /// Text field backing the inline label editor, created on first render.
@@ -17219,6 +17235,7 @@ impl Workbench {
             pending_via_drag: None,
             routed_bend_drag: None,
             suppress_next_pin_click: None,
+            suppress_next_instance_click: None,
             label_edit: None,
             label_input: None,
             help_open: false,
@@ -32741,26 +32758,52 @@ impl Workbench {
         SchematicScene::layout_with_bound_symbols(schematic, placements, &bound)
     }
 
-    /// [`Workbench::scene_for`] with one instance's drag-preview origin
-    /// (see `SchematicScene::layout_with_preview`).
+    /// [`Workbench::scene_for`] with drag-preview origins (see
+    /// `SchematicScene::layout_with_preview`). Empty is the plain
+    /// committed scene; one preview takes the legacy single-
+    /// instance path byte-identically. Several previews (a
+    /// multi-selection drag) cannot ride the single-preview
+    /// builder, so they are staged as IR positions on a preview
+    /// copy of the schematic and laid out through
+    /// [`Workbench::scene_for`] -- IR positions outrank the
+    /// sidecar exactly as the single preview outranks IR, bound
+    /// symbols included -- without committing anything.
     #[inline(never)]
     fn scene_for_preview(
         &self,
         schematic: &Schematic,
         placements: &BTreeMap<String, ScenePoint>,
-        preview: Option<(&str, ScenePoint)>,
+        previews: &[(String, ScenePoint)],
     ) -> SchematicScene {
-        if self.stored_symbols.is_empty() {
-            return SchematicScene::layout_with_preview(schematic, placements, preview);
+        match previews {
+            [] => self.scene_for(schematic, placements),
+            [(name, preview)] => {
+                let preview = Some((name.as_str(), *preview));
+                if self.stored_symbols.is_empty() {
+                    return SchematicScene::layout_with_preview(schematic, placements, preview);
+                }
+                let controls = self
+                    .schematic
+                    .as_ref()
+                    .map(|canvas| canvas.simulation_controls)
+                    .unwrap_or_default();
+                let package = session_structural_device_package(controls, schematic.name());
+                let bound = bound_stored_symbols(schematic, &self.stored_symbols, package.as_ref());
+                SchematicScene::layout_with_preview_bound(schematic, placements, preview, &bound)
+            }
+            _ => {
+                let mut preview_schematic = schematic.clone();
+                for (name, preview) in previews {
+                    let staged = preview_schematic
+                        .clone()
+                        .with_position(name.clone(), canvas_position_to_ir(*preview));
+                    if let Ok(staged) = staged {
+                        preview_schematic = staged;
+                    }
+                }
+                self.scene_for(&preview_schematic, placements)
+            }
         }
-        let controls = self
-            .schematic
-            .as_ref()
-            .map(|canvas| canvas.simulation_controls)
-            .unwrap_or_default();
-        let package = session_structural_device_package(controls, schematic.name());
-        let bound = bound_stored_symbols(schematic, &self.stored_symbols, package.as_ref());
-        SchematicScene::layout_with_preview_bound(schematic, placements, preview, &bound)
     }
 
     /// Repaints the schematic scene from the committed schematic and
@@ -32788,22 +32831,56 @@ impl Workbench {
     }
 
     /// Starts a Move-mode drag of `name` at a window position.
+    ///
+    /// When `name` is part of the current multi-selection, every
+    /// selected instance that still resolves in the scene drags
+    /// together and the selection is preserved; otherwise the
+    /// selection collapses to `name` exactly as before.
     fn begin_drag_move(&mut self, name: &str, position: gpui_kit::Point<gpui_kit::Pixels>) {
         let scene = self.canvas_to_scene(position);
-        let Some(origin) = self
-            .schematic
-            .as_ref()
-            .and_then(|canvas| canvas.scene.instance(name))
-            .map(|instance| {
-                let rect = instance.rect();
-                ScenePoint::new(rect.x, rect.y)
-            })
-        else {
+        let origin_of = |workbench: &Workbench, instance: &str| {
+            workbench
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.scene.instance(instance))
+                .map(|found| {
+                    let rect = found.rect();
+                    ScenePoint::new(rect.x, rect.y)
+                })
+        };
+        let Some(origin) = origin_of(self, name) else {
             return;
         };
-        self.select_instance(name, false);
+        self.suppress_next_instance_click = None;
+        let selected = self.selected_instance_names();
+        let mut instances: Vec<(String, ScenePoint)> = Vec::new();
+        if selected.len() > 1 && selected.iter().any(|entry| entry == name) {
+            for entry in &selected {
+                if let Some(entry_origin) = origin_of(self, entry) {
+                    instances.push((entry.clone(), entry_origin));
+                }
+            }
+        }
+        if instances.len() > 1 {
+            // Multi-selection drag: keep the set (and probe the
+            // grab target) without collapsing it -- the
+            // `select_instance` clearing minus `select_only`.
+            self.last_error = None;
+            if let Some(canvas) = self.schematic.as_mut() {
+                canvas.selected_label = None;
+                canvas.selected_pins.clear();
+                canvas.clear_wire_selection();
+            }
+            self.probe_schematic_instance(name);
+        } else {
+            instances = vec![(name.to_string(), origin)];
+            self.select_instance(name, false);
+        }
+        let previews = instances.clone();
         self.drag_move = Some(DragMove {
             name: name.to_string(),
+            instances,
+            previews,
             grab_offset: (scene.0 - origin.x, scene.1 - origin.y),
             original: origin,
             preview: origin,
@@ -32837,17 +32914,38 @@ impl Workbench {
             ir_position_to_canvas((ir_x.max(0), ir_y.max(0))).x,
             ir_position_to_canvas((ir_x.max(0), ir_y.max(0))).y,
         );
-        if preview == drag.preview {
+        // Every dragged instance previews at its own origin plus
+        // the pointer delta, snapped/clamped exactly like the
+        // grab target (instances without IR positions snap from
+        // their grid origin, the multi-nudge precedent in
+        // `move_selected_instance`).
+        let mut previews: Vec<(String, ScenePoint)> = Vec::with_capacity(drag.instances.len());
+        for (entry, entry_origin) in &drag.instances {
+            if entry == &drag.name {
+                previews.push((entry.clone(), preview));
+            } else {
+                let entry_candidate = ScenePoint::new(entry_origin.x + dx, entry_origin.y + dy);
+                let (entry_ir_x, entry_ir_y) = canvas_position_to_ir(entry_candidate);
+                previews.push((
+                    entry.clone(),
+                    ScenePoint::new(
+                        ir_position_to_canvas((entry_ir_x.max(0), entry_ir_y.max(0))).x,
+                        ir_position_to_canvas((entry_ir_x.max(0), entry_ir_y.max(0))).y,
+                    ),
+                ));
+            }
+        }
+        if preview == drag.preview && previews == drag.previews {
             return;
         }
         drag.preview = preview;
-        let name = drag.name.clone();
+        drag.previews = previews.clone();
         let placements = self
             .schematic
             .as_ref()
             .map(|canvas| canvas.placements.clone())
             .unwrap_or_default();
-        let scene = self.scene_for_preview(&source, &placements, Some((&name, preview)));
+        let scene = self.scene_for_preview(&source, &placements, &previews);
         if let Some(canvas) = self.schematic.as_mut() {
             canvas.scene = scene;
         }
@@ -32857,7 +32955,9 @@ impl Workbench {
     ///
     /// A drag that never moved past the jitter threshold commits nothing
     /// (the click that follows still selects). A moved drag commits
-    /// exactly one `set_position` patch through the revision-checked
+    /// exactly one patch (one `set_position` op per moved instance,
+    /// so a multi-selection drag is one revision/one undo) through
+    /// the revision-checked
     /// store for a store-backed schematic, or one placement-sidecar
     /// write for an ephemeral schematic (the same paths as the arrow
     /// nudge in [`move_selected_instance`](Workbench::move_selected_instance)).
@@ -32877,35 +32977,59 @@ impl Workbench {
             .schematic
             .as_ref()
             .is_some_and(|canvas| canvas.session.is_some());
+        if drag.previews.len() > 1 {
+            // The click following this release must not collapse
+            // the preserved multi-selection (see the field docs).
+            self.suppress_next_instance_click = Some(drag.name.clone());
+        }
         if from_store {
-            let target = canvas_position_to_ir(drag.preview);
-            let current = self
-                .schematic_source()
-                .and_then(|source| source.position(&drag.name))
-                .unwrap_or_else(|| canvas_position_to_ir(drag.original));
-            if target == current
-                && self
-                    .schematic_source()
-                    .and_then(|source| source.position(&drag.name))
-                    .is_some()
-            {
+            let source = self.schematic_source();
+            let mut operations: Vec<PatchOp> = Vec::new();
+            let mut moved_names: Vec<String> = Vec::new();
+            for (entry, entry_preview) in &drag.previews {
+                let entry_original = drag
+                    .instances
+                    .iter()
+                    .find(|(instance, _)| instance == entry)
+                    .map(|(_, origin)| *origin)
+                    .unwrap_or(drag.original);
+                let target = canvas_position_to_ir(*entry_preview);
+                let current = source
+                    .as_ref()
+                    .and_then(|source| source.position(entry))
+                    .unwrap_or_else(|| canvas_position_to_ir(entry_original));
+                if target == current
+                    && source
+                        .as_ref()
+                        .and_then(|source| source.position(entry))
+                        .is_some()
+                {
+                    continue;
+                }
+                match PatchOp::set_position(entry, target) {
+                    Ok(operation) => {
+                        operations.push(operation);
+                        moved_names.push(entry.clone());
+                    }
+                    Err(error) => {
+                        self.last_error = Some(error.to_string());
+                        self.rebuild_schematic_scene();
+                        return;
+                    }
+                }
+            }
+            if operations.is_empty() {
                 self.rebuild_schematic_scene();
                 return;
             }
-            match PatchOp::set_position(&drag.name, target) {
-                Ok(operation) => {
-                    if self.apply_patch(vec![operation]).is_ok()
-                        && let Some(canvas) = self.schematic.as_mut()
-                    {
-                        canvas.placements.remove(&drag.name);
-                    } else {
-                        self.rebuild_schematic_scene();
-                    }
+            if self.apply_patch(operations).is_ok()
+                && let Some(canvas) = self.schematic.as_mut()
+            {
+                for entry in &moved_names {
+                    canvas.placements.remove(entry);
                 }
-                Err(error) => {
-                    self.last_error = Some(error.to_string());
-                    self.rebuild_schematic_scene();
-                }
+            } else {
+                self.rebuild_schematic_scene();
             }
             return;
         }
@@ -32920,7 +33044,9 @@ impl Workbench {
             .as_ref()
             .map(|canvas| canvas.placements.clone())
             .unwrap_or_default();
-        placements.insert(drag.name.clone(), drag.preview);
+        for (entry, entry_preview) in &drag.previews {
+            placements.insert(entry.clone(), *entry_preview);
+        }
         let scene = self.scene_for(&source, &placements);
         {
             let Some(canvas) = self.schematic.as_mut() else {
@@ -32940,7 +33066,10 @@ impl Workbench {
 
     /// Cancels a Move-mode drag, repainting the committed position.
     fn cancel_drag_move(&mut self) {
-        if self.drag_move.take().is_some() {
+        if let Some(drag) = self.drag_move.take() {
+            if drag.moved && drag.previews.len() > 1 {
+                self.suppress_next_instance_click = Some(drag.name.clone());
+            }
             self.rebuild_schematic_scene();
         }
     }
@@ -58708,6 +58837,32 @@ fn instance_box(
                 .as_ref()
                 .map(|canvas| canvas.mode)
                 .unwrap_or(CanvasMode::Select);
+            // A moved multi-instance drag already consumed this
+            // click on release: keep the preserved multi-selection
+            // instead of collapsing it by re-selecting here.
+            if mode == CanvasMode::Move
+                && this.suppress_next_instance_click.as_deref() == Some(click_name.as_str())
+            {
+                this.suppress_next_instance_click = None;
+                cx.notify();
+                return;
+            }
+            // Same preservation when the click is delivered while
+            // the multi-drag is still active (the headless harness
+            // synthesises it on press, before the release): the
+            // grab target's click must not collapse the set the
+            // active drag captured at `begin_drag_move`. A plain
+            // click still collapses after release, when no drag
+            // is active and no suppression was armed (`!moved`).
+            if mode == CanvasMode::Move
+                && this
+                    .drag_move
+                    .as_ref()
+                    .is_some_and(|drag| drag.instances.len() > 1 && drag.name == click_name)
+            {
+                cx.notify();
+                return;
+            }
             // Double-clicking a subcircuit instance in Select mode opens
             // its master schematic in place; Esc or Up ascends again. A
             // missing master or a primitive instance records the error
@@ -59373,25 +59528,81 @@ fn adaptive_and_structural_row(
 /// `#[inline(never)]`, outside `inspector` (and outside
 /// `simulation_section` itself), per the frame-size discipline
 /// (see [`adaptive_and_structural_row`]).
+/// One labelled text field for the Simulation section's
+/// experiment rows, identical to [`text_field`] except the field
+/// may shrink below its min-content width (`min_w(0)`): at the
+/// 288 px inspector the experiment rows' fields-plus-buttons
+/// min-content widths sum past the inner width, and without
+/// shrink the overflowing field/button runs past the panel edge
+/// (measured in the headless harness at a 1400 px window,
+/// inspector 1112..1400: the first row's corners-values field sat
+/// at 1398..1482, the supply row's device-pack field at
+/// 1362..1428, the corners Save button's right edge at 1419, the
+/// MC Save and Sensitivity buttons' at 1413, the yield Persist
+/// chip's at 1422). Shrinking the fields (never the buttons)
+/// keeps every control inside the panel at the same row height,
+/// so no fold-sensitive test above/below these rows moves; a
+/// field whose label is wider than its shrunk width clips its
+/// label text at the field bounds, but the input and its label
+/// element/aria label are unchanged and in view. Rows that fit
+/// are unaffected (grow distributes the spare width as before).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline
+/// (see [`adaptive_and_structural_row`]).
+#[inline(never)]
+fn experiment_text_field(
+    id: &'static str,
+    label: &'static str,
+    state: &Entity<InputState>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_grow(1.0)
+        .min_w(gpui_kit::px(space.zero))
+        .gap(gpui_kit::px(space.hairline))
+        .child(
+            // One line, clipped: a shrunk field would otherwise
+            // wrap its label to two lines (measured: params label
+            // 20 px -> 40 px tall, +137 px across the section),
+            // growing every row below the fold-sensitive tests.
+            div()
+                .h(gpui_kit::px(metrics.row_height_compact))
+                .overflow_hidden()
+                .child(
+                    Label::new(label)
+                        .id(format!("{id}-label"))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.muted)),
+                ),
+        )
+        .child(
+            div()
+                .h(gpui_kit::px(metrics.field_height))
+                .child(Input::new(state).id(id).aria_label(label)),
+        )
+}
+
 #[inline(never)]
 fn supply_and_structural_fields_row(form: &SchematicForm) -> impl IntoElement {
     field_row([
-        text_field(
+        experiment_text_field(
             "inspector-simulate-corners-supply-source-input",
             "supply source",
             &form.corners_supply_source,
         ),
-        text_field(
+        experiment_text_field(
             "inspector-simulate-corners-supply-volts-input",
             "supply volts",
             &form.corners_supply_volts,
         ),
-        text_field(
+        experiment_text_field(
             "inspector-simulate-pdk-registry-input",
             "pdk registry",
             &form.structural_registry,
         ),
-        text_field(
+        experiment_text_field(
             "inspector-simulate-device-pack-input",
             "device pack",
             &form.structural_pack,
@@ -60811,22 +61022,22 @@ fn simulation_section(
             // documented in full on
             // `parse_simulate_corners_supply`.
             simulation = simulation.child(field_row([
-                text_field(
+                experiment_text_field(
                     "inspector-simulate-experiment-name-input",
                     "experiment name",
                     &form.experiment_name,
                 ),
-                text_field(
+                experiment_text_field(
                     "inspector-simulate-params-input",
                     "name=value;\u{2026} run-only",
                     &form.simulate_params,
                 ),
-                text_field(
+                experiment_text_field(
                     "inspector-simulate-temperature-input",
                     "temp \u{00b0}C",
                     &form.simulate_temperature,
                 ),
-                text_field(
+                experiment_text_field(
                     "inspector-simulate-corners-values-input",
                     "corners values",
                     &form.corners_values,
@@ -61035,12 +61246,12 @@ fn simulation_section(
                     .flex_row()
                     .items_end()
                     .gap(gpui_kit::px(space.sm))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-corners-param-input",
                         "corners param",
                         &form.corners_param,
                     ))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-corners-measure-input",
                         "measure node",
                         &form.corners_measure,
@@ -61227,17 +61438,17 @@ fn simulation_section(
                     .flex_row()
                     .items_end()
                     .gap(gpui_kit::px(space.sm))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-mc-seed-input",
                         "mc seed",
                         &form.monte_carlo_seed,
                     ))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-mc-samples-input",
                         "mc samples",
                         &form.monte_carlo_samples,
                     ))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-mc-variations-input",
                         "mc variations",
                         &form.monte_carlo_variations,
@@ -61313,12 +61524,12 @@ fn simulation_section(
                     .flex_row()
                     .items_end()
                     .gap(gpui_kit::px(space.sm))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-opt-params-input",
                         "opt params",
                         &form.optimize_params,
                     ))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-opt-target-input",
                         "opt target",
                         &form.optimize_target,
@@ -61407,12 +61618,12 @@ fn simulation_section(
                     .flex_row()
                     .items_end()
                     .gap(gpui_kit::px(space.sm))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-opt-maxiter-input",
                         "max iterations",
                         &form.optimize_max_iterations,
                     ))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-opt-tolerance-input",
                         "tolerance",
                         &form.optimize_tolerance,
@@ -61424,12 +61635,12 @@ fn simulation_section(
                     .flex_row()
                     .items_end()
                     .gap(gpui_kit::px(space.sm))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-sensitivity-params-input",
                         "sensitivity params",
                         &form.sensitivity_params,
                     ))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-sensitivity-step-input",
                         "step scale",
                         &form.sensitivity_step_scale,
@@ -61565,7 +61776,7 @@ fn simulation_section(
                     .flex_row()
                     .items_end()
                     .gap(gpui_kit::px(space.sm))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-yield-spec-input",
                         "yield spec LOW:HIGH",
                         &form.yield_spec,
@@ -61648,17 +61859,17 @@ fn simulation_section(
                     .flex_row()
                     .items_end()
                     .gap(gpui_kit::px(space.sm))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-check-min-yield-input",
                         "min-yield",
                         &form.check_min_yield,
                     ))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-check-mean-range-input",
                         "mean-range",
                         &form.check_mean_range,
                     ))
-                    .child(text_field(
+                    .child(experiment_text_field(
                         "inspector-simulate-check-max-objective-input",
                         "max-objective",
                         &form.check_max_objective,
@@ -100445,6 +100656,150 @@ mod tests {
         (root, window, content)
     }
 
+    /// Asserts every Simulation-section experiment control is
+    /// `visible()` with its whole bounds inside the inspector
+    /// panel (flush at the window's right edge, measured width
+    /// [`metrics::inspector_width`] = 288 px at both window widths
+    /// the callers use). Before the shrink fix the headless probe at
+    /// a 1400 px window (inspector 1112..1400) measured:
+    /// corners-values field 1398..1482, corners Save right 1419,
+    /// device-pack right 1428, MC Save right 1413, Sensitivity
+    /// button right 1413, yield Persist right 1422 -- past the
+    /// panel edge while `visible()` alone still reported true for
+    /// the sliver inside the window, hence the containment check
+    /// on top of `visible()`.
+    fn assert_experiment_controls_fit_inspector(window: &mut Window) {
+        assert_eq!(
+            metrics.inspector_width, 288.0,
+            "measured inspector width in this harness"
+        );
+        let inspector_right = window.bounds().size.width;
+        let inspector_left = inspector_right - px(metrics.inspector_width);
+        for id in [
+            "inspector-simulate-experiment-name-input",
+            "inspector-simulate-experiment-name-input-label",
+            "inspector-simulate-params-input",
+            "inspector-simulate-temperature-input",
+            "inspector-simulate-corners-values-input",
+            "inspector-simulate-corners-values-input-label",
+            "inspector-simulate-corners-param-input",
+            "inspector-simulate-corners-param-input-label",
+            "inspector-simulate-corners-measure-input",
+            "inspector-simulate-corners-button",
+            "inspector-simulate-corners-save-button",
+            "inspector-simulate-corners-supply-source-input",
+            "inspector-simulate-corners-supply-volts-input",
+            "inspector-simulate-pdk-registry-input",
+            "inspector-simulate-device-pack-input",
+            "inspector-simulate-mc-seed-input",
+            "inspector-simulate-mc-samples-input",
+            "inspector-simulate-mc-variations-input",
+            "inspector-simulate-mc-button",
+            "inspector-simulate-mc-save-button",
+            "inspector-simulate-opt-params-input",
+            "inspector-simulate-opt-target-input",
+            "inspector-simulate-opt-button",
+            "inspector-simulate-opt-save-button",
+            "inspector-simulate-sensitivity-params-input",
+            "inspector-simulate-sensitivity-step-input",
+            "inspector-simulate-sensitivity-button",
+            "inspector-simulate-sensitivity-save-button",
+            "inspector-simulate-yield-spec-input",
+            "inspector-simulate-yield-button",
+            "inspector-simulate-yield-save-button",
+            "inspector-simulate-check-min-yield-input",
+            "inspector-simulate-check-mean-range-input",
+            "inspector-simulate-check-max-objective-input",
+            "inspector-simulate-check-button",
+            "inspector-simulate-opt-maxiter-input",
+            "inspector-simulate-opt-tolerance-input",
+            "inspector-simulate-yield-persist-toggle",
+            "inspector-simulate-solver-dense",
+            "inspector-simulate-solver-sparse",
+            "inspector-simulate-solver-sparselu",
+            "inspector-simulate-package-level1",
+            "inspector-simulate-package-bsim4",
+            "inspector-simulate-adaptive-toggle",
+            "inspector-simulate-device-package-sky130",
+            "inspector-simulate-device-package-gf180",
+        ] {
+            let el = window
+                .try_find(id)
+                .unwrap_or_else(|| panic!("{id} missing"));
+            assert!(el.visible(), "{id} not visible: {:?}", el.bounds());
+            let b = el.bounds();
+            assert!(
+                b.origin.x >= inspector_left && b.origin.x + b.size.width <= inspector_right,
+                "{id} bounds {b:?} overflow inspector \
+                 [{inspector_left:?}..{inspector_right:?}]"
+            );
+        }
+    }
+
+    /// Temp project holding the parameterized divider, opened with
+    /// its session form in a 1536 px-wide tall window (the wide
+    /// window of the live audit; the inspector itself stays the
+    /// measured 288 px panel at the right edge), for the wide
+    /// experiment-rows fit test.
+    fn wide_corners_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1536.0), px(1800.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| workbench),
+            )
+            .expect("open wide test window")
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
+    #[gpui_kit::test]
+    fn experiment_controls_fit_inspector_at_288px(cx: &mut TestAppContext) {
+        let (_root, window, _content) = corners_workbench(cx, "experiment-fit-288");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_experiment_controls_fit_inspector(window);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn experiment_controls_fit_inspector_at_wide_width(cx: &mut TestAppContext) {
+        let (_root, window, _content) = wide_corners_workbench(cx, "experiment-fit-wide");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_experiment_controls_fit_inspector(window);
+        })
+        .unwrap();
+    }
+
     /// The shared simulate temperature field state of the open
     /// session form.
     fn simulate_temperature_state(
@@ -134461,6 +134816,162 @@ END LIBRARY
         // No commit happened: the store is untouched at revision 1.
         let stored = stored(root.path(), 1);
         assert_eq!(stored.position("M1"), None);
+    }
+
+    /// Multi-drag gate: with R1+R2 selected, dragging R1 previews
+    /// both moving together, commits both in ONE revision (one
+    /// `set_position` op each, same IR delta), keeps the
+    /// multi-selection, and one undo restores both.
+    #[gpui_kit::test]
+    fn multi_drag_moves_both_selected_instances_in_one_revision(cx: &mut TestAppContext) {
+        let (root, window) = schematic_tall_window(cx, select_wire_fixture());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("schematic-instance-R1", cx);
+            window.click_with_modifiers(
+                "schematic-instance-R2",
+                gpui_kit::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(
+                window.find("inspector-multi-selection").value(),
+                Some("2 instances selected")
+            );
+
+            window.click("mode-move", cx);
+            let before_r1 = window.find("schematic-instance-R1").bounds();
+            let before_r2 = window.find("schematic-instance-R2").bounds();
+            let before_r3 = window.find("schematic-instance-R3").bounds();
+            let from = before_r1.center();
+            let to = point(from.x + px(200.0), from.y);
+            mouse_down_at(window, cx, from, 1);
+            mouse_move_at(window, cx, to, true);
+            let during_r1 = window.find("schematic-instance-R1").bounds();
+            let during_r2 = window.find("schematic-instance-R2").bounds();
+            assert_eq!(
+                during_r2.origin.x - before_r2.origin.x,
+                during_r1.origin.x - before_r1.origin.x,
+                "both selected instances preview the same delta: \
+                 {before_r1:?}->{during_r1:?}, {before_r2:?}->{during_r2:?}"
+            );
+            assert!(during_r1.origin.x > before_r1.origin.x);
+            assert_eq!(during_r1.origin.y, before_r1.origin.y);
+            assert_eq!(during_r2.origin.y, before_r2.origin.y);
+            assert_eq!(
+                window.find("schematic-instance-R3").bounds().origin,
+                before_r3.origin,
+                "unselected instance does not preview-move"
+            );
+
+            mouse_up_at(window, cx, to);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2"),
+                "multi-drag is exactly one revision"
+            );
+            // The preserved selection survives the release click.
+            assert_eq!(window.find("schematic-instance-R1").selected(), Some(true));
+            assert_eq!(window.find("schematic-instance-R2").selected(), Some(true));
+
+            // Both moved by the same IR delta in that one revision.
+            let dragged = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+            assert_eq!(dragged.revision(), 2);
+            let (r1, r2) = (
+                dragged.position("R1").expect("dragged R1"),
+                dragged.position("R2").expect("dragged R2"),
+            );
+            assert_eq!(r2.0 - r1.0, 400, "same IR delta: R1 {r1:?}, R2 {r2:?}");
+            assert_eq!((r1.1, r2.1), (0, 0));
+            assert!(r1.0 > 0, "dragged right: R1 {r1:?}");
+            assert_eq!(dragged.position("R3"), Some((800, 0)));
+
+            // One undo restores both instances (one patch).
+            window.click("toolbar-undo", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("schematic-instance-R1").bounds().origin,
+                before_r1.origin
+            );
+            assert_eq!(
+                window.find("schematic-instance-R2").bounds().origin,
+                before_r2.origin
+            );
+        })
+        .unwrap();
+
+        let reopen = |revision: u64| {
+            let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+            assert_eq!(stored.revision(), revision, "durable revision");
+            stored
+        };
+        let undone = reopen(3);
+        assert_eq!(undone.position("R1"), Some((0, 0)), "one undo restores R1");
+        assert_eq!(
+            undone.position("R2"),
+            Some((400, 0)),
+            "one undo restores R2"
+        );
+        assert_eq!(undone.position("R3"), Some((800, 0)));
+    }
+
+    /// Multi-drag collapse gate: dragging an instance that is NOT
+    /// in the multi-selection collapses the selection to it (the
+    /// legacy single-drag behaviour) and moves only it.
+    #[gpui_kit::test]
+    fn drag_unselected_instance_collapses_multi_selection(cx: &mut TestAppContext) {
+        let (root, window) = schematic_tall_window(cx, select_wire_fixture());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("schematic-instance-R1", cx);
+            window.click_with_modifiers(
+                "schematic-instance-R2",
+                gpui_kit::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(
+                window.find("inspector-multi-selection").value(),
+                Some("2 instances selected")
+            );
+
+            window.click("mode-move", cx);
+            let before_r3 = window.find("schematic-instance-R3").bounds();
+            let from = before_r3.center();
+            let to = point(from.x + px(200.0), from.y);
+            window.drag(from, to, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            assert_eq!(window.find("schematic-instance-R3").selected(), Some(true));
+            assert_eq!(window.find("schematic-instance-R1").selected(), Some(false));
+            assert_eq!(window.find("schematic-instance-R2").selected(), Some(false));
+            assert!(window.find("schematic-instance-R3").bounds().origin.x > before_r3.origin.x);
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+        assert_eq!(stored.revision(), 2, "single drag is one revision");
+        assert_eq!(stored.position("R1"), Some((0, 0)), "unselected R1 stays");
+        assert_eq!(stored.position("R2"), Some((400, 0)), "unselected R2 stays");
+        let moved_r3 = stored.position("R3").expect("dragged R3 position");
+        assert!(moved_r3.0 > 800, "R3 moved right: {moved_r3:?}");
+        assert_eq!(moved_r3.0 % SCHEMATIC_GRID, 0, "{moved_r3:?}");
+        assert_eq!(moved_r3.1, 0, "{moved_r3:?}");
     }
 
     #[gpui_kit::test]
