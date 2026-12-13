@@ -61,11 +61,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -2168,7 +2168,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -2593,6 +2593,39 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
 /// see [`append_pss_to_history_descriptor`]); the printed output
 /// gains no PXF member.
+/// Alternatively, the PNoise trio `--pnoise-period S
+/// --pnoise-harmonics N --pnoise-freq HZ` (all three required
+/// together, mutually exclusive with every prior mode including
+/// PXF) measures the output-referred periodic noise density
+/// `sqrt(PSD)` in V/sqrt(Hz) -- the square root of the stored
+/// one-sided periodic output PSD in V^2/Hz (full mode) -- at the
+/// measure node at `pnoiseFreq`, read via
+/// [`icstudio_spice::pnoise_node_density`] from a
+/// single-frequency PNoise run (`start_frequency ==
+/// stop_frequency == pnoiseFreq`, one point, `output_node` set
+/// to the measure node) about the HB trajectory: experiments
+/// are HB-trajectory only (a PSS-trajectory PNoise experiment
+/// is deferred, documented here and in [`optional_pss`]).
+/// At parse time the period/freq must be finite and strictly
+/// positive, the harmonics are in `1..=10`, and the output
+/// frequency must not cross DC at a sideband -- the store
+/// validator's PNoise bounds (its pure-value/DC-crossing
+/// mirrors), before any run. The core-only graded work cap
+/// (and the shared HB block cap) is NOT pre-checked here:
+/// enforced by the core PNoise validation at run time (it needs
+/// the circuit unknown count) and surfaces by name through this
+/// arm's usual per-evaluation failure routing verbatim,
+/// exactly as a PNoise extraction failure does, with nothing
+/// persisted for a failed evaluation. A requested temperature
+/// needs no PNoise-specific threading: the HB trajectory and
+/// the thermal `4 k T` terms honour it exactly as every other
+/// analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
+/// positions; see [`append_pss_to_history_descriptor`]); the
+/// printed output gains no PNoise member.
 ///
 /// `--persist` stores each successfully measured corner through that same
 /// netlist entry point with `persist=true` — the path `simulate --persist`
@@ -3232,8 +3265,19 @@ fn append_supply_to_history_descriptor(
 /// precedent, order and duplicates preserved through resolution),
 /// and the log-spaced input-frequency sweep start/stop/points the
 /// measure reads the FIRST probe's `k = 0` magnitude at the FIRST
-/// input frequency (the start) from.
-/// The pairs/quad/flags/sextet are mutually exclusive (see
+/// input frequency (the start) from. The PNoise fields are the
+/// periodic-noise trio (`--pnoise-period S --pnoise-harmonics N
+/// --pnoise-freq HZ`): period/harmonics and the single requested
+/// output frequency in hertz the measure reads the periodic noise
+/// density at. The measure value is the documented invented
+/// PNoise definition: the output-referred periodic noise density
+/// `sqrt(PSD)` in V/sqrt(Hz) at the measure node at `pnoiseFreq`,
+/// from a single-frequency PNoise run (`start_frequency ==
+/// stop_frequency == freq`, one point, `output_node` set to the
+/// measure node) about the HB trajectory -- experiments are
+/// HB-trajectory only (a PSS-trajectory PNoise experiment is
+/// deferred, exactly as for PAC/PXF).
+/// The pairs/quad/flags/sextet/trio are mutually exclusive (see
 /// [`optional_pss`]); absent all is the legacy operating point.
 ///
 /// The enum keeps its historical `ExperimentPssMeasure` name even
@@ -3289,6 +3333,11 @@ enum ExperimentPssMeasure {
         start: f64,
         stop: f64,
         points: usize,
+    },
+    Pnoise {
+        period: f64,
+        harmonics: usize,
+        freq: f64,
     },
 }
 
@@ -3711,6 +3760,81 @@ enum ExperimentPssMeasure {
 ///     validation left to the core): they surface by name at run
 ///     time through each arm's usual per-evaluation failure
 ///     routing, with nothing persisted for a failed evaluation,
+///     documented on every arm.
+/// 22. Mutual exclusion, prior measure modes versus PNoise: any
+///     `--pnoise-period`, `--pnoise-harmonics`, or `--pnoise-freq`
+///     flag present (peeked, not yet consumed) together with a
+///     valid driven pair is the named usage error `{command}
+///     --pss-period/--pnoise-period are mutually exclusive;
+///     --pss-period/--pss-time-step and
+///     --pnoise-period/--pnoise-harmonics/--pnoise-freq must not be
+///     given together`, together with a valid autonomous pair the
+///     autonomous analog (`{command}
+///     --pss-auto-period/--pnoise-period are mutually exclusive;
+///     ...`), together with a valid HB pair the HB analog
+///     (`{command} --hb-period/--pnoise-period are mutually
+///     exclusive; ...`), together with a valid DC quad the DC
+///     analog (`{command} --dc-source/--pnoise-period are mutually
+///     exclusive; ...`), together with a valid Tran pair the Tran
+///     analog (`{command} --tran-stop/--pnoise-period are mutually
+///     exclusive; ...`), together with a valid AC flag the AC
+///     analog (`{command} --ac-freq/--pnoise-period are mutually
+///     exclusive; ...`), together with a valid Noise flag the
+///     Noise analog (`{command} --noise-freq/--pnoise-period are
+///     mutually exclusive; ...`), together with a valid PAC
+///     quintet the PAC analog (`{command}
+///     --pac-period/--pnoise-period are mutually exclusive;
+///     --pac-period/--pac-harmonics/--pac-start-frequency/--pac-stop-frequency/--pac-points/--pac-input-source
+///     and --pnoise-period/--pnoise-harmonics/--pnoise-freq must
+///     not be given together`), and together with a valid PXF
+///     sextet the PXF analog (`{command}
+///     --pxf-period/--pnoise-period are mutually exclusive;
+///     --pxf-period/--pxf-harmonics/--pxf-input-source/--pxf-start-frequency/--pxf-stop-frequency/--pxf-points
+///     and --pnoise-period/--pnoise-harmonics/--pnoise-freq must
+///     not be given together`) -- the driven wording checked
+///     first, then the autonomous, then the HB, then the DC, then
+///     the Tran, then the AC, then the Noise, then the PAC, then
+///     the PXF, mirroring the store validator
+///     (`experiment_validate_optional_pnoise_keys` in
+///     icstudio-project). Any prior-mode presence reaching this
+///     step has already survived steps 1-21, so this exclusion
+///     wins over the PNoise grouping, values, and missing values,
+///     and loses to every prior pairing/value/steps/grouping/
+///     step-count/frequency/progression/DC-crossing error above
+///     (a driven-invalid invocation beats it exactly as it beats
+///     the step-2 exclusion).
+/// 23. PNoise grouping: the three required flags all-or-none, by
+///     flag presence peeked without consuming any PNoise flag
+///     (the DC step-7 / PAC step-17 / PXF step-20 peek precedent)
+///     -- exactly some but not all three present is the named
+///     grouping error naming the first present flag and the first
+///     missing flag in `--pnoise-period`, `--pnoise-harmonics`,
+///     `--pnoise-freq` order (`{command} --pnoise-period requires
+///     --pnoise-harmonics; --pnoise-period, --pnoise-harmonics and
+///     --pnoise-freq must be given together`, or the generalized
+///     form), before any PNoise value (or missing value) is
+///     inspected.
+/// 24. PNoise values, consumed in the validator order -- period
+///     through [`required_positive_number`] (finite, strictly
+///     positive seconds), harmonics through the shared
+///     [`required_harmonics`] helper (`1..=10`), freq through
+///     `required_positive_number` (finite, strictly positive
+///     hertz) -- then the DC-crossing rejection, likewise mirrored
+///     from the landed validator because it is a pure function of
+///     the parsed period/harmonics/freq (the single output
+///     frequency reconstructed exactly as the core
+///     `ac_frequencies` builds a one-point sweep, refused when it
+///     lands on `f + k*f0 = 0`, `|k| <= H`, within relative
+///     tolerance `1e-9` -- see [`pnoise_dc_crossing`]). There is
+///     no progression bound for a single frequency. The remaining
+///     core-only constraint -- the graded work cap
+///     (`points * block^3`, here one point, needing the circuit
+///     unknown count) and the shared HB block cap -- is NOT
+///     pre-checked here, following the PXF stage's philosophy
+///     exactly (pure values mirrored at parse, circuit-dependent
+///     validation left to the core): it surfaces by name at run
+///     time through each arm's usual per-evaluation failure
+///     routing, with nothing persisted for a failed evaluation,
 ///     documented on every arm. All named usage errors above are
 ///     reported before any schematic load or run.
 ///
@@ -3751,8 +3875,13 @@ enum ExperimentPssMeasure {
 /// then-start-then-stop-then-points order: the step-19 mutual
 /// exclusion and the step-20 grouping (both peeked) beat every
 /// PXF missing value, and each PXF flag's missing value beats the
-/// later PXF flags' value checks. Every rejection is reported
-/// before any schematic load or simulation.
+/// later PXF flags' value checks. The PNoise flags are consumed
+/// only in step 24, in period-then-harmonics-then-freq order: the
+/// step-22 mutual exclusion and the step-23 grouping (both
+/// peeked) beat every PNoise missing value, and each PNoise
+/// flag's missing value beats the later PNoise flags' value
+/// checks. Every rejection is reported before any schematic
+/// load or simulation.
 ///
 /// Parsing order on every arm (documented here because it decides which
 /// usage error wins when several flags are wrong at once): the pairs
@@ -3770,8 +3899,8 @@ enum ExperimentPssMeasure {
 /// (temperature, model package, supply, device-package pair, driven
 /// PSS pair, autonomous PSS pair, HB pair, DC quad, Tran pair, AC
 /// flag, Noise flag, PAC quintet plus optional input source, PXF
-/// sextet, then `persist`) differ.
-/// This parse now matches the canonical PSS/HB/DC/Tran/AC/Noise/PAC/PXF internal
+/// sextet, PNoise trio, then `persist`) differ.
+/// This parse now matches the canonical PSS/HB/DC/Tran/AC/Noise/PAC/PXF/PNoise internal
 /// order;
 /// moving pack resolution is deliberately not attempted here, and
 /// measure parsing stays where it is in every arm.
@@ -4524,6 +4653,135 @@ fn optional_pss(
              must be given together"
         )));
     };
+    // Step 22: mutual exclusion, prior measure modes versus
+    // PNoise, by flag presence (peeked, not yet consumed). Any
+    // driven, autonomous, HB, DC, Tran, AC, Noise, PAC, or PXF
+    // presence still standing here is valid (steps 1-21 returned
+    // on every unpaired, invalid, bad-ratio, partially-present,
+    // out-of-range, bad-frequency, bad-progression, or
+    // DC-crossing invocation, and the earlier exclusions already
+    // fired on their mixes), so this wins over the PNoise
+    // grouping, values, and missing values. The driven wording
+    // is checked first, then the autonomous, then the HB, then
+    // the DC, then the Tran, then the AC, then the Noise, then
+    // the PAC, then the PXF, mirroring the store validator
+    // (`experiment_validate_optional_pnoise_keys`).
+    let pnoise_flags = ["--pnoise-period", "--pnoise-harmonics", "--pnoise-freq"];
+    let pnoise_present_flags: Vec<bool> = pnoise_flags
+        .iter()
+        .map(|flag| args.iter().any(|arg| arg == flag))
+        .collect();
+    if pnoise_present_flags.iter().any(|present| *present) {
+        const PNOISE_LIST: &str = "--pnoise-period/--pnoise-harmonics/--pnoise-freq";
+        if driven.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-period/--pnoise-period are mutually exclusive; \
+                 --pss-period/--pss-time-step and {PNOISE_LIST} \
+                 must not be given together"
+            )));
+        }
+        if autonomous.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-auto-period/--pnoise-period are mutually exclusive; \
+                 --pss-auto-period/--pss-auto-time-step and {PNOISE_LIST} \
+                 must not be given together"
+            )));
+        }
+        if hb.is_some() {
+            return Err(usage(format!(
+                "{command} --hb-period/--pnoise-period are mutually exclusive; \
+                 --hb-period/--hb-harmonics and {PNOISE_LIST} \
+                 must not be given together"
+            )));
+        }
+        if dc.is_some() {
+            return Err(usage(format!(
+                "{command} --dc-source/--pnoise-period are mutually exclusive; \
+                 --dc-source/--dc-start/--dc-stop/--dc-step and {PNOISE_LIST} \
+                 must not be given together"
+            )));
+        }
+        if tran.is_some() {
+            return Err(usage(format!(
+                "{command} --tran-stop/--pnoise-period are mutually exclusive; \
+                 --tran-stop/--tran-step and {PNOISE_LIST} \
+                 must not be given together"
+            )));
+        }
+        if ac.is_some() {
+            return Err(usage(format!(
+                "{command} --ac-freq/--pnoise-period are mutually exclusive; \
+                 --ac-freq and {PNOISE_LIST} \
+                 must not be given together"
+            )));
+        }
+        if noise.is_some() {
+            return Err(usage(format!(
+                "{command} --noise-freq/--pnoise-period are mutually exclusive; \
+                 --noise-freq and {PNOISE_LIST} \
+                 must not be given together"
+            )));
+        }
+        if pac.is_some() {
+            return Err(usage(format!(
+                "{command} --pac-period/--pnoise-period are mutually exclusive; \
+                 --pac-period/--pac-harmonics/--pac-start-frequency/\
+                 --pac-stop-frequency/--pac-points/--pac-input-source \
+                 and {PNOISE_LIST} must not be given together"
+            )));
+        }
+        if pxf.is_some() {
+            return Err(usage(format!(
+                "{command} --pxf-period/--pnoise-period are mutually exclusive; \
+                 --pxf-period/--pxf-harmonics/--pxf-input-source/\
+                 --pxf-start-frequency/--pxf-stop-frequency/--pxf-points \
+                 and {PNOISE_LIST} must not be given together"
+            )));
+        }
+    }
+    // Step 23: PNoise grouping, the three required flags
+    // all-or-none by peeked presence (the step-7 DC / step-17 PAC
+    // / step-20 PXF peek precedent), before any PNoise value (or
+    // missing value) is inspected.
+    let pnoise = if pnoise_present_flags.iter().all(|present| !*present) {
+        None
+    } else if pnoise_present_flags.iter().all(|present| *present) {
+        // Step 24: PNoise values in validator order, then the
+        // mirrored DC-crossing rejection, each echoing the parsed
+        // inputs. The circuit-dependent work cap is not
+        // pre-checked here (see the fn docs).
+        let period = required_positive_number(args, "--pnoise-period")?;
+        let harmonics = required_harmonics(args, "--pnoise-harmonics")?;
+        let freq = required_positive_number(args, "--pnoise-freq")?;
+        if let Some((k, f0)) = pnoise_dc_crossing(period, harmonics, freq) {
+            return Err(usage(format!(
+                "{command} --pnoise-freq must not cross DC at a sideband, \
+                 found --pnoise-period '{period}' and --pnoise-freq \
+                 '{freq}': output frequency {freq:e} Hz crosses DC at \
+                 sideband k = {k} (f_in + k*f0 = 0 within relative \
+                 tolerance 1e-9, f0 = {f0:e} Hz, harmonics = {harmonics})"
+            )));
+        }
+        Some(ExperimentPssMeasure::Pnoise {
+            period,
+            harmonics,
+            freq,
+        })
+    } else {
+        let first_present = pnoise_flags[pnoise_present_flags
+            .iter()
+            .position(|present| *present)
+            .expect("some PNoise flag present")];
+        let first_missing = pnoise_flags[pnoise_present_flags
+            .iter()
+            .position(|present| !*present)
+            .expect("some PNoise flag missing")];
+        return Err(usage(format!(
+            "{command} {first_present} requires {first_missing}; \
+             --pnoise-period, --pnoise-harmonics and --pnoise-freq \
+             must be given together"
+        )));
+    };
     Ok(driven
         .or(autonomous)
         .or(hb)
@@ -4532,7 +4790,8 @@ fn optional_pss(
         .or(ac)
         .or(noise)
         .or(pac)
-        .or(pxf))
+        .or(pxf)
+        .or(pnoise))
 }
 
 /// The number of points the core DC sweep
@@ -4641,6 +4900,23 @@ fn pxf_dc_crossing(
     None
 }
 
+/// The DC-crossing sideband of a single PNoise output frequency, if
+/// any: `(k, f0)` for the first `k` ascending from `-H` landing on
+/// `f + k*f0 = 0` within the core's relative tolerance `1e-9` of
+/// the larger compared frequency -- the landed validator's
+/// mirrored rejection exactly
+/// (`experiment_validate_optional_pnoise_keys` in icstudio-project;
+/// `PnoiseOptions` validation in icstudio-spice enforces the same
+/// rule at run time). The single frequency is reconstructed
+/// exactly as the core `ac_frequencies` builds a one-point sweep
+/// (via [`pxf_dc_crossing`] with `start == stop == freq`,
+/// `points == 1`, so the check and tolerance are never a second
+/// copy). Callers have already established the
+/// period/harmonics/freq bounds.
+fn pnoise_dc_crossing(period: f64, harmonics: usize, freq: f64) -> Option<(i64, f64)> {
+    pxf_dc_crossing(period, harmonics, freq, freq, 1).map(|(_, k, f0)| (k, f0))
+}
+
 /// The spice analysis every measure (and `--persist` re-run) of an
 /// `experiment` arm runs under: the supplied driven PSS when the
 /// `--pss-period`/`--pss-time-step` pair is present
@@ -4688,14 +4964,22 @@ fn pxf_dc_crossing(
 /// input sources exactly as given in argv order -- each resolved
 /// to its bound element name per evaluation by
 /// [`bound_experiment_dc_analysis`], the DC/PAC precedent, order
-/// and duplicates preserved through resolution), else
+/// and duplicates preserved through resolution), a
+/// periodic-noise run when the PNoise trio is present
+/// ([`Analysis::Pnoise`](icstudio_spice::Analysis::Pnoise) built
+/// as `start_frequency == stop_frequency == freq` with
+/// `points == 1`, `output_node` set to the caller's `measure`
+/// node -- the noise-experiments precedent, since only the
+/// measure node's density is defined -- and
+/// `trajectory_steps == 0` for the HB trajectory, the documented
+/// experiments bound), else
 /// the legacy operating point. Threaded identically into the first
 /// measure run and any persisted re-run, so a persisted driven
 /// run's manifest analysis is `pss`, a persisted autonomous run's
 /// is `pss-auto`, an HB run's is `hb`, a DC run's is `dc`, a
 /// Tran run's is `tran`, an AC run's is `ac`, a Noise run's
-/// is `noise`, a PAC run's is `pac`, and a PXF run's is `pxf`, and
-/// each run id folds its pair's/quad's/flag's/quintet's/sextet's line. The experiment arms
+/// is `noise`, a PAC run's is `pac`, a PXF run's is `pxf`, and a PNoise run's is `pnoise`, and
+/// each run id folds its pair's/quad's/flag's/quintet's/sextet's/trio's line. The experiment arms
 /// pass `adaptive=false` explicitly at every netlist entry point,
 /// so this Tran analysis always runs its fixed-step transient:
 /// there is no experiment adaptive flag and no
@@ -4763,7 +5047,27 @@ fn pxf_dc_crossing(
 /// mirroring the landed validator; the HB trajectory and PXF
 /// linearization solve at a requested temperature exactly as
 /// every other analysis does, so the existing temperature
-/// threading applies unchanged).
+/// threading applies unchanged); PNoise takes the supplied
+/// period/harmonics/freq as the single-point sweep above with the
+/// measure node as its output node (core PNoise rejections -- a
+/// non-finite or non-positive period/frequency, an unknown output
+/// node, the sine-only LO rule on the HB trajectory, the graded
+/// work cap and the shared HB block cap -- apply unchanged behind
+/// the parse-time pure-value/DC-crossing mirrors in
+/// [`optional_pss`]; the work cap needs the circuit unknown
+/// count, so it is a core-only constraint enforced by the core
+/// at run time, not pre-checked by this surface, and surfaces by
+/// name at run through each arm's usual failure routing exactly
+/// like an extraction failure, with nothing persisted for a
+/// failed evaluation; the HB trajectory it linearizes about and
+/// the thermal noise terms honour a requested temperature
+/// exactly as every other analysis does, so the existing
+/// temperature threading applies unchanged: the density is
+/// temperature-dependent through both the trajectory/operating
+/// point and the `4 k T` noise terms; experiments are
+/// HB-trajectory only -- no PSS-trajectory PNoise experiment
+/// flag exists on any arm (documented deferred, exactly as for
+/// PAC/PXF)).
 fn experiment_measure_analysis(
     pss: Option<ExperimentPssMeasure>,
     measure: &str,
@@ -4849,6 +5153,24 @@ fn experiment_measure_analysis(
             // flags on any experiment arm (documented deferred).
             trajectory_steps: 0,
         },
+        Some(ExperimentPssMeasure::Pnoise {
+            period,
+            harmonics,
+            freq,
+        }) => icstudio_spice::Analysis::Pnoise {
+            period,
+            harmonics,
+            // The noise-experiments precedent: the measure node is
+            // the run's output node (the only node a PNoise summary
+            // carries a density for).
+            output_node: measure.to_string(),
+            start_frequency: freq,
+            stop_frequency: freq,
+            points: 1,
+            // Experiments are HB-trajectory only: no trajectory
+            // flags on any experiment arm (documented deferred).
+            trajectory_steps: 0,
+        },
         None => icstudio_spice::Analysis::Op,
     }
 }
@@ -4912,13 +5234,24 @@ fn experiment_measure_analysis(
 /// multi-point `k = 0` preview by the landed contract and the
 /// first sample, the helper's `first`, is defined at every point
 /// count, which is exactly the sweep
-/// [`experiment_measure_analysis`] builds).
+/// [`experiment_measure_analysis`] builds); under PNoise, the
+/// output-referred periodic noise density at the single requested
+/// frequency, in V/sqrt(Hz) (the square root of the stored
+/// one-sided periodic output PSD in V^2/Hz, full mode), through
+/// [`icstudio_spice::pnoise_node_density`] -- the documented
+/// invented PNoise measure definition (density at the requested
+/// frequency about the HB trajectory, never an interpolation
+/// between swept frequencies and never a fallback to another
+/// analysis; the helper's single-point bound accepts exactly the
+/// one-point sweep [`experiment_measure_analysis`] builds with
+/// the measure node as the run's output node, and a multi-point
+/// trace is a named error there).
 /// Each helper's named failures (no sweep traces of that analysis,
 /// an absent/empty trace, a non-finite endpoint) propagate as this
 /// measure's error string. Callers route that error exactly as they
 /// routed the operating-point extraction failure before (per-corner,
 /// per-sample, `failedMeasures`, objective, or the whole-command
-/// sensitivity failure), so PSS/HB/DC/Tran/AC/Noise/PAC/PXF change the measured
+/// sensitivity failure), so PSS/HB/DC/Tran/AC/Noise/PAC/PXF/PNoise change the measured
 /// value, never the failure shape.
 fn experiment_measure_voltage(
     run_summary: &icstudio_spice::SimulationSummary,
@@ -4955,6 +5288,10 @@ fn experiment_measure_voltage(
             return icstudio_spice::pxf_first_k0_node_magnitude(run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
+        Some(ExperimentPssMeasure::Pnoise { .. }) => {
+            return icstudio_spice::pnoise_node_density(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         Some(_) => {
             return icstudio_spice::pss_endpoint_node_voltage(run_summary, measure)
                 .map_err(|error| error.message().to_string());
@@ -4985,7 +5322,7 @@ fn experiment_measure_voltage(
     }
 }
 
-/// Appends the PSS/HB/DC/Tran/AC/Noise/PAC/PXF extension to an experiment history descriptor:
+/// Appends the PSS/HB/DC/Tran/AC/Noise/PAC/PXF/PNoise extension to an experiment history descriptor:
 /// byte-for-byte the incoming descriptor when no measure pair was
 /// given, so existing history hashes keep their continuity. When the
 /// driven pair was present the descriptor gains
@@ -5037,12 +5374,19 @@ fn experiment_measure_voltage(
 /// array -- keyed on sextet presence, after the PAC quintet's
 /// position; this spelling mirrors the landed MCP fragment
 /// (`with_optional_pss_descriptor` in icstudio-mcp): validator key
-/// order, typed names verbatim like the DC source).
+/// order, typed names verbatim like the DC source). When the
+/// PNoise trio was present it gains
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// appended LAST in the same position (period/freq at their
+/// shared [`json_number`] spellings, harmonics as a plain
+/// integer -- keyed on trio presence, after the PXF sextet's
+/// position), so absent PNoise is byte-identical to the legacy
+/// descriptor and every prior hash keeps its continuity.
 /// The
 /// structural `devicePackage` selection is validation-only and never
 /// appears in a descriptor, so a measure pair/quad/flag/sextet is the last
 /// member whenever present; the printed output gains no
-/// PSS/HB/DC/Tran/AC/Noise/PAC/PXF member.
+/// PSS/HB/DC/Tran/AC/Noise/PAC/PXF/PNoise member.
 fn append_pss_to_history_descriptor(
     descriptor: String,
     pss: Option<ExperimentPssMeasure>,
@@ -5150,6 +5494,15 @@ fn append_pss_to_history_descriptor(
                 json_number(stop)
             )
         }
+        ExperimentPssMeasure::Pnoise {
+            period,
+            harmonics,
+            freq,
+        } => format!(
+            "{base},\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\"pnoiseFreq\":{}}}",
+            json_number(period),
+            json_number(freq)
+        ),
     }
 }
 
@@ -5287,7 +5640,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -5673,6 +6026,39 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
 /// see [`append_pss_to_history_descriptor`]); the printed output
 /// gains no PXF member.
+/// Alternatively, the PNoise trio `--pnoise-period S
+/// --pnoise-harmonics N --pnoise-freq HZ` (all three required
+/// together, mutually exclusive with every prior mode including
+/// PXF) measures the output-referred periodic noise density
+/// `sqrt(PSD)` in V/sqrt(Hz) -- the square root of the stored
+/// one-sided periodic output PSD in V^2/Hz (full mode) -- at the
+/// measure node at `pnoiseFreq`, read via
+/// [`icstudio_spice::pnoise_node_density`] from a
+/// single-frequency PNoise run (`start_frequency ==
+/// stop_frequency == pnoiseFreq`, one point, `output_node` set
+/// to the measure node) about the HB trajectory: experiments
+/// are HB-trajectory only (a PSS-trajectory PNoise experiment
+/// is deferred, documented here and in [`optional_pss`]).
+/// At parse time the period/freq must be finite and strictly
+/// positive, the harmonics are in `1..=10`, and the output
+/// frequency must not cross DC at a sideband -- the store
+/// validator's PNoise bounds (its pure-value/DC-crossing
+/// mirrors), before any run. The core-only graded work cap
+/// (and the shared HB block cap) is NOT pre-checked here:
+/// enforced by the core PNoise validation at run time (it needs
+/// the circuit unknown count) and surfaces by name through this
+/// arm's usual per-evaluation failure routing verbatim,
+/// exactly as a PNoise extraction failure does, with nothing
+/// persisted for a failed evaluation. A requested temperature
+/// needs no PNoise-specific threading: the HB trajectory and
+/// the thermal `4 k T` terms honour it exactly as every other
+/// analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
+/// positions; see [`append_pss_to_history_descriptor`]); the
+/// printed output gains no PNoise member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured sample
@@ -6243,7 +6629,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -6637,6 +7023,39 @@ fn experiment_montecarlo_json(
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
 /// see [`append_pss_to_history_descriptor`]); the printed output
 /// gains no PXF member.
+/// Alternatively, the PNoise trio `--pnoise-period S
+/// --pnoise-harmonics N --pnoise-freq HZ` (all three required
+/// together, mutually exclusive with every prior mode including
+/// PXF) measures the output-referred periodic noise density
+/// `sqrt(PSD)` in V/sqrt(Hz) -- the square root of the stored
+/// one-sided periodic output PSD in V^2/Hz (full mode) -- at the
+/// measure node at `pnoiseFreq`, read via
+/// [`icstudio_spice::pnoise_node_density`] from a
+/// single-frequency PNoise run (`start_frequency ==
+/// stop_frequency == pnoiseFreq`, one point, `output_node` set
+/// to the measure node) about the HB trajectory: experiments
+/// are HB-trajectory only (a PSS-trajectory PNoise experiment
+/// is deferred, documented here and in [`optional_pss`]).
+/// At parse time the period/freq must be finite and strictly
+/// positive, the harmonics are in `1..=10`, and the output
+/// frequency must not cross DC at a sideband -- the store
+/// validator's PNoise bounds (its pure-value/DC-crossing
+/// mirrors), before any run. The core-only graded work cap
+/// (and the shared HB block cap) is NOT pre-checked here:
+/// enforced by the core PNoise validation at run time (it needs
+/// the circuit unknown count) and surfaces by name through this
+/// arm's usual per-evaluation failure routing verbatim,
+/// exactly as a PNoise extraction failure does, with nothing
+/// persisted for a failed evaluation. A requested temperature
+/// needs no PNoise-specific threading: the HB trajectory and
+/// the thermal `4 k T` terms honour it exactly as every other
+/// analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
+/// positions; see [`append_pss_to_history_descriptor`]); the
+/// printed output gains no PNoise member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured
@@ -7196,7 +7615,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -7593,6 +8012,39 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
 /// see [`append_pss_to_history_descriptor`]); the printed output
 /// gains no PXF member.
+/// Alternatively, the PNoise trio `--pnoise-period S
+/// --pnoise-harmonics N --pnoise-freq HZ` (all three required
+/// together, mutually exclusive with every prior mode including
+/// PXF) measures the output-referred periodic noise density
+/// `sqrt(PSD)` in V/sqrt(Hz) -- the square root of the stored
+/// one-sided periodic output PSD in V^2/Hz (full mode) -- at the
+/// measure node at `pnoiseFreq`, read via
+/// [`icstudio_spice::pnoise_node_density`] from a
+/// single-frequency PNoise run (`start_frequency ==
+/// stop_frequency == pnoiseFreq`, one point, `output_node` set
+/// to the measure node) about the HB trajectory: experiments
+/// are HB-trajectory only (a PSS-trajectory PNoise experiment
+/// is deferred, documented here and in [`optional_pss`]).
+/// At parse time the period/freq must be finite and strictly
+/// positive, the harmonics are in `1..=10`, and the output
+/// frequency must not cross DC at a sideband -- the store
+/// validator's PNoise bounds (its pure-value/DC-crossing
+/// mirrors), before any run. The core-only graded work cap
+/// (and the shared HB block cap) is NOT pre-checked here:
+/// enforced by the core PNoise validation at run time (it needs
+/// the circuit unknown count) and surfaces by name through this
+/// arm's usual per-evaluation failure routing verbatim,
+/// exactly as a PNoise extraction failure does, with nothing
+/// persisted for a failed evaluation. A requested temperature
+/// needs no PNoise-specific threading: the HB trajectory and
+/// the thermal `4 k T` terms honour it exactly as every other
+/// analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
+/// positions; see [`append_pss_to_history_descriptor`]); the
+/// printed output gains no PNoise member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) never persists a minimization
@@ -8249,7 +8701,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -8650,6 +9102,39 @@ fn experiment_optimize_json(
 /// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC positions;
 /// see [`append_pss_to_history_descriptor`]); the printed output
 /// gains no PXF member.
+/// Alternatively, the PNoise trio `--pnoise-period S
+/// --pnoise-harmonics N --pnoise-freq HZ` (all three required
+/// together, mutually exclusive with every prior mode including
+/// PXF) measures the output-referred periodic noise density
+/// `sqrt(PSD)` in V/sqrt(Hz) -- the square root of the stored
+/// one-sided periodic output PSD in V^2/Hz (full mode) -- at the
+/// measure node at `pnoiseFreq`, read via
+/// [`icstudio_spice::pnoise_node_density`] from a
+/// single-frequency PNoise run (`start_frequency ==
+/// stop_frequency == pnoiseFreq`, one point, `output_node` set
+/// to the measure node) about the HB trajectory: experiments
+/// are HB-trajectory only (a PSS-trajectory PNoise experiment
+/// is deferred, documented here and in [`optional_pss`]).
+/// At parse time the period/freq must be finite and strictly
+/// positive, the harmonics are in `1..=10`, and the output
+/// frequency must not cross DC at a sideband -- the store
+/// validator's PNoise bounds (its pure-value/DC-crossing
+/// mirrors), before any run. The core-only graded work cap
+/// (and the shared HB block cap) is NOT pre-checked here:
+/// enforced by the core PNoise validation at run time (it needs
+/// the circuit unknown count) and surfaces by name through this
+/// arm's usual per-evaluation failure routing verbatim,
+/// exactly as a PNoise extraction failure does, with nothing
+/// persisted for a failed evaluation. A requested temperature
+/// needs no PNoise-specific threading: the HB trajectory and
+/// the thermal `4 k T` terms honour it exactly as every other
+/// analysis does. Absent is exactly the legacy
+/// operating-point behaviour byte-for-byte. Present, the
+/// descriptor gains trailing
+/// `,"pnoisePeriod":PERIOD,"pnoiseHarmonics":HARMONICS,"pnoiseFreq":FREQ`
+/// appended LAST (in the PSS/HB/DC/Tran/AC/Noise/PAC/PXF
+/// positions; see [`append_pss_to_history_descriptor`]); the
+/// printed output gains no PNoise member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) persists ONLY the nominal run:
@@ -9570,6 +10055,30 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// synthesized from them. The core-only graded TOTAL work cap is
 /// not mirrored at synthesis: it surfaces by name at run time
 /// through the arm's usual failure routing.
+/// A spec of any kind with the PNoise trio
+/// `"pnoisePeriod"`/`"pnoiseHarmonics"`/`"pnoiseFreq"` likewise
+/// synthesizes the three flags with the exact stored texts
+/// (canonical integer for harmonics) immediately after the PXF
+/// synthesis position and before `--persist` (see
+/// [`experiment_setup_pnoise_arg`] and
+/// [`experiment_setup_pss_args`]), so a saved run measures the
+/// periodic noise density at `pnoiseFreq` and hashes exactly as
+/// the direct arm at the same trio does; any PNoise key together
+/// with either PSS pair, the HB pair, the DC quad, the Tran
+/// pair, `acFreq`, `noiseFreq`, any PAC key, or any PXF key is
+/// refused by name at synthesis with the validator's
+/// mutual-exclusion wording (the driven wording first, then the
+/// autonomous analog, then the HB analog, then the DC analog,
+/// then the Tran analog, then the AC analog, then the Noise
+/// analog, then the PAC analog, then the PXF analog), a
+/// partially-present trio is refused by name at synthesis too,
+/// and the values -- positive period/freq, harmonics in
+/// `1..=10`, and no DC-crossing output frequency (the landed
+/// validator's pure-value mirror) -- are refused by name with
+/// the validator's wording before any flag is synthesized from
+/// them. The core-only graded work cap is not mirrored at
+/// synthesis: it surfaces by name at run time through the arm's
+/// usual failure routing.
 /// A spec of any kind with
 /// `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
@@ -10465,7 +10974,114 @@ fn experiment_setup_pxf_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPx
     )))
 }
 
-/// All stored PSS/HB/DC/Tran/AC/Noise/PAC/PXF measure selections of a saved experiment spec,
+/// The stored PNoise measure selection of a saved experiment
+/// spec, when present: the stored `pnoisePeriod` and `pnoiseFreq`
+/// number texts verbatim and the canonical `pnoiseHarmonics`
+/// integer text (so a saved run measures and hashes exactly as
+/// the direct `--pnoise-period`/`--pnoise-harmonics`/`--pnoise-freq`
+/// arm at the same trio does). All three keys absent is `None`
+/// (no flags synthesized). The three keys are required together:
+/// some but not all present is refused by name before any PNoise
+/// value is inspected, naming the first present key and the
+/// first missing key in `pnoisePeriod`, `pnoiseHarmonics`,
+/// `pnoiseFreq` order (`'<present>' requires '<missing>';
+/// pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given
+/// together`) -- the store validator's grouping wording; a
+/// present `null` counts as present for the grouping and is then
+/// wrong-typed. When all three are present, the values are
+/// refused in validator order with the validator's wording
+/// (`experiment_validate_optional_pnoise_keys` in
+/// icstudio-project): `pnoisePeriod` finite (`'pnoisePeriod'
+/// must be a finite number`) and positive (`'pnoisePeriod' must
+/// be positive, found '<text>'`); `pnoiseHarmonics` an unsigned
+/// integer (`'pnoiseHarmonics' must be an unsigned 64-bit
+/// integer`) in `1..=10` (`'pnoiseHarmonics' must be between 1
+/// and 10, found '<text>'`); `pnoiseFreq` finite and positive
+/// (`'pnoiseFreq' must be a finite number` / `'pnoiseFreq' must
+/// be positive, found '<text>'`); then the DC-crossing
+/// rejection, mirrored exactly because it is a pure function of
+/// the stored values (the single output frequency refused when
+/// it lands on `f + k*f0 = 0` within relative tolerance `1e-9`,
+/// through [`pnoise_dc_crossing`], with the validator's wording
+/// naming the stored texts and saying "output frequency"). The
+/// core-only graded work cap is not mirrored here: it needs the
+/// circuit unknown count and surfaces by name at run time (see
+/// [`optional_pss`]). The store validator applies the same named
+/// refusals at save and at open on every kind, so this is the
+/// same refusal if a spec ever reaches synthesis unvalidated;
+/// the CLI never drops any key.
+fn experiment_setup_pnoise_arg(
+    spec: &JsonValue,
+) -> Result<Option<ExperimentSetupPnoiseArg>, String> {
+    let keys = ["pnoisePeriod", "pnoiseHarmonics", "pnoiseFreq"];
+    let present: Vec<bool> = keys.iter().map(|key| spec.get(key).is_some()).collect();
+    if present.iter().all(|present| !*present) {
+        return Ok(None);
+    }
+    if present.iter().any(|present| !*present) {
+        let first_present = keys[present
+            .iter()
+            .position(|present| *present)
+            .expect("some PNoise key present")];
+        let first_missing = keys[present
+            .iter()
+            .position(|present| !*present)
+            .expect("some PNoise key missing")];
+        return Err(format!(
+            "'{first_present}' requires '{first_missing}'; pnoisePeriod, \
+             pnoiseHarmonics and pnoiseFreq must be given together"
+        ));
+    }
+    let period_text = experiment_number_value(
+        spec.get("pnoisePeriod").expect("checked present above"),
+        "pnoisePeriod",
+    )?;
+    let period = period_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !period.is_finite() || period <= 0.0 {
+        return Err(format!(
+            "'pnoisePeriod' must be positive, found '{period_text}'"
+        ));
+    }
+    let harmonics_value = experiment_integer_value(
+        spec.get("pnoiseHarmonics").expect("checked present above"),
+        "pnoiseHarmonics",
+    )?;
+    if !(1..=10).contains(&harmonics_value) {
+        let found = match spec.get("pnoiseHarmonics").expect("checked present above") {
+            JsonValue::Number(raw) => raw.as_str(),
+            _ => return Err("'pnoiseHarmonics' must be an unsigned 64-bit integer".to_string()),
+        };
+        return Err(format!(
+            "'pnoiseHarmonics' must be between 1 and 10, found '{found}'"
+        ));
+    }
+    let freq_text = experiment_number_value(
+        spec.get("pnoiseFreq").expect("checked present above"),
+        "pnoiseFreq",
+    )?;
+    let freq = freq_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !freq.is_finite() || freq <= 0.0 {
+        return Err(format!(
+            "'pnoiseFreq' must be positive, found '{freq_text}'"
+        ));
+    }
+    if let Some((k, f0)) = pnoise_dc_crossing(period, harmonics_value as usize, freq) {
+        return Err(format!(
+            "'pnoiseFreq' must not cross DC at a sideband, found \
+             pnoisePeriod '{period_text}' and pnoiseFreq '{freq_text}': \
+             output frequency {freq:e} Hz crosses DC at sideband \
+             k = {k} (f_in + k*f0 = 0 within relative tolerance 1e-9, \
+             f0 = {f0:e} Hz, harmonics = {harmonics_value})"
+        ));
+    }
+    Ok(Some((
+        period_text.to_string(),
+        harmonics_value.to_string(),
+        freq_text.to_string(),
+    )))
+}
+
+/// All stored PSS/HB/DC/Tran/AC/Noise/PAC/PXF/PNoise measure selections of a saved experiment spec,
 /// with their mutual exclusions, in the store validator's ordering:
 /// the driven pair is synthesized (pairing and values) first, then a
 /// valid driven pair together with any autonomous key is refused by
@@ -10510,13 +11126,21 @@ fn experiment_setup_pxf_arg(spec: &JsonValue) -> Result<Option<ExperimentSetupPx
 /// sextet is synthesized (grouping, values including the
 /// source-list blank/count/duplicate rules, progression, and the
 /// mirrored DC-crossing rejection; one `--pxf-input-source` flag
-/// per stored array element, in order). Absent every pair/quad/flag/sextet is
-/// `(None, None, None, None, None, None, None, None, None)` (no flags, the legacy
+/// per stored array element, in order), then any PNoise key
+/// together with any prior pair/quad/flag/quintet/sextet is
+/// refused by name with the validator's PNoise mutual-exclusion
+/// wording (the driven wording first, then the autonomous
+/// analog, then the HB analog, then the DC analog, then the
+/// Tran analog, then the AC analog, then the Noise analog, then
+/// the PAC analog, then the PXF analog), then the PNoise trio
+/// is synthesized (grouping, values including the mirrored
+/// DC-crossing rejection). Absent every pair/quad/flag/sextet/trio is
+/// `(None, None, None, None, None, None, None, None, None, None)` (no flags, the legacy
 /// operating-point measure). The store validator applies
 /// the same named refusals at save and at open on every kind, so
 /// this is the same refusal if a spec ever reaches synthesis
 /// unvalidated.
-/// The driven, autonomous, HB, DC, Tran, AC, Noise, PAC, and PXF stored selections
+/// The driven, autonomous, HB, DC, Tran, AC, Noise, PAC, PXF, and PNoise stored selections
 /// of a saved spec, in synthesis order (see
 /// [`experiment_setup_pss_args`]).
 type ExperimentSetupMeasurePair = (
@@ -10529,6 +11153,7 @@ type ExperimentSetupMeasurePair = (
     Option<String>,
     Option<ExperimentSetupPacArg>,
     Option<ExperimentSetupPxfArg>,
+    Option<ExperimentSetupPnoiseArg>,
 );
 
 /// The PAC synthesis selection of a saved spec, in synthesis
@@ -10542,6 +11167,11 @@ type ExperimentSetupPacArg = (String, String, Option<String>, String, String, St
 /// canonical harmonics text, the stored input-source texts in
 /// stored order, start/stop texts, canonical points text.
 type ExperimentSetupPxfArg = (String, String, Vec<String>, String, String, String);
+
+/// The PNoise synthesis selection of a saved spec, in synthesis
+/// order (see [`experiment_setup_pnoise_arg`]): period text,
+/// canonical harmonics text, freq text.
+type ExperimentSetupPnoiseArg = (String, String, String);
 
 fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasurePair, String> {
     let driven = experiment_setup_pss_arg(spec)?;
@@ -10797,7 +11427,72 @@ fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasureP
         }
     }
     let pxf = experiment_setup_pxf_arg(spec)?;
-    Ok((driven, autonomous, hb, dc, tran, ac, noise, pac, pxf))
+    if spec.get("pnoisePeriod").is_some()
+        || spec.get("pnoiseHarmonics").is_some()
+        || spec.get("pnoiseFreq").is_some()
+    {
+        const PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
+        if driven.is_some() {
+            return Err(format!(
+                "'pssPeriod'/'pnoisePeriod' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and {PNOISE_KEYS} must not be given together"
+            ));
+        }
+        if autonomous.is_some() {
+            return Err(format!(
+                "'pssAutoPeriod'/'pnoisePeriod' are mutually exclusive; \
+                 pssAutoPeriod/pssAutoTimeStep and {PNOISE_KEYS} must not be given together"
+            ));
+        }
+        if hb.is_some() {
+            return Err(format!(
+                "'hbPeriod'/'pnoisePeriod' are mutually exclusive; \
+                 hbPeriod/hbHarmonics and {PNOISE_KEYS} must not be given together"
+            ));
+        }
+        if dc.is_some() {
+            return Err(format!(
+                "'dcSource'/'pnoisePeriod' are mutually exclusive; \
+                 dcSource/dcStart/dcStop/dcStep and {PNOISE_KEYS} must not be given together"
+            ));
+        }
+        if tran.is_some() {
+            return Err(format!(
+                "'tranStop'/'pnoisePeriod' are mutually exclusive; \
+                 tranStop/tranStep and {PNOISE_KEYS} must not be given together"
+            ));
+        }
+        if ac.is_some() {
+            return Err(format!(
+                "'acFreq'/'pnoisePeriod' are mutually exclusive; \
+                 acFreq and {PNOISE_KEYS} must not be given together"
+            ));
+        }
+        if noise.is_some() {
+            return Err(format!(
+                "'noiseFreq'/'pnoisePeriod' are mutually exclusive; \
+                 noiseFreq and {PNOISE_KEYS} must not be given together"
+            ));
+        }
+        if pac.is_some() {
+            return Err(format!(
+                "'pacPeriod'/'pnoisePeriod' are mutually exclusive; \
+                 pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+                 pacPoints/pacInputSource and {PNOISE_KEYS} must not be given together"
+            ));
+        }
+        if pxf.is_some() {
+            return Err(format!(
+                "'pxfPeriod'/'pnoisePeriod' are mutually exclusive; \
+                 pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+                 pxfStopFrequency/pxfPoints and {PNOISE_KEYS} must not be given together"
+            ));
+        }
+    }
+    let pnoise = experiment_setup_pnoise_arg(spec)?;
+    Ok((
+        driven, autonomous, hb, dc, tran, ac, noise, pac, pxf, pnoise,
+    ))
 }
 
 fn experiment_setup_argv(
@@ -10903,6 +11598,7 @@ fn experiment_setup_argv(
                 pss_noise,
                 pss_pac,
                 pss_pxf,
+                pss_pnoise,
             ) = experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -10955,6 +11651,11 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
                 experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
                 experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
+            }
+            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq)) = pss_pnoise {
+                experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
+                experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
+                experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -11014,6 +11715,7 @@ fn experiment_setup_argv(
                 pss_noise,
                 pss_pac,
                 pss_pxf,
+                pss_pnoise,
             ) = experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -11066,6 +11768,11 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
                 experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
                 experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
+            }
+            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq)) = pss_pnoise {
+                experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
+                experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
+                experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -11173,6 +11880,7 @@ fn experiment_setup_argv(
                 pss_noise,
                 pss_pac,
                 pss_pxf,
+                pss_pnoise,
             ) = experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -11225,6 +11933,11 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
                 experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
                 experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
+            }
+            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq)) = pss_pnoise {
+                experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
+                experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
+                experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -11288,6 +12001,7 @@ fn experiment_setup_argv(
                 pss_noise,
                 pss_pac,
                 pss_pxf,
+                pss_pnoise,
             ) = experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -11340,6 +12054,11 @@ fn experiment_setup_argv(
                 experiment_push_arg(&mut argv, "--pxf-start-frequency", pxf_start);
                 experiment_push_arg(&mut argv, "--pxf-stop-frequency", pxf_stop);
                 experiment_push_arg(&mut argv, "--pxf-points", pxf_points);
+            }
+            if let Some((pnoise_period, pnoise_harmonics, pnoise_freq)) = pss_pnoise {
+                experiment_push_arg(&mut argv, "--pnoise-period", pnoise_period);
+                experiment_push_arg(&mut argv, "--pnoise-harmonics", pnoise_harmonics);
+                experiment_push_arg(&mut argv, "--pnoise-freq", pnoise_freq);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -12843,7 +13562,11 @@ fn resolve_supply_source(
 /// duplicate that only appears once spellings resolve to one
 /// bound name passes to the core, which refuses it by name at run
 /// time); the descriptor and stored `pxfInputSources` keep the
-/// caller's typed names exactly as given.
+/// caller's typed names exactly as given. A PNoise analysis
+/// needs no source resolution either: its only circuit name, the
+/// output node, is the measure node set verbatim at build time
+/// by [`experiment_measure_analysis`] (the Noise precedent), so
+/// it passes through unchanged like Noise.
 fn bound_experiment_dc_analysis(
     analysis: &icstudio_spice::Analysis,
     top_circuit: &icstudio_netlist::Circuit,
@@ -20390,11 +21113,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -22099,6 +22822,62 @@ mod tests {
             )
             .unwrap();
         SchematicStore::save(&directory, 0, &rc).expect("save schematic");
+        directory
+    }
+
+    /// A project root holding a stored resistor-divider schematic
+    /// (`rpnoise`) with the series resistor as a declared schematic
+    /// parameter (`rval` = 1k) into a fixed 1k load to ground,
+    /// driven by a 1 kHz sine LO source `V1` at `in` (offset 1 V,
+    /// amplitude 0.5 V, so the HB period is 1e-3 s), so the
+    /// experiment arms can sweep/vary/optimize/perturb it under a
+    /// PNoise measure. The resistors are LTI with constant thermal
+    /// intensities, so the periodic density at `out` is the closed
+    /// form in [`pnoise_density_analytic`]; the operating-point
+    /// value at `out` is the 1 V-offset divider voltage
+    /// `1000 / (rval + 1000)`, orders of magnitude larger.
+    fn pnoise_experiment_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-pnoise-experiment-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "pnoise-experiment-demo",
+            icstudio_project::ObjectId::new(0x9999_aaaa_bbbb_cccc, 0xdddd_eeee_ffff_0011),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let divider = Schematic::new("rpnoise")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "sine:1,0.5,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "1k").unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &divider).expect("save schematic");
         directory
     }
 
@@ -28337,6 +29116,56 @@ mod tests {
              \"pxfStartFrequency\":1200,\"pxfStopFrequency\":1800,\"pxfPoints\":2"
         )
     }
+
+    /// Periodic output noise density at `out` of the
+    /// [`pnoise_experiment_project`] fixture with series
+    /// resistance `r_ohms` into the fixed 1k load, in V/sqrt(Hz)
+    /// -- the unit [`icstudio_spice::pnoise_node_density`] returns
+    /// (the square root of the stored one-sided periodic output
+    /// PSD in V^2/Hz). Both resistors contribute thermal noise:
+    /// with the ideal LO source a small-signal short at `in`,
+    /// each resistor's series noise voltage (PSD `4 k T R`)
+    /// divides to `out`, so `S_out = 4 k T * Rth` with the
+    /// Thevenin resistance `Rth = r * 1000 / (r + 1000)` (the
+    /// parallel combination), and the density is
+    /// `sqrt(4 k T * Rth)` at the nominal 300.15 K the engine
+    /// uses absent a temperature. (For this LTI fixture the
+    /// intensities and `J` are constant, so the periodic density
+    /// coincides analytically with the OP thermal density at the
+    /// same bias -- the `simulate --analysis pnoise` RC precedent;
+    /// for a time-varying linearization the periodic density is
+    /// the distinct quantity this measure reports, and it differs
+    /// from the OP *voltage* value by orders of magnitude here.)
+    fn pnoise_density_analytic(r_ohms: f64) -> f64 {
+        noise_density_analytic(r_ohms)
+    }
+
+    /// d(periodic density)/dR of [`pnoise_density_analytic`] at
+    /// `r_ohms`: the same derivative as the OP-noise density's
+    /// ([`noise_density_gradient_analytic`]) -- positive: the
+    /// density rises with the series resistance (the parallel
+    /// Thevenin combination grows toward the fixed 1k load).
+    fn pnoise_density_gradient_analytic(r_ohms: f64) -> f64 {
+        noise_density_gradient_analytic(r_ohms)
+    }
+
+    /// The expected PNoise-extended history descriptor for a
+    /// descriptor and the PNoise fragment text (built the
+    /// documented way -- append last, after the PXF sextet's
+    /// position; the fragment carries its own leading comma),
+    /// rather than through the production helper.
+    fn extended_pnoise_descriptor(descriptor: &str, fragment: &str) -> String {
+        format!(
+            "{}{}}}",
+            descriptor.strip_suffix('}').expect("descriptor object"),
+            fragment
+        )
+    }
+
+    /// The PNoise fragment of the standard test trio (period
+    /// 1e-3, harmonics 2, freq 1200 Hz).
+    const PNOISE_FRAGMENT: &str =
+        ",\"pnoisePeriod\":0.001,\"pnoiseHarmonics\":2,\"pnoiseFreq\":1200";
 
     /// Output-referred noise density at `out` of the
     /// [`noise_experiment_project`] fixture with series resistance
@@ -44206,6 +45035,1067 @@ mod tests {
             ),
         ] {
             let error = experiment_setup_argv(&root, "corners-pxf-setup", &argv_spec("corners", &text))
+                .expect_err(&format!("{label} must be refused"));
+            let message = failure_text(error);
+            assert!(message.contains(&needle), "{label}: {message}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_pnoise_measures_periodic_density_not_operating_point_and_persists() {
+        let root = pnoise_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pnoise_flags = [
+            "--pnoise-period",
+            "1e-3",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+        ];
+
+        // OP measures the divider voltage at `out` (0.5 V at the
+        // 1k corner, the LO offset through the divider). A PNoise
+        // run measures the output-referred periodic noise density
+        // at `out` at 1200 Hz about the HB trajectory, in
+        // V/sqrt(Hz) -- the square root of the stored periodic
+        // output PSD -- which differs from the OP value by orders
+        // of magnitude. For this LTI fixture the periodic density
+        // coincides analytically with the OP thermal density at
+        // the same bias (`sqrt(4 k T Rth)`, constant intensities
+        // and `J`); both are asserted against that closed form,
+        // documenting the periodic-vs-OP comparison honestly
+        // instead of asserting a numeric difference the LTI
+        // fixture cannot produce.
+        let base = experiment_corners_args(&path, "rpnoise", "rval", "1k,2k,3k", "out");
+        let (status, op_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        for (actual, r_ohms) in corners_values(&op_out).iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = 1000.0 / (r_ohms + 1000.0);
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "OP corner rval={r_ohms}: {actual} vs divider {expected}"
+            );
+        }
+        let mut op_noise_args = base.clone();
+        op_noise_args.extend(["--noise-freq", "1200"]);
+        let (status, op_noise_out, err) = run_capture(&op_noise_args);
+        assert_eq!(status, 0, "{err}");
+        for (actual, r_ohms) in corners_values(&op_noise_out)
+            .iter()
+            .zip([1000.0, 2000.0, 3000.0])
+        {
+            let expected = pnoise_density_analytic(r_ohms);
+            assert!(
+                (actual - expected).abs() <= 0.01 * expected,
+                "OP-noise rval={r_ohms}: {actual} vs analytic {expected} (1% band)"
+            );
+        }
+        let mut pnoise_args = base.clone();
+        pnoise_args.extend(pnoise_flags.iter().copied());
+        let (status, pnoise_out, err) = run_capture(&pnoise_args);
+        assert_eq!(status, 0, "{err}");
+        let pnoise_parsed = summary(&pnoise_out);
+        assert_eq!(
+            pnoise_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pnoise_out}"
+        );
+        for key in ["pnoisePeriod", "pnoise_freq", "pnoiseFrequency"] {
+            assert!(
+                pnoise_parsed.get(key).is_none(),
+                "corners output gained '{key}': {pnoise_out}"
+            );
+        }
+        let pnoise_values = corners_values(&pnoise_out);
+        for (actual, r_ohms) in pnoise_values.iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = pnoise_density_analytic(r_ohms);
+            assert!(actual.is_finite(), "rval={r_ohms}: density {actual}");
+            assert!(
+                (actual - expected).abs() <= 0.01 * expected,
+                "rval={r_ohms}: periodic density {actual} vs analytic sqrt(4kT*Rth) {expected} (1% band)"
+            );
+            assert!(
+                *actual < 1e-7,
+                "periodic density {actual} must differ from the ~0.25-0.5 V OP values"
+            );
+        }
+
+        // Persisted PNoise corners store `pnoise` runs with distinct ids.
+        let mut persist_args = pnoise_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&persist_out), pnoise_values);
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{persist_out}");
+        let mut run_ids = Vec::new();
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rpnoise-pnoise-"), "{run_id}");
+            run_ids.push(run_id.to_string());
+        }
+        let distinct: std::collections::BTreeSet<&str> =
+            run_ids.iter().map(String::as_str).collect();
+        assert_eq!(distinct.len(), 3, "{run_ids:?}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_ids[0]))
+                .expect("persisted pnoise manifest");
+        assert_eq!(stored.manifest().analysis, "pnoise");
+
+        // An unknown measure node under PNoise fails per-corner:
+        // structured errors naming the node (the run's PNoise
+        // output node is the measure node).
+        let mut missing_args =
+            experiment_corners_args(&path, "rpnoise", "rval", "1k,2k,3k", "missing-node");
+        missing_args.extend(pnoise_flags.iter().copied());
+        let (status, missing_out, err) = run_capture(&missing_args);
+        assert_eq!(status, 0, "{err}");
+        let missing_parsed = summary(&missing_out);
+        assert_eq!(
+            missing_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(3),
+            "{missing_out}"
+        );
+        assert_eq!(
+            missing_parsed.get("summary"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        for corner in missing_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(error.contains("missing-node"), "{error}");
+        }
+
+        // History descriptors: OP is legacy byte-for-byte; the
+        // OP-noise run appends `noiseFreq`; every PNoise run
+        // (plain, persisted, all-failed) appends the trio last.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpnoise", "rval", &values, "out");
+        let noise_desc = extended_noise_descriptor(&legacy, "1200");
+        let pnoise_desc = extended_pnoise_descriptor(&legacy, PNOISE_FRAGMENT);
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), None),
+            legacy
+        );
+        assert_eq!(
+            append_pss_to_history_descriptor(
+                legacy.clone(),
+                Some(ExperimentPssMeasure::Pnoise {
+                    period: 1e-3,
+                    harmonics: 2,
+                    freq: 1200.0,
+                }),
+            ),
+            pnoise_desc
+        );
+        let missing_legacy =
+            experiment_history_corners_descriptor("rpnoise", "rval", &values, "missing-node");
+        let missing_pnoise_desc = extended_pnoise_descriptor(&missing_legacy, PNOISE_FRAGMENT);
+        assert_history_hashes(
+            &root,
+            &[
+                legacy,
+                noise_desc,
+                pnoise_desc.clone(),
+                pnoise_desc,
+                missing_pnoise_desc,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_and_yield_pnoise_measure_periodic_densities() {
+        let root = pnoise_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pnoise_flags = [
+            "--pnoise-period",
+            "1e-3",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+        ];
+
+        // Montecarlo: PNoise samples measure the analytic density
+        // at each draw instead of the OP divider voltage.
+        let mc_base = experiment_montecarlo_args(
+            &path,
+            "rpnoise",
+            "out",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+        );
+        let (status, op_out, err) = run_capture(&mc_base);
+        assert_eq!(status, 0, "{err}");
+        for sample in summary(&op_out)
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("OP samples array")
+        {
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("OP value");
+            assert!(
+                (0.25..=0.5).contains(&value),
+                "OP sample {value}, expected a divider voltage in [0.25, 0.5]"
+            );
+        }
+        let mut pnoise_args = mc_base.clone();
+        pnoise_args.extend(pnoise_flags.iter().copied());
+        let (status, pnoise_out, err) = run_capture(&pnoise_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&pnoise_out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{pnoise_out}"
+        );
+        for sample in parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("pnoise samples array")
+            .iter()
+        {
+            assert_eq!(
+                sample.get("error"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let drawn = sample
+                .get("parameters")
+                .and_then(|parameters| parameters.get("rval"))
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("pnoise value");
+            let expected = pnoise_density_analytic(drawn);
+            assert!(
+                (value - expected).abs() <= 0.01 * expected,
+                "drawn rval {drawn}: pnoise {value} vs analytic {expected} (1% band)"
+            );
+            assert!(
+                value < 1e-7,
+                "pnoise sample {value} must differ from the OP divider voltages"
+            );
+        }
+        let mc_legacy = experiment_history_montecarlo_descriptor(
+            "rpnoise",
+            "out",
+            42,
+            3,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+        );
+        let mc_pnoise_desc = extended_pnoise_descriptor(&mc_legacy, PNOISE_FRAGMENT);
+
+        // Yield: the spec brackets every analytic density for
+        // rval in [1000, 3000] with a 2% margin (the density is
+        // monotonic in rval, so the bracket is
+        // [density(1000), density(3000)] widened by 2%), while
+        // every OP divider voltage (0.25..0.5 V) sits orders of
+        // magnitude above it -- so PNoise passes every sample
+        // where OP passes none.
+        let spec_low = pnoise_density_analytic(1000.0) * 0.98;
+        let spec_high = pnoise_density_analytic(3000.0) * 1.02;
+        let spec_text = format!("{spec_low}:{spec_high}");
+        let direct = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 4,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        }
+        .samples();
+        for draw in &direct {
+            let density = pnoise_density_analytic(draw["rval"]);
+            assert!(
+                density > spec_low && density < spec_high,
+                "analytic density {density} at rval {} is within the spec margin",
+                draw["rval"]
+            );
+        }
+        let yield_base = experiment_yield_args(
+            &path,
+            "rpnoise",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            &spec_text,
+        );
+        let (status, op_out, err) = run_capture(&yield_base);
+        assert_eq!(status, 0, "{err}");
+        let op_parsed = summary(&op_out);
+        assert_eq!(
+            op_parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(0),
+            "{op_out}"
+        );
+        let mut yield_pnoise_args = yield_base.clone();
+        yield_pnoise_args.extend(pnoise_flags.iter().copied());
+        let (status, yield_out, err) = run_capture(&yield_pnoise_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&yield_out);
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(4),
+            "{yield_out}"
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{yield_out}"
+        );
+        let yield_fraction = parsed
+            .get("yield")
+            .and_then(|value| value.as_f64())
+            .expect("yield fraction");
+        assert!((yield_fraction - 1.0).abs() < 1e-12, "{yield_out}");
+
+        let yield_legacy = experiment_history_yield_descriptor(
+            "rpnoise",
+            "out",
+            42,
+            4,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+            spec_low,
+            spec_high,
+        );
+        let yield_pnoise_desc = extended_pnoise_descriptor(&yield_legacy, PNOISE_FRAGMENT);
+        assert_history_hashes(
+            &root,
+            &[mc_legacy, mc_pnoise_desc, yield_legacy, yield_pnoise_desc],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_and_sensitivity_pnoise_use_the_density_landscape() {
+        let root = pnoise_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let pnoise_flags = [
+            "--pnoise-period",
+            "1e-3",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+        ];
+        let band_abs = 0.01 * pnoise_density_analytic(1000.0);
+
+        // Optimize (honest finite-only assertion, the noise
+        // precedent): the density rises monotonically with rval,
+        // so target the analytic density at rval = 2000 -- an
+        // interior optimum -- capped at 25 iterations. At
+        // density scale (~1e-9 V/sqrt(Hz)) movement cannot be
+        // asserted: the objective gradient with respect to ohms
+        // is far below the optimizer's default 1e-8
+        // projected-gradient tolerance, so it reports convergence
+        // at the start. The sensitivity half below proves the
+        // landscape direction (positive analytic gradient).
+        let target_value = pnoise_density_analytic(2000.0);
+        let target_text = format!("{target_value}");
+        let mut optimize_extra = vec!["--max-iterations", "25"];
+        optimize_extra.extend(pnoise_flags.iter().copied());
+        let args = experiment_optimize_args(
+            &path,
+            "rpnoise",
+            "out",
+            &target_text,
+            &["rval=500:3000:1000"],
+            &optimize_extra,
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("finite pnoise objective (never null on a successful measure)");
+        assert!(objective.is_finite(), "{out}");
+        let best = parsed
+            .get("parameters")
+            .and_then(|parameters| parameters.get("rval"))
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        assert!(
+            (500.0..=3000.0).contains(&best),
+            "best rval {best} outside its bounds: {out}"
+        );
+        assert_eq!(
+            best, 1000.0,
+            "best rval must retain the 1000 start at density scale (see above): {out}"
+        );
+        assert_eq!(
+            parsed.get("converged"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true)),
+            "optimizer must report convergence at the start: {out}"
+        );
+        let history = parsed
+            .get("history")
+            .and_then(|value| value.as_array())
+            .expect("history array");
+        let initial_objective = history[0].as_f64().expect("initial objective");
+        assert_eq!(
+            objective, initial_objective,
+            "no step is taken at density scale, so the objective is the initial one: {out}"
+        );
+        let analytic_initial_gap = (pnoise_density_analytic(1000.0) - target_value).abs();
+        assert!(
+            (initial_objective.sqrt() - analytic_initial_gap).abs() < band_abs,
+            "initial objective {initial_objective} vs analytic gap {analytic_initial_gap}: {out}"
+        );
+
+        // Sensitivity: periodic-density gradient at rval = 1000.
+        let mut sensitivity_extra = vec!["--step-scale", "1000"];
+        sensitivity_extra.extend(pnoise_flags.iter().copied());
+        let sens_args =
+            experiment_sensitivity_args(&path, "rpnoise", "out", &["rval"], &sensitivity_extra);
+        let (status, sens_out, err) = run_capture(&sens_args);
+        assert_eq!(status, 0, "{err} (out: {sens_out})");
+        let parsed = summary(&sens_out);
+        let nominal = parsed
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("pnoise nominal");
+        let expected_nominal = pnoise_density_analytic(1000.0);
+        assert!(
+            (nominal - expected_nominal).abs() <= band_abs,
+            "pnoise nominal {nominal} vs analytic {expected_nominal} (band {band_abs}): {sens_out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("pnoise sensitivities");
+        assert_eq!(entries.len(), 1, "{sens_out}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.get("parameter").and_then(|value| value.as_str()),
+            Some("rval")
+        );
+        let gradient = entry
+            .get("gradient")
+            .and_then(|value| value.as_f64())
+            .expect("pnoise gradient");
+        let expected_gradient = pnoise_density_gradient_analytic(1000.0);
+        assert!(
+            gradient.is_finite() && gradient > 0.0,
+            "gradient {gradient} vs analytic {expected_gradient}"
+        );
+        assert!(
+            (gradient - expected_gradient).abs() <= 0.10 * expected_gradient.abs(),
+            "pnoise gradient {gradient} vs analytic {expected_gradient}"
+        );
+        let value = entry
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("pnoise relative sensitivity");
+        let expected_value = expected_gradient * 1000.0 / expected_nominal;
+        assert!(
+            (value - expected_value).abs() <= 0.10 * expected_value.abs(),
+            "relative sensitivity {value} vs analytic {expected_value}"
+        );
+        assert_eq!(
+            entry.get("nonFinite"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false)),
+            "{sens_out}"
+        );
+
+        let nominal_parameters = std::collections::BTreeMap::from([("rval".to_string(), 1000.0)]);
+        let sens_legacy = experiment_history_sensitivity_descriptor(
+            "rpnoise",
+            "out",
+            &nominal_parameters,
+            1000.0,
+        );
+        let sens_pnoise_desc = extended_pnoise_descriptor(&sens_legacy, PNOISE_FRAGMENT);
+        let opt_legacy = experiment_history_optimize_descriptor(
+            "rpnoise",
+            "out",
+            target_value,
+            &["rval=500:3000:1000".to_string()],
+            25,
+            icstudio_experiment::OptimizeOptions::default().tolerance,
+        );
+        let opt_pnoise_desc = extended_pnoise_descriptor(&opt_legacy, PNOISE_FRAGMENT);
+        assert_history_hashes(&root, &[opt_pnoise_desc, sens_pnoise_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_pnoise_precedence_and_rejections_before_any_run() {
+        let root = pnoise_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "rpnoise", "rval", "1k,2k", "out");
+        let pnoise = [
+            "--pnoise-period",
+            "1e-3",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+        ];
+        let driven_mutual = "experiment corners \
+                             --pss-period/--pnoise-period are mutually exclusive";
+        let auto_mutual = "experiment corners \
+                           --pss-auto-period/--pnoise-period are mutually exclusive";
+        let hb_mutual = "experiment corners \
+                         --hb-period/--pnoise-period are mutually exclusive";
+        let dc_mutual = "experiment corners \
+                         --dc-source/--pnoise-period are mutually exclusive";
+        let tran_mutual = "experiment corners \
+                           --tran-stop/--pnoise-period are mutually exclusive";
+        let ac_mutual = "experiment corners \
+                         --ac-freq/--pnoise-period are mutually exclusive";
+        let noise_mutual = "experiment corners \
+                            --noise-freq/--pnoise-period are mutually exclusive";
+        let pac_mutual = "experiment corners \
+                          --pac-period/--pnoise-period are mutually exclusive";
+        let pxf_mutual = "experiment corners \
+                          --pxf-period/--pnoise-period are mutually exclusive";
+        let pnoise_list = "--pnoise-period/--pnoise-harmonics/--pnoise-freq";
+
+        // The direct-arm order extends through the PXF stage:
+        // PNoise mutual (peeked, pnoise-any vs every prior
+        // presence incl. PXF), PNoise grouping, PNoise values
+        // (period, harmonics, freq, DC-crossing). Each row pins
+        // the winning error and the losing error that must not
+        // appear.
+        let rows: Vec<(String, Vec<&str>, &str, &str)> = vec![
+            (
+                "(a) pnoise + driven PSS, both valid: driven/pnoise mutual exclusion".into(),
+                vec!["--pss-period", "1e-3", "--pss-time-step", "5e-6"],
+                driven_mutual,
+                "requires a number",
+            ),
+            (
+                "(b) pnoise + autonomous PSS, both valid: auto/pnoise mutual exclusion".into(),
+                vec!["--pss-auto-period", "1e-3", "--pss-auto-time-step", "5e-6"],
+                auto_mutual,
+                "requires a number",
+            ),
+            (
+                "(c) pnoise + HB, both valid: HB/pnoise mutual exclusion".into(),
+                vec!["--hb-period", "1e-3", "--hb-harmonics", "5"],
+                hb_mutual,
+                "requires a number",
+            ),
+            (
+                "(d) pnoise + DC quad, both valid: DC/pnoise mutual exclusion".into(),
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                ],
+                dc_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pnoise + Tran pair, both valid: Tran/pnoise mutual exclusion".into(),
+                vec!["--tran-stop", "0.003", "--tran-step", "0.000005"],
+                tran_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pnoise + AC flag, both valid: AC/pnoise mutual exclusion".into(),
+                vec!["--ac-freq", "1000"],
+                ac_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pnoise + Noise flag, both valid: Noise/pnoise mutual exclusion".into(),
+                vec!["--noise-freq", "1000"],
+                noise_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pnoise + PAC quintet, both valid: PAC/pnoise mutual exclusion".into(),
+                vec![
+                    "--pac-period",
+                    "1e-3",
+                    "--pac-harmonics",
+                    "2",
+                    "--pac-start-frequency",
+                    "1200",
+                    "--pac-stop-frequency",
+                    "1800",
+                    "--pac-points",
+                    "2",
+                ],
+                pac_mutual,
+                "requires a number",
+            ),
+            (
+                "(e) pnoise + PXF sextet, both valid: PXF/pnoise mutual exclusion".into(),
+                vec![
+                    "--pxf-period",
+                    "1e-3",
+                    "--pxf-harmonics",
+                    "2",
+                    "--pxf-input-source",
+                    "VPROBE",
+                    "--pxf-start-frequency",
+                    "1200",
+                    "--pxf-stop-frequency",
+                    "1800",
+                    "--pxf-points",
+                    "2",
+                ],
+                pxf_mutual,
+                "requires a number",
+            ),
+            (
+                "(f) driven-invalid beats the pnoise mutual exclusion".into(),
+                vec!["--pss-period", "0", "--pss-time-step", "5e-6"],
+                "--pss-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) driven/pnoise mutual beats a pnoise missing value (peeked)".into(),
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--pnoise-period",
+                ],
+                driven_mutual,
+                "requires a value",
+            ),
+        ];
+        for (label, prior_flags, needle, forbidden) in rows {
+            let mut args = base.clone();
+            args.extend(prior_flags.iter().copied());
+            if !label.contains("missing value") {
+                args.extend(pnoise.iter().copied());
+            }
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}: {out}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(!err.contains(forbidden), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+            if label.starts_with("(a)") {
+                assert!(
+                    err.contains(&format!("{pnoise_list} must not be given together")),
+                    "{label}: {err}"
+                );
+            }
+        }
+
+        // Grouping: each missing-one-of-three is named (first
+        // present / first missing in validator key order).
+        let grouping_tail = "--pnoise-period, --pnoise-harmonics and --pnoise-freq \
+                             must be given together";
+        let grouping_rows: Vec<(Vec<&str>, &str)> = vec![
+            (
+                vec!["--pnoise-harmonics", "2", "--pnoise-freq", "1200"],
+                "--pnoise-harmonics requires --pnoise-period",
+            ),
+            (
+                vec!["--pnoise-period", "1e-3", "--pnoise-freq", "1200"],
+                "--pnoise-period requires --pnoise-harmonics",
+            ),
+            (
+                vec!["--pnoise-period", "1e-3", "--pnoise-harmonics", "2"],
+                "--pnoise-period requires --pnoise-freq",
+            ),
+            (
+                vec!["--pnoise-freq", "1200"],
+                "--pnoise-freq requires --pnoise-period",
+            ),
+        ];
+        for (flags, needle) in grouping_rows {
+            let mut args = base.clone();
+            args.extend(flags.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{flags:?}");
+            assert!(out.is_empty(), "{flags:?}: {out}");
+            assert!(err.contains(needle), "{flags:?}: {err}");
+            assert!(err.contains(grouping_tail), "{flags:?}: {err}");
+        }
+
+        // Values in validator order, DC-crossing last.
+        let value_rows: Vec<(Vec<&str>, &str)> = vec![
+            (
+                vec![
+                    "--pnoise-period",
+                    "0",
+                    "--pnoise-harmonics",
+                    "2",
+                    "--pnoise-freq",
+                    "1200",
+                ],
+                "--pnoise-period must be finite and positive (seconds), found '0'",
+            ),
+            (
+                vec![
+                    "--pnoise-period",
+                    "1e-3",
+                    "--pnoise-harmonics",
+                    "11",
+                    "--pnoise-freq",
+                    "1200",
+                ],
+                "--pnoise-harmonics requires an integer between 1 and 10, found '11'",
+            ),
+            (
+                vec![
+                    "--pnoise-period",
+                    "1e-3",
+                    "--pnoise-harmonics",
+                    "2",
+                    "--pnoise-freq",
+                    "0",
+                ],
+                "--pnoise-freq must be finite and positive (seconds), found '0'",
+            ),
+            (
+                vec![
+                    "--pnoise-period",
+                    "1e-3",
+                    "--pnoise-harmonics",
+                    "2",
+                    "--pnoise-freq",
+                ],
+                "--pnoise-freq requires a value",
+            ),
+        ];
+        for (flags, needle) in value_rows {
+            let mut args = base.clone();
+            args.extend(flags.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{flags:?}");
+            assert!(out.is_empty(), "{flags:?}: {out}");
+            assert!(err.contains(needle), "{flags:?}: {err}");
+        }
+
+        // Spot-check another arm through the shared parser.
+        let mut sens_args = experiment_sensitivity_args(&path, "rpnoise", "out", &["rval"], &[]);
+        sens_args.extend([
+            "--pxf-period",
+            "1e-3",
+            "--pxf-harmonics",
+            "2",
+            "--pxf-input-source",
+            "VPROBE",
+            "--pxf-start-frequency",
+            "1200",
+            "--pxf-stop-frequency",
+            "1800",
+            "--pxf-points",
+            "2",
+        ]);
+        sens_args.extend(pnoise.iter().copied());
+        let (status, out, err) = run_capture(&sens_args);
+        assert_eq!(status, 1, "sensitivity spot-check");
+        assert!(out.is_empty(), "sensitivity spot-check: {out}");
+        assert!(
+            err.contains(
+                "experiment sensitivity --pxf-period/--pnoise-period are mutually exclusive"
+            ),
+            "sensitivity spot-check: {err}"
+        );
+
+        // The DC-crossing rejection is a pure-value mirror of
+        // the landed validator here: an output frequency at the
+        // LO frequency crosses DC at k = -1 and is refused by
+        // name at parse time, before any run.
+        let mut crossing_args = experiment_corners_args(&path, "rpnoise", "rval", "1k", "out");
+        crossing_args.extend([
+            "--pnoise-period",
+            "1e-3",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1000",
+            "--persist",
+        ]);
+        let (status, crossing_out, err) = run_capture(&crossing_args);
+        assert_eq!(status, 1, "pnoise dc crossing");
+        assert!(
+            crossing_out.is_empty(),
+            "pnoise dc crossing: {crossing_out}"
+        );
+        assert!(
+            err.contains("--pnoise-freq must not cross DC at a sideband"),
+            "pnoise dc crossing: {err}"
+        );
+        assert!(err.contains("output frequency 1e3 Hz"), "{err}");
+        assert!(err.contains("crosses DC at sideband k = -1"), "{err}");
+
+        // Nothing was measured, persisted, or recorded on any arm.
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+
+        // A valid lone PNoise trio is accepted and runs.
+        let mut valid_args = experiment_corners_args(&path, "rpnoise", "rval", "1k", "out");
+        valid_args.extend(pnoise.iter().copied());
+        let (status, valid_out, err) = run_capture(&valid_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&valid_out)
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{valid_out}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_pnoise_runs_like_direct() {
+        let root = pnoise_experiment_project();
+        let path = root.to_string_lossy().to_string();
+        // The exact stored trio texts are preserved by the
+        // canonical store and synthesized verbatim after the PXF
+        // position and before `--persist`, so the saved run is
+        // the direct PNoise arm's twin (byte-identical output
+        // including the descriptor hash).
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-pnoise-spec.json",
+            r#"{"schematic":"rpnoise","param":"rval","values":["1k","2k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":1200,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-pnoise-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text =
+            std::fs::read_to_string(experiment_setup_stored_file(&root, "corners-pnoise-setup"))
+                .expect("stored setup text");
+        for needle in [
+            "\"pnoisePeriod\":0.001",
+            "\"pnoiseHarmonics\":2",
+            "\"pnoiseFreq\":1200",
+        ] {
+            assert!(
+                stored_text.contains(needle),
+                "stored text lost {needle}: {stored_text}"
+            );
+        }
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-pnoise-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "rpnoise", "rval", "1k,2k", "out");
+        direct_args.extend([
+            "--pnoise-period",
+            "0.001",
+            "--pnoise-harmonics",
+            "2",
+            "--pnoise-freq",
+            "1200",
+            "--persist",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let saved_parsed = summary(&saved_out);
+        let persisted = saved_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2, "{saved_out}");
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("rpnoise-pnoise-"), "{run_id}");
+        }
+        let first_id = persisted[0].as_str().expect("persisted run id");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(first_id))
+                .expect("persisted pnoise manifest");
+        assert_eq!(stored.manifest().analysis, "pnoise");
+
+        // A direct OP run hashes the legacy descriptor; both
+        // PNoise runs hash the PNoise-extended one.
+        let (status, op_out, err) = run_capture(&experiment_corners_args(
+            &path, "rpnoise", "rval", "1k,2k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(saved_out, op_out);
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("rpnoise", "rval", &values, "out");
+        let pnoise_desc = extended_pnoise_descriptor(&legacy, PNOISE_FRAGMENT);
+        assert_history_hashes(&root, &[pnoise_desc.clone(), pnoise_desc, legacy]);
+
+        // Synthesis-level placement and refusals, exercised on
+        // specs that never reach the store validator: a valid
+        // trio synthesizes the three flags (exact stored texts)
+        // after the PXF position and before `--persist`, on
+        // every kind; any prior pair/quad/flag/quintet/sextet
+        // with a PNoise key, a partial trio, and out-of-bounds
+        // values (incl. the DC-crossing pure mirror) are refused
+        // by name with the validator's wording.
+        let argv_spec = |kind: &str, text: &str| StoredExperiment {
+            name: "corners-pnoise-setup".to_string(),
+            kind: kind.to_string(),
+            spec: icstudio_platform::json::parse(text).expect("spec JSON"),
+            document: icstudio_platform::json::parse(text).expect("spec JSON"),
+        };
+        const PNOISE_SPEC: &str =
+            "\"pnoisePeriod\":0.001,\"pnoiseHarmonics\":2,\"pnoiseFreq\":1200";
+        for (kind, text) in [
+            (
+                "corners",
+                format!(
+                    r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out",{PNOISE_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "montecarlo",
+                format!(
+                    r#"{{"schematic":"rpnoise","measure":"out","seed":42,"samples":2,"variations":[{{"parameter":"rval","uniform":{{"low":1000,"high":3000}}}}],{PNOISE_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "yield",
+                format!(
+                    r#"{{"schematic":"rpnoise","measure":"out","seed":42,"samples":2,"variations":[{{"parameter":"rval","uniform":{{"low":1000,"high":3000}}}}],{PNOISE_SPEC},"spec":{{"low":0,"high":1}},"persist":true}}"#
+                ),
+            ),
+            (
+                "optimize",
+                format!(
+                    r#"{{"schematic":"rpnoise","measure":"out","target":0.5,"parameters":[{{"name":"rval","low":500,"high":3000,"start":1000}}],{PNOISE_SPEC},"persist":true}}"#
+                ),
+            ),
+            (
+                "sensitivity",
+                format!(
+                    r#"{{"schematic":"rpnoise","measure":"out","parameters":["rval"],{PNOISE_SPEC},"persist":true}}"#
+                ),
+            ),
+        ] {
+            let argv =
+                experiment_setup_argv(&root, "corners-pnoise-setup", &argv_spec(kind, &text))
+                    .unwrap_or_else(|error| panic!("{kind} pnoise spec synthesizes: {error:?}"));
+            let index_of = |flag: &str| {
+                argv.iter()
+                    .position(|arg| arg == flag)
+                    .unwrap_or_else(|| panic!("{kind} synthesized {flag}: {argv:?}"))
+            };
+            assert_eq!(
+                argv[index_of("--pnoise-period") + 1],
+                "0.001",
+                "{kind}: {argv:?}"
+            );
+            assert_eq!(
+                argv[index_of("--pnoise-harmonics") + 1],
+                "2",
+                "{kind}: {argv:?}"
+            );
+            assert_eq!(
+                argv[index_of("--pnoise-freq") + 1],
+                "1200",
+                "{kind}: {argv:?}"
+            );
+            assert!(
+                index_of("--pnoise-period") < index_of("--pnoise-harmonics")
+                    && index_of("--pnoise-harmonics") < index_of("--pnoise-freq")
+                    && index_of("--pnoise-freq") < index_of("--persist"),
+                "{kind}: {argv:?}"
+            );
+        }
+
+        let failure_text = |error: CliError| match error {
+            CliError::Failure(message) => message,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        const PNOISE_KEYS_WORDING: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
+        for (label, text, needle) in [
+            (
+                "driven PSS + pnoise",
+                format!(r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,{PNOISE_SPEC}}}"#),
+                format!("'pssPeriod'/'pnoisePeriod' are mutually exclusive; pssPeriod/pssTimeStep and {PNOISE_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "pxf + pnoise",
+                format!(r#"{{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":2,"pxfInputSources":["VPROBE"],"pxfStartFrequency":1200,"pxfStopFrequency":1800,"pxfPoints":2,{PNOISE_SPEC}}}"#),
+                format!("'pxfPeriod'/'pnoisePeriod' are mutually exclusive; pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints and {PNOISE_KEYS_WORDING} must not be given together"),
+            ),
+            (
+                "pnoise missing freq",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2}"#.to_string(),
+                "'pnoisePeriod' requires 'pnoiseFreq'; pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given together".to_string(),
+            ),
+            (
+                "pnoisePeriod zero",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0,"pnoiseHarmonics":2,"pnoiseFreq":1200}"#.to_string(),
+                "'pnoisePeriod' must be positive, found '0'".to_string(),
+            ),
+            (
+                "pnoiseHarmonics 11",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":11,"pnoiseFreq":1200}"#.to_string(),
+                "'pnoiseHarmonics' must be between 1 and 10, found '11'".to_string(),
+            ),
+            (
+                "pnoiseHarmonics string",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":"2","pnoiseFreq":1200}"#.to_string(),
+                "'pnoiseHarmonics' must be an unsigned 64-bit integer".to_string(),
+            ),
+            (
+                "pnoiseFreq zero",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":0}"#.to_string(),
+                "'pnoiseFreq' must be positive, found '0'".to_string(),
+            ),
+            (
+                "pnoiseFreq string",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":"1200"}"#.to_string(),
+                "'pnoiseFreq' must be a finite number".to_string(),
+            ),
+            (
+                "pnoise dc crossing",
+                r#"{"schematic":"rpnoise","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":2,"pnoiseFreq":1000}"#.to_string(),
+                "'pnoiseFreq' must not cross DC at a sideband, found pnoisePeriod '0.001' and pnoiseFreq '1000': output frequency 1e3 Hz crosses DC at sideband k = -1".to_string(),
+            ),
+        ] {
+            let error = experiment_setup_argv(&root, "corners-pnoise-setup", &argv_spec("corners", &text))
                 .expect_err(&format!("{label} must be refused"));
             let message = failure_text(error);
             assert!(message.contains(&needle), "{label}: {message}");
