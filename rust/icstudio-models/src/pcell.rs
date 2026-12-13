@@ -692,6 +692,22 @@ fn model_text(name: &str, model: &DeviceModel) -> String {
             text.push_str(&format!("emission\t{}\n", card.emission));
             text.push_str(&format!("thermal_voltage\t{}\n", card.thermal_voltage));
             text.push_str(&format!("xti\t{}\n", card.xti));
+            // Completeness fields are presence-keyed: emitted only
+            // when non-default, so historical default cards keep
+            // byte-identical install text.
+            for (key, value) in [
+                ("rs", card.rs),
+                ("cjo", card.cjo),
+                ("m", card.m),
+                ("pb", card.pb),
+                ("tt", card.tt),
+                ("bv", card.bv),
+                ("ibv", card.ibv),
+            ] {
+                if value != 0.0 {
+                    text.push_str(&format!("{key}\t{value}\n"));
+                }
+            }
         }
     }
     text

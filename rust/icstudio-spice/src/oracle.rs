@@ -517,8 +517,24 @@ fn element_line(
                 node(*anode)?,
                 node(*cathode)?
             );
+            // Completeness fields appended only when non-default, so
+            // historical default cards export byte-identically.
+            let mut extras = String::new();
+            for (key, value) in [
+                ("RS", model.rs),
+                ("CJO", model.cjo),
+                ("M", model.m),
+                ("PB", model.pb),
+                ("TT", model.tt),
+                ("BV", model.bv),
+                ("IBV", model.ibv),
+            ] {
+                if value != 0.0 {
+                    extras.push_str(&format!(" {key}={}", spice_number(value)));
+                }
+            }
             let card = format!(
-                ".model {model_name} D (IS={} N={})",
+                ".model {model_name} D (IS={} N={}{extras})",
                 spice_number(model.saturation_current),
                 spice_number(model.emission)
             );

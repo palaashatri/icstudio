@@ -320,6 +320,44 @@ fn diode_package_install_verifies_and_serializes_the_diode_card() {
 }
 
 #[test]
+fn diode_completeness_fields_are_presence_keyed_in_install_text() {
+    // Default cards keep the historical 4-field text byte-identically;
+    // non-default completeness fields appear only when non-zero.
+    let dir = TempDir::new("package-diode-full");
+    let manager = PackageManager::new(dir.path());
+    let card = DiodeModel {
+        rs: 12.5,
+        bv: 40.0,
+        ibv: 1.0e-3,
+        ..DiodeModel::default()
+    };
+    let package = DeviceModelPackage::new(
+        "diode_full",
+        false,
+        vec![("dfull".to_string(), DeviceModel::Diode(card))],
+    )
+    .unwrap();
+    let manifest = manager.install(&package);
+    manager.verify(&manifest).unwrap();
+    let model_file = manifest
+        .files
+        .iter()
+        .find(|file| file.path.contains("dfull"))
+        .expect("installed diode model file");
+    let text =
+        fs::read_to_string(dir.path().join(&manifest.package).join(&model_file.path)).unwrap();
+    assert!(text.contains("rs\t12.5\n"), "{text}");
+    assert!(text.contains("bv\t40\n"), "{text}");
+    assert!(text.contains("ibv\t0.001\n"), "{text}");
+    for absent in ["cjo\t", "pb\t", "tt\t"] {
+        assert!(
+            !text.contains(absent),
+            "default field {absent:?} emitted: {text}"
+        );
+    }
+}
+
+#[test]
 fn tampered_package_file_fails_verification() {
     let directory = TempDir::new("package-tamper");
     let manager = PackageManager::new(directory.path());
