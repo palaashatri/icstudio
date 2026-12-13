@@ -961,8 +961,11 @@ fn experiment_tools_list_the_trajectory_steps_properties_additively() {
             );
         }
         // Placement: each steps property immediately after its
-        // mode's points/freq property (for PNoise, after the
-        // referral properties that follow `pnoiseFreq`).
+        // mode's points/freq property (for PAC, after `pacPoints`;
+        // for PXF and PNoise the autonomous experiment slice
+        // inserted `pxfAutonomous`/`pnoiseAutonomous` between the
+        // points/sideband property and the steps property, so the
+        // steps property immediately follows the autonomous one).
         let JsonValue::Object(object) = properties else {
             panic!("properties object: {properties:?}");
         };
@@ -978,13 +981,23 @@ fn experiment_tools_list_the_trajectory_steps_properties_additively() {
             "{name}: {keys:?}"
         );
         assert_eq!(
-            index_of("pxfSteps"),
+            index_of("pxfAutonomous"),
             index_of("pxfPoints") + 1,
             "{name}: {keys:?}"
         );
         assert_eq!(
-            index_of("pnoiseSteps"),
+            index_of("pxfSteps"),
+            index_of("pxfAutonomous") + 1,
+            "{name}: {keys:?}"
+        );
+        assert_eq!(
+            index_of("pnoiseAutonomous"),
             index_of("pnoiseConversionSideband") + 1,
+            "{name}: {keys:?}"
+        );
+        assert_eq!(
+            index_of("pnoiseSteps"),
+            index_of("pnoiseAutonomous") + 1,
             "{name}: {keys:?}"
         );
         let required: Vec<&str> = schema

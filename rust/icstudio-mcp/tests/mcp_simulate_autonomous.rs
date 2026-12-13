@@ -826,7 +826,8 @@ fn autonomous_validation_matrix_is_32602_before_the_active_project_check() {
         vec!["'points'"],
         -32602,
     ));
-    // Experiments gain NO autonomous argument: the top-level
+    // Experiments gain NO bare `autonomous` argument (only the
+    // per-mode pac/pxf/pnoiseAutonomous names): the top-level
     // schema rejection (already landed) refuses it as an
     // unsupported field naming the tool, before any handler.
     cases.push((
@@ -941,8 +942,7 @@ fn simulate_tools_list_advertises_autonomous_after_conversion_sideband() {
         "rho >= 0.03",
         "false admitted for any analysis",
         "true rejected for other analyses",
-        "experiments do not accept autonomous",
-        "no autonomous experiment measure is wired",
+        "experiments accept pacAutonomous/pxfAutonomous/pnoiseAutonomous",
     ] {
         assert!(
             description.contains(fragment),
@@ -994,7 +994,8 @@ fn simulate_tools_list_advertises_autonomous_after_conversion_sideband() {
         Some(&JsonValue::Bool(false))
     );
     // The tool description clause names the guess period, the
-    // rho guard, the steps requirement, and deferred experiments.
+    // rho guard, the steps requirement, and the wired experiment
+    // autonomous arguments.
     let description = simulate
         .get("description")
         .and_then(JsonValue::as_str)
@@ -1008,15 +1009,15 @@ fn simulate_tools_list_advertises_autonomous_after_conversion_sideband() {
         "pacSteps/pxfSteps/pnoiseSteps",
         "rho >= 0.03",
         "false admitted for any analysis",
-        "experiments gain no autonomous argument",
-        "no autonomous experiment measure is wired",
+        "experiments wire the same selection through pacAutonomous/pxfAutonomous/pnoiseAutonomous",
     ] {
         assert!(
             description.contains(fragment),
             "{fragment} in {description}"
         );
     }
-    // No experiment tool gains the property (experiments deferred).
+    // No experiment tool gains simulate's bare `autonomous`
+    // property (they gain pac/pxf/pnoiseAutonomous instead).
     for tool in tools {
         let name = tool
             .get("name")

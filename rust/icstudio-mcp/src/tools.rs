@@ -1008,12 +1008,15 @@ impl McpServer {
     /// referral composes with autonomous: a probe plus
     /// `conversionSideband` is admitted alongside `true`, with
     /// the derived-axis rho guard applied at the solved `f0` in
-    /// the core. The `experiment.*` tools gain NO `autonomous`
-    /// argument (autonomous experiments deferred): their schemas
-    /// are unchanged, so a stray `autonomous` there is the
-    /// top-level unknown-field `-32602`, and their
-    /// `Analysis::Pac`/`Pxf`/`Pnoise` constructions pass `false`
-    /// mechanically (legacy descriptors and run ids unchanged).
+    /// the core. The `experiment.*` tools wire the same selection
+    /// per mode through `pacAutonomous`/`pxfAutonomous`/
+    /// `pnoiseAutonomous` (each requiring its mode's steps key
+    /// present and positive at validation, with the guess-period
+    /// DC-crossing mirrors skipped when true), while a stray bare
+    /// `autonomous` there remains the top-level unknown-field
+    /// `-32602` (the experiment tools never accepted that name);
+    /// absent/`false` keeps every legacy descriptor and run id
+    /// unchanged.
     ///
     /// Typed source-name resolution (shared with the
     /// `experiment.*` arms' [`resolve_bound_supply_source`]): on
@@ -8466,50 +8469,78 @@ pub(crate) const EXPERIMENT_AC_NOISE_MUTUAL_EXCLUSION: &str = "'acFreq'/'noiseFr
 /// Stored-spec spelling of the PAC key group as it appears in the
 /// mutual-exclusion refusals, verbatim from the project validator
 /// (`experiment_validate_optional_pac_keys` in `icstudio-project`):
-/// the legacy spelling (no steps key) is kept byte-identical when
-/// `pacSteps` is absent; when it is present the spelling gains
-/// `/pacSteps` (the steps key lives within the PAC group, after
-/// `pacInputSource`).
+/// the legacy spelling (neither add-on key present) is kept
+/// byte-identical when `pacAutonomous` and `pacSteps` are both
+/// absent; a present `pacAutonomous` gains `/pacAutonomous` after
+/// `pacInputSource`, and a present `pacSteps` gains `/pacSteps`
+/// last (both present gain both segments in that order).
 pub(crate) const EXPERIMENT_PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/\
     pacStopFrequency/pacPoints/pacInputSource";
+
+/// The PAC key-group spelling with a present `pacAutonomous` key
+/// (see [`EXPERIMENT_PAC_KEYS`]).
+pub(crate) const EXPERIMENT_PAC_KEYS_WITH_AUTONOMOUS: &str = "pacPeriod/pacHarmonics/\
+    pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource/pacAutonomous";
 
 /// The PAC key-group spelling with a present `pacSteps` key (see
 /// [`EXPERIMENT_PAC_KEYS`]).
 pub(crate) const EXPERIMENT_PAC_KEYS_WITH_STEPS: &str = "pacPeriod/pacHarmonics/\
     pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource/pacSteps";
 
-/// The PAC key-group spelling for a spec with steps key present
-/// (`with_steps`) or absent (legacy, byte-identical).
-pub(crate) fn pac_keys_spelling(with_steps: bool) -> &'static str {
-    if with_steps {
-        EXPERIMENT_PAC_KEYS_WITH_STEPS
-    } else {
-        EXPERIMENT_PAC_KEYS
+/// The PAC key-group spelling with both add-on keys present (see
+/// [`EXPERIMENT_PAC_KEYS`]).
+pub(crate) const EXPERIMENT_PAC_KEYS_WITH_AUTONOMOUS_AND_STEPS: &str = "pacPeriod/pacHarmonics/\
+    pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource/pacAutonomous/pacSteps";
+
+/// The PAC key-group spelling for a spec with the autonomous key
+/// present (`with_autonomous`) and/or the steps key present
+/// (`with_steps`); neither present is the legacy spelling,
+/// byte-identical.
+pub(crate) fn pac_keys_spelling(with_autonomous: bool, with_steps: bool) -> &'static str {
+    match (with_autonomous, with_steps) {
+        (true, true) => EXPERIMENT_PAC_KEYS_WITH_AUTONOMOUS_AND_STEPS,
+        (true, false) => EXPERIMENT_PAC_KEYS_WITH_AUTONOMOUS,
+        (false, true) => EXPERIMENT_PAC_KEYS_WITH_STEPS,
+        (false, false) => EXPERIMENT_PAC_KEYS,
     }
 }
 
 /// Stored-spec spelling of the PXF key group as it appears in the
 /// mutual-exclusion refusals, verbatim from the project validator
 /// (`experiment_validate_optional_pxf_keys` in `icstudio-project`):
-/// the legacy spelling (no steps key) is kept byte-identical when
-/// `pxfSteps` is absent; when it is present the spelling gains
-/// `/pxfSteps` (the steps key lives within the PXF group, after
-/// `pxfPoints`).
+/// the legacy spelling (neither add-on key present) is kept
+/// byte-identical when `pxfAutonomous` and `pxfSteps` are both
+/// absent; a present `pxfAutonomous` gains `/pxfAutonomous` after
+/// `pxfPoints`, and a present `pxfSteps` gains `/pxfSteps` last
+/// (both present gain both segments in that order).
 pub(crate) const EXPERIMENT_PXF_KEYS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/\
     pxfStartFrequency/pxfStopFrequency/pxfPoints";
+
+/// The PXF key-group spelling with a present `pxfAutonomous` key
+/// (see [`EXPERIMENT_PXF_KEYS`]).
+pub(crate) const EXPERIMENT_PXF_KEYS_WITH_AUTONOMOUS: &str = "pxfPeriod/pxfHarmonics/\
+    pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints/pxfAutonomous";
 
 /// The PXF key-group spelling with a present `pxfSteps` key (see
 /// [`EXPERIMENT_PXF_KEYS`]).
 pub(crate) const EXPERIMENT_PXF_KEYS_WITH_STEPS: &str = "pxfPeriod/pxfHarmonics/\
     pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints/pxfSteps";
 
-/// The PXF key-group spelling for a spec with steps key present
-/// (`with_steps`) or absent (legacy, byte-identical).
-pub(crate) fn pxf_keys_spelling(with_steps: bool) -> &'static str {
-    if with_steps {
-        EXPERIMENT_PXF_KEYS_WITH_STEPS
-    } else {
-        EXPERIMENT_PXF_KEYS
+/// The PXF key-group spelling with both add-on keys present (see
+/// [`EXPERIMENT_PXF_KEYS`]).
+pub(crate) const EXPERIMENT_PXF_KEYS_WITH_AUTONOMOUS_AND_STEPS: &str = "pxfPeriod/pxfHarmonics/\
+    pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints/pxfAutonomous/pxfSteps";
+
+/// The PXF key-group spelling for a spec with the autonomous key
+/// present (`with_autonomous`) and/or the steps key present
+/// (`with_steps`); neither present is the legacy spelling,
+/// byte-identical.
+pub(crate) fn pxf_keys_spelling(with_autonomous: bool, with_steps: bool) -> &'static str {
+    match (with_autonomous, with_steps) {
+        (true, true) => EXPERIMENT_PXF_KEYS_WITH_AUTONOMOUS_AND_STEPS,
+        (true, false) => EXPERIMENT_PXF_KEYS_WITH_AUTONOMOUS,
+        (false, true) => EXPERIMENT_PXF_KEYS_WITH_STEPS,
+        (false, false) => EXPERIMENT_PXF_KEYS,
     }
 }
 
@@ -8520,16 +8551,18 @@ pub(crate) fn pxf_keys_spelling(with_steps: bool) -> &'static str {
 /// when no add-on key is present; each present add-on key gains its
 /// segment in group order -- `/pnoiseInputSource`, then
 /// `/pnoiseConversionSideband` (the referral keys, after
-/// `pnoiseFreq`), then `/pnoiseSteps` (last).
+/// `pnoiseFreq`), then `/pnoiseAutonomous`, then `/pnoiseSteps`
+/// (last).
 pub(crate) const EXPERIMENT_PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
 
 /// The PNoise key-group spelling for a spec, gaining each present
 /// add-on segment in group order (referral keys after `pnoiseFreq`,
-/// then steps last); no add-on present is the legacy spelling
-/// byte-identical.
+/// then autonomous, then steps last); no add-on present is the
+/// legacy spelling byte-identical.
 pub(crate) fn pnoise_keys_spelling(
     with_input_source: bool,
     with_conversion_sideband: bool,
+    with_autonomous: bool,
     with_steps: bool,
 ) -> String {
     let mut spelling = EXPERIMENT_PNOISE_KEYS.to_string();
@@ -8538,6 +8571,9 @@ pub(crate) fn pnoise_keys_spelling(
     }
     if with_conversion_sideband {
         spelling.push_str("/pnoiseConversionSideband");
+    }
+    if with_autonomous {
+        spelling.push_str("/pnoiseAutonomous");
     }
     if with_steps {
         spelling.push_str("/pnoiseSteps");
@@ -8750,6 +8786,15 @@ enum ExperimentPss {
         /// explicit 0) is the HB trajectory; > 0 (in
         /// `4*pacHarmonics+1..=20000`) is a PSS trajectory.
         steps: usize,
+        /// Autonomous trajectory selection (`pacAutonomous`):
+        /// `true` selects the autonomous-PSS shooting trajectory
+        /// at `steps` (required > 0, refused at validation when
+        /// absent/`0`), with `period` only the initial-period
+        /// GUESS (the core solves the period; the measure helper
+        /// reads the autonomous summary unchanged). `false`
+        /// (absent or explicit) is the legacy HB/driven-PSS
+        /// behaviour byte-identically.
+        autonomous: bool,
     },
     /// Periodic transfer functions (PXF): the first probe's `k = 0`
     /// sideband magnitude at the measure node at the first input
@@ -8789,6 +8834,10 @@ enum ExperimentPss {
         /// explicit 0) is the HB trajectory; > 0 (in
         /// `4*pxfHarmonics+1..=20000`) is a PSS trajectory.
         steps: usize,
+        /// Autonomous trajectory selection (`pxfAutonomous`): the
+        /// PAC arm's rule (one shared autonomous trajectory for
+        /// every probe column; `period` is the guess).
+        autonomous: bool,
     },
     /// Periodic noise (PNoise): the periodic noise density
     /// (V/sqrt(Hz), [`pnoise_node_density`]) at the measure node at
@@ -8835,6 +8884,10 @@ enum ExperimentPss {
         /// omitted spellings build the identical analysis); with
         /// referral off it is `0`.
         conversion_sideband: i32,
+        /// Autonomous trajectory selection (`pnoiseAutonomous`):
+        /// the PAC arm's rule; composes with input referral (the
+        /// derived axis is guarded at the solved `f0` in the core).
+        autonomous: bool,
     },
 }
 
@@ -8908,14 +8961,16 @@ enum ExperimentPss {
 /// mirroring the project validator's Noise check exactly. Finally
 /// the periodic-AC group: any PAC key (`pacPeriod`, `pacHarmonics`,
 /// `pacStartFrequency`, `pacStopFrequency`, `pacPoints`, the
-/// optional `pacInputSource`, or the optional `pacSteps`) with any
+/// optional `pacInputSource`, the optional `pacAutonomous`, or the
+/// optional `pacSteps`) with any
 /// driven key (driven wording
 /// first), autonomous key, HB key, DC key, Tran key, AC key, or
 /// `noiseFreq` is refused naming both modes
 /// ([`experiment_mutual_exclusion_refusal`] and analogs), before the
 /// PAC grouping or any PAC value; then the five required keys are
-/// all-or-none (the first present key -- `pacInputSource` or
-/// `pacSteps` alone counting as present and naming itself --
+/// all-or-none (the first present key -- `pacInputSource`,
+/// `pacAutonomous`, or `pacSteps` alone counting as present and
+/// naming itself --
 /// requires the first
 /// missing required key, in
 /// `pacPeriod`/`pacHarmonics`/`pacStartFrequency`/`pacStopFrequency`/`pacPoints`
@@ -8929,15 +8984,24 @@ enum ExperimentPss {
 /// absent, empty, or whitespace-only selects the core default first
 /// independent source at run time); then the progression
 /// bound `pacStopFrequency >= pacStartFrequency` (the validator's
-/// wording); then, last within the PAC stage, the optional
+/// wording); then the autonomous sub-stage (the landed validator's
+/// order: `pacAutonomous` as an optional boolean through
+/// [`experiment_autonomous_bool`], then the steps-required rule
+/// through [`experiment_autonomous_steps_required`] -- `true`
+/// without `pacSteps > 0` present is `-32602` in the validator's
+/// wording adapted to the direct path; this direct path carries
+/// no PAC DC-crossing mirror to skip, the core owning that bound
+/// at run time and the rho guard at the solved period when
+/// autonomous); then, last within the PAC stage, the optional
 /// `pacSteps` trajectory steps
 /// ([`optional_experiment_trajectory_steps`]: absent or 0 is the HB
-/// trajectory, > 0 (range `4*pacHarmonics+1..=20000`) a PSS
-/// trajectory), mirroring the project validator's PAC check exactly.
+/// trajectory, > 0 (range `4*pacHarmonics+1..=20000`, floor
+/// deferred to the core when autonomous) a PSS trajectory),
+/// mirroring the project validator's PAC check exactly.
 /// Finally the periodic-transfer-functions group: any PXF key
 /// (`pxfPeriod`, `pxfHarmonics`, `pxfInputSources`,
-/// `pxfStartFrequency`, `pxfStopFrequency`, `pxfPoints`, or the
-/// optional `pxfSteps`) with any
+/// `pxfStartFrequency`, `pxfStopFrequency`, `pxfPoints`, the
+/// optional `pxfAutonomous`, or the optional `pxfSteps`) with any
 /// driven key (driven wording first), autonomous key, HB key, DC
 /// key, Tran key, AC key, `noiseFreq`, or any PAC key is refused
 /// naming both modes
@@ -8963,18 +9027,28 @@ enum ExperimentPss {
 /// DC-crossing rejection (the swept log-spaced input frequencies
 /// reconstructed exactly as the core `ac_frequencies` builds them,
 /// refused when any lands on `f_in + k*f0 = 0` within the core
-/// relative tolerance `1e-9`); then, last within the PXF stage,
-/// the optional `pxfSteps` trajectory steps
+/// relative tolerance `1e-9`) -- SKIPPED when `pxfAutonomous` is
+/// `true` (peeked: the guess-period crossing is meaningless once
+/// the core solves the period, and the core's rho guard at the
+/// solved period owns it; a wrong-typed autonomous value is not
+/// `true`, so the mirror still runs and wins over the autonomous
+/// shape refusal, the validator's precedence); then the
+/// autonomous sub-stage (`pxfAutonomous` optional boolean, then
+/// the steps-required rule, [`experiment_autonomous_bool`]/
+/// [`experiment_autonomous_steps_required`]); then, last within
+/// the PXF stage, the optional `pxfSteps` trajectory steps
 /// ([`optional_experiment_trajectory_steps`]: absent or 0 is the HB
-/// trajectory, > 0 (range `4*pxfHarmonics+1..=20000`) a PSS
-/// trajectory; `pxfSteps` alone counts as PXF presence for the
-/// mutual exclusions and names itself against the first missing
-/// required key), mirroring the project validator's
-/// PXF check (`experiment_validate_optional_pxf_keys`) exactly.
+/// trajectory, > 0 (range `4*pxfHarmonics+1..=20000`, floor
+/// deferred to the core when autonomous) a PSS trajectory; `pxfSteps`
+/// alone counts as PXF presence for the mutual exclusions and
+/// names itself against the first missing required key),
+/// mirroring the project validator's PXF check
+/// (`experiment_validate_optional_pxf_keys`) exactly.
 /// Finally the periodic-noise group: any PNoise key
 /// (`pnoisePeriod`, `pnoiseHarmonics`, `pnoiseFreq`, the optional
 /// referral keys `pnoiseInputSource`/`pnoiseConversionSideband`,
-/// or the optional `pnoiseSteps`) with any
+/// the optional `pnoiseAutonomous`, or the optional `pnoiseSteps`)
+/// with any
 /// driven key (driven wording first), autonomous key, HB key, DC
 /// key, Tran key, AC key, `noiseFreq`, any PAC key, or any PXF key
 /// is refused naming both modes
@@ -8989,8 +9063,10 @@ enum ExperimentPss {
 /// a bounded integer 1..=10 ([`required_hb_harmonics_for`]) between
 /// them; then the validator's mirrored DC-crossing rejection (the
 /// single output frequency refused when it lands on
-/// `f + k*f0 = 0` within the core relative tolerance `1e-9`); then
-/// the referral sub-stage (the landed validator's order):
+/// `f + k*f0 = 0` within the core relative tolerance `1e-9`) --
+/// SKIPPED when `pnoiseAutonomous` is `true` (peeked, the PXF
+/// stage's rule); then the referral sub-stage (the landed
+/// validator's order):
 /// `pnoiseInputSource` as a string, non-blank refused as a
 /// pure value (referral has no default probe, unlike
 /// `pacInputSource`); `pnoiseConversionSideband` as a signed
@@ -9000,12 +9076,16 @@ enum ExperimentPss {
 /// refused by name (an explicit `0` without a probe stays valid,
 /// the carrier referral-off pair, exactly as the validator and
 /// core pair rules); then, with a probe, the derived
-/// `f_in = pnoiseFreq - κ*f0` finite-and-positive bound and the
-/// derived-axis DC-crossing mirror (exact core tolerance/formula);
-/// then, last within the PNoise stage, the optional `pnoiseSteps`
-/// trajectory steps ([`optional_experiment_trajectory_steps`]:
-/// absent or 0 is the HB trajectory, > 0 (range
-/// `4*pnoiseHarmonics+1..=20000`) a PSS trajectory; `pnoiseSteps`
+/// `f_in = pnoiseFreq - κ*f0` finite-and-positive bound (unchanged
+/// when autonomous -- the landed validator keeps it) and the
+/// derived-axis DC-crossing mirror (exact core tolerance/formula;
+/// SKIPPED when `pnoiseAutonomous` is `true`); then the autonomous
+/// sub-stage (`pnoiseAutonomous` optional boolean, then the
+/// steps-required rule); then, last within the PNoise stage, the
+/// optional `pnoiseSteps` trajectory steps
+/// ([`optional_experiment_trajectory_steps`]: absent or 0 is the
+/// HB trajectory, > 0 (range `4*pnoiseHarmonics+1..=20000`, floor
+/// deferred to the core when autonomous) a PSS trajectory; `pnoiseSteps`
 /// alone counts as PNoise presence for the mutual exclusions and
 /// names itself against the first missing required key),
 /// mirroring the project validator's PNoise check
@@ -9347,6 +9427,9 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     // value. A present prior mode that was invalid already refused
     // above (its pairing/values stage), so validated-value presence
     // here is exactly the prior mode's presence.
+    let pac_autonomous_present = object.get("pacAutonomous").is_some();
+    let pxf_autonomous_present = object.get("pxfAutonomous").is_some();
+    let pnoise_autonomous_present = object.get("pnoiseAutonomous").is_some();
     let pac_steps_present = object.get("pacSteps").is_some();
     let pxf_steps_present = object.get("pxfSteps").is_some();
     let pnoise_steps_present = object.get("pnoiseSteps").is_some();
@@ -9359,6 +9442,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         ("pacStopFrequency", object.get("pacStopFrequency")),
         ("pacPoints", object.get("pacPoints")),
         ("pacInputSource", object.get("pacInputSource")),
+        ("pacAutonomous", object.get("pacAutonomous")),
         ("pacSteps", object.get("pacSteps")),
     ];
     let pac_present = pac_keys.iter().any(|(_, value)| value.is_some());
@@ -9367,7 +9451,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "pssPeriod",
             "pssPeriod/pssTimeStep",
             "pacPeriod",
-            pac_keys_spelling(pac_steps_present),
+            pac_keys_spelling(pac_autonomous_present, pac_steps_present),
         ));
     }
     if pac_present && autonomous_values.is_some() {
@@ -9375,7 +9459,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "pssAutoPeriod",
             "pssAutoPeriod/pssAutoTimeStep",
             "pacPeriod",
-            pac_keys_spelling(pac_steps_present),
+            pac_keys_spelling(pac_autonomous_present, pac_steps_present),
         ));
     }
     if pac_present && hb_values.is_some() {
@@ -9383,7 +9467,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "hbPeriod",
             "hbPeriod/hbHarmonics",
             "pacPeriod",
-            pac_keys_spelling(pac_steps_present),
+            pac_keys_spelling(pac_autonomous_present, pac_steps_present),
         ));
     }
     if pac_present && dc_values.is_some() {
@@ -9391,7 +9475,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "dcSource",
             "dcSource/dcStart/dcStop/dcStep",
             "pacPeriod",
-            pac_keys_spelling(pac_steps_present),
+            pac_keys_spelling(pac_autonomous_present, pac_steps_present),
         ));
     }
     if pac_present && tran_values.is_some() {
@@ -9399,7 +9483,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "tranStop",
             "tranStop/tranStep",
             "pacPeriod",
-            pac_keys_spelling(pac_steps_present),
+            pac_keys_spelling(pac_autonomous_present, pac_steps_present),
         ));
     }
     if pac_present && ac_values.is_some() {
@@ -9407,7 +9491,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "acFreq",
             "acFreq",
             "pacPeriod",
-            pac_keys_spelling(pac_steps_present),
+            pac_keys_spelling(pac_autonomous_present, pac_steps_present),
         ));
     }
     if pac_present && noise_values.is_some() {
@@ -9415,7 +9499,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "noiseFreq",
             "noiseFreq",
             "pacPeriod",
-            pac_keys_spelling(pac_steps_present),
+            pac_keys_spelling(pac_autonomous_present, pac_steps_present),
         ));
     }
     let pac_values = if pac_present {
@@ -9471,10 +9555,32 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
                  and pacStopFrequency '{stop}'"
             ));
         }
+        // The autonomous sub-stage (the landed validator's
+        // order: after the PAC values including the progression
+        // bound, before the trajectory steps): `pacAutonomous`
+        // selects the autonomous-PSS shooting trajectory at the
+        // steps below, with `pacPeriod` only the initial-period
+        // GUESS (the core solves the period; the rho guard and
+        // work cap apply at the solved period in the core). This
+        // direct path carries no guess-period PAC DC-crossing
+        // mirror (the core owns that bound at run time, as for
+        // `simulate` pac), so there is no mirror to skip here;
+        // the store validator's saved-spec PAC DC mirror is
+        // likewise skipped when `pacAutonomous` is true. Absent
+        // or explicit `false` is the legacy trajectory
+        // byte-identically.
+        let autonomous = experiment_autonomous_bool(object, "pacAutonomous")?;
+        experiment_autonomous_steps_required(object, "pacAutonomous", "pacSteps", autonomous)?;
         // The optional trajectory-steps key, last within the PAC
-        // group (the validator's sub-stage order).
-        let steps =
-            optional_experiment_trajectory_steps(object, "pacSteps", "pacHarmonics", harmonics)?;
+        // group (the validator's sub-stage order); the steps
+        // floor is deferred to the core when autonomous.
+        let steps = optional_experiment_trajectory_steps(
+            object,
+            "pacSteps",
+            "pacHarmonics",
+            harmonics,
+            autonomous,
+        )?;
         Some(ExperimentPss::Pac {
             period,
             harmonics,
@@ -9483,6 +9589,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             stop,
             points,
             steps,
+            autonomous,
         })
     } else {
         None
@@ -9505,6 +9612,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         ("pxfStartFrequency", object.get("pxfStartFrequency")),
         ("pxfStopFrequency", object.get("pxfStopFrequency")),
         ("pxfPoints", object.get("pxfPoints")),
+        ("pxfAutonomous", object.get("pxfAutonomous")),
         ("pxfSteps", object.get("pxfSteps")),
     ];
     let pxf_present = pxf_keys.iter().any(|(_, value)| value.is_some());
@@ -9513,7 +9621,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "pssPeriod",
             "pssPeriod/pssTimeStep",
             "pxfPeriod",
-            pxf_keys_spelling(pxf_steps_present),
+            pxf_keys_spelling(pxf_autonomous_present, pxf_steps_present),
         ));
     }
     if pxf_present && autonomous_values.is_some() {
@@ -9521,7 +9629,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "pssAutoPeriod",
             "pssAutoPeriod/pssAutoTimeStep",
             "pxfPeriod",
-            pxf_keys_spelling(pxf_steps_present),
+            pxf_keys_spelling(pxf_autonomous_present, pxf_steps_present),
         ));
     }
     if pxf_present && hb_values.is_some() {
@@ -9529,7 +9637,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "hbPeriod",
             "hbPeriod/hbHarmonics",
             "pxfPeriod",
-            pxf_keys_spelling(pxf_steps_present),
+            pxf_keys_spelling(pxf_autonomous_present, pxf_steps_present),
         ));
     }
     if pxf_present && dc_values.is_some() {
@@ -9537,7 +9645,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "dcSource",
             "dcSource/dcStart/dcStop/dcStep",
             "pxfPeriod",
-            pxf_keys_spelling(pxf_steps_present),
+            pxf_keys_spelling(pxf_autonomous_present, pxf_steps_present),
         ));
     }
     if pxf_present && tran_values.is_some() {
@@ -9545,7 +9653,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "tranStop",
             "tranStop/tranStep",
             "pxfPeriod",
-            pxf_keys_spelling(pxf_steps_present),
+            pxf_keys_spelling(pxf_autonomous_present, pxf_steps_present),
         ));
     }
     if pxf_present && ac_values.is_some() {
@@ -9553,7 +9661,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "acFreq",
             "acFreq",
             "pxfPeriod",
-            pxf_keys_spelling(pxf_steps_present),
+            pxf_keys_spelling(pxf_autonomous_present, pxf_steps_present),
         ));
     }
     if pxf_present && noise_values.is_some() {
@@ -9561,15 +9669,15 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "noiseFreq",
             "noiseFreq",
             "pxfPeriod",
-            pxf_keys_spelling(pxf_steps_present),
+            pxf_keys_spelling(pxf_autonomous_present, pxf_steps_present),
         ));
     }
     if pxf_present && pac_values.is_some() {
         return Err(experiment_mutual_exclusion_refusal(
             "pacPeriod",
-            pac_keys_spelling(pac_steps_present),
+            pac_keys_spelling(pac_autonomous_present, pac_steps_present),
             "pxfPeriod",
-            pxf_keys_spelling(pxf_steps_present),
+            pxf_keys_spelling(pxf_autonomous_present, pxf_steps_present),
         ));
     }
     let pxf_values = if pxf_present {
@@ -9613,13 +9721,36 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
                  and pxfStopFrequency '{stop}'"
             ));
         }
-        if let Some(message) = pxf_dc_crossing_refusal(period, harmonics, start, stop, points) {
+        // The guess-period DC-crossing mirror is SKIPPED for an
+        // autonomous run (peeked `true`: `pxfPeriod` is then only
+        // the initial-period guess and the core's rho guard at
+        // the solved period owns the crossing bound -- the landed
+        // validator split). A wrong-typed autonomous value is not
+        // `true`, so the mirror still runs here and wins over the
+        // autonomous shape refusal below (the validator's
+        // precedence: PXF values, including the DC bound unless
+        // autonomous, win over the autonomous values).
+        let autonomous_peek = matches!(object.get("pxfAutonomous"), Some(JsonValue::Bool(true)));
+        if !autonomous_peek
+            && let Some(message) = pxf_dc_crossing_refusal(period, harmonics, start, stop, points)
+        {
             return Err(message);
         }
+        // The autonomous sub-stage (shape, then the
+        // steps-required rule), after the PXF values and before
+        // the trajectory steps (the validator's order).
+        let autonomous = experiment_autonomous_bool(object, "pxfAutonomous")?;
+        experiment_autonomous_steps_required(object, "pxfAutonomous", "pxfSteps", autonomous)?;
         // The optional trajectory-steps key, last within the PXF
-        // group (the validator's sub-stage order).
-        let steps =
-            optional_experiment_trajectory_steps(object, "pxfSteps", "pxfHarmonics", harmonics)?;
+        // group (the validator's sub-stage order); the steps
+        // floor is deferred to the core when autonomous.
+        let steps = optional_experiment_trajectory_steps(
+            object,
+            "pxfSteps",
+            "pxfHarmonics",
+            harmonics,
+            autonomous,
+        )?;
         Some(ExperimentPss::Pxf {
             period,
             harmonics,
@@ -9628,6 +9759,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             stop,
             points,
             steps,
+            autonomous,
         })
     } else {
         None
@@ -9655,6 +9787,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "pnoiseConversionSideband",
             object.get("pnoiseConversionSideband"),
         ),
+        ("pnoiseAutonomous", object.get("pnoiseAutonomous")),
         ("pnoiseSteps", object.get("pnoiseSteps")),
     ];
     let pnoise_present = pnoise_keys.iter().any(|(_, value)| value.is_some());
@@ -9666,6 +9799,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             &pnoise_keys_spelling(
                 pnoise_input_present,
                 pnoise_sideband_present,
+                pnoise_autonomous_present,
                 pnoise_steps_present,
             ),
         ));
@@ -9678,6 +9812,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             &pnoise_keys_spelling(
                 pnoise_input_present,
                 pnoise_sideband_present,
+                pnoise_autonomous_present,
                 pnoise_steps_present,
             ),
         ));
@@ -9690,6 +9825,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             &pnoise_keys_spelling(
                 pnoise_input_present,
                 pnoise_sideband_present,
+                pnoise_autonomous_present,
                 pnoise_steps_present,
             ),
         ));
@@ -9702,6 +9838,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             &pnoise_keys_spelling(
                 pnoise_input_present,
                 pnoise_sideband_present,
+                pnoise_autonomous_present,
                 pnoise_steps_present,
             ),
         ));
@@ -9714,6 +9851,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             &pnoise_keys_spelling(
                 pnoise_input_present,
                 pnoise_sideband_present,
+                pnoise_autonomous_present,
                 pnoise_steps_present,
             ),
         ));
@@ -9726,6 +9864,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             &pnoise_keys_spelling(
                 pnoise_input_present,
                 pnoise_sideband_present,
+                pnoise_autonomous_present,
                 pnoise_steps_present,
             ),
         ));
@@ -9738,6 +9877,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             &pnoise_keys_spelling(
                 pnoise_input_present,
                 pnoise_sideband_present,
+                pnoise_autonomous_present,
                 pnoise_steps_present,
             ),
         ));
@@ -9745,11 +9885,12 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     if pnoise_present && pac_values.is_some() {
         return Err(experiment_mutual_exclusion_refusal(
             "pacPeriod",
-            pac_keys_spelling(pac_steps_present),
+            pac_keys_spelling(pac_autonomous_present, pac_steps_present),
             "pnoisePeriod",
             &pnoise_keys_spelling(
                 pnoise_input_present,
                 pnoise_sideband_present,
+                pnoise_autonomous_present,
                 pnoise_steps_present,
             ),
         ));
@@ -9757,11 +9898,12 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     if pnoise_present && pxf_values.is_some() {
         return Err(experiment_mutual_exclusion_refusal(
             "pxfPeriod",
-            pxf_keys_spelling(pxf_steps_present),
+            pxf_keys_spelling(pxf_autonomous_present, pxf_steps_present),
             "pnoisePeriod",
             &pnoise_keys_spelling(
                 pnoise_input_present,
                 pnoise_sideband_present,
+                pnoise_autonomous_present,
                 pnoise_steps_present,
             ),
         ));
@@ -9796,7 +9938,14 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         let period = required_positive_finite_number(object, "pnoisePeriod")?;
         let harmonics = required_hb_harmonics_for(object, "pnoiseHarmonics")?;
         let freq = required_positive_finite_number(object, "pnoiseFreq")?;
-        if let Some(message) = pnoise_dc_crossing_refusal(period, harmonics, freq) {
+        // The guess-period output DC-crossing mirror is SKIPPED
+        // for an autonomous run (peeked `true` -- see the PXF
+        // stage's note; the core's rho guard at the solved
+        // period owns the crossing bound).
+        let autonomous_peek = matches!(object.get("pnoiseAutonomous"), Some(JsonValue::Bool(true)));
+        if !autonomous_peek
+            && let Some(message) = pnoise_dc_crossing_refusal(period, harmonics, freq)
+        {
             return Err(message);
         }
         // Referral sub-stage, mirroring the landed validator
@@ -9854,19 +10003,41 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
                  absent with pnoiseInputSource absent for referral off"
             ));
         }
+        // The derived-axis DC-crossing mirror is likewise
+        // skipped for an autonomous run (peeked `true`; the
+        // derived positivity bound inside the helper is
+        // unchanged -- the landed validator keeps it, and the
+        // core guards the derived axis at the solved `f0`).
         if input_source.is_some()
-            && let Some(message) =
-                pnoise_referral_derived_refusal(period, harmonics, freq, conversion_sideband)
+            && let Some(message) = pnoise_referral_derived_refusal(
+                period,
+                harmonics,
+                freq,
+                conversion_sideband,
+                autonomous_peek,
+            )
         {
             return Err(message);
         }
+        // The autonomous sub-stage (shape, then the
+        // steps-required rule), after the referral values and
+        // before the trajectory steps (the validator's order).
+        let autonomous = experiment_autonomous_bool(object, "pnoiseAutonomous")?;
+        experiment_autonomous_steps_required(
+            object,
+            "pnoiseAutonomous",
+            "pnoiseSteps",
+            autonomous,
+        )?;
         // The optional trajectory-steps key, last within the
-        // PNoise group (the validator's sub-stage order).
+        // PNoise group (the validator's sub-stage order); the
+        // steps floor is deferred to the core when autonomous.
         let steps = optional_experiment_trajectory_steps(
             object,
             "pnoiseSteps",
             "pnoiseHarmonics",
             harmonics,
+            autonomous,
         )?;
         Some(ExperimentPss::Pnoise {
             period,
@@ -9875,6 +10046,7 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             steps,
             input_source,
             conversion_sideband,
+            autonomous,
         })
     } else {
         None
@@ -10026,11 +10198,18 @@ fn pnoise_dc_crossing_refusal(period: f64, harmonics: usize, freq: f64) -> Optio
 /// from the parsed numbers (the direct-call precedent above).
 /// Mirrors `experiment_validate_optional_pnoise_keys` in
 /// `icstudio-project` exactly, including the sideband order.
+/// When `skip_dc_crossing` is set (an autonomous run: the period
+/// is only the guess, so a guess-`f0` derived crossing is
+/// meaningless and the core's rho guard at the solved `f0` owns
+/// it -- the landed validator split) the DC-crossing loop is
+/// skipped; the derived positivity bound is unchanged (the
+/// validator keeps it).
 fn pnoise_referral_derived_refusal(
     period: f64,
     harmonics: usize,
     freq: f64,
     conversion_sideband: i32,
+    skip_dc_crossing: bool,
 ) -> Option<String> {
     let f0 = 1.0 / period;
     let derived = freq - conversion_sideband as f64 * f0;
@@ -10045,6 +10224,9 @@ fn pnoise_referral_derived_refusal(
              pnoiseConversionSideband/pnoiseFreq pair whose derived f_in is \
              positive"
         ));
+    }
+    if skip_dc_crossing {
+        return None;
     }
     for k in -(harmonics as i64)..=(harmonics as i64) {
         let crossing = -(k as f64) * f0;
@@ -10162,6 +10344,7 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             stop,
             points,
             steps,
+            autonomous,
         }) => Analysis::Pac {
             period,
             harmonics,
@@ -10172,9 +10355,11 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             // 0 (absent or explicit 0) is the HB trajectory legacy;
             // > 0 selects the PSS shooting trajectory.
             trajectory_steps: steps,
-            // Experiments gain NO `autonomous` argument (deferred):
-            // mechanical `false` keeps the legacy trajectory.
-            autonomous: false,
+            // `pacAutonomous` (validated above: true requires
+            // steps > 0): `period` is then only the guess and the
+            // core solves the period; false/absent keeps the
+            // legacy HB/driven-PSS trajectory byte-identically.
+            autonomous,
         },
         Some(ExperimentPss::Pxf {
             period,
@@ -10184,6 +10369,7 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             stop,
             points,
             steps,
+            autonomous,
         }) => Analysis::Pxf {
             period,
             harmonics,
@@ -10194,8 +10380,8 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             // 0 (absent or explicit 0) is the HB trajectory legacy;
             // > 0 selects the PSS shooting trajectory.
             trajectory_steps: steps,
-            // Experiments gain NO `autonomous` argument (deferred).
-            autonomous: false,
+            // `pxfAutonomous`: the PAC arm's rule.
+            autonomous,
         },
         Some(ExperimentPss::Pnoise {
             period,
@@ -10204,6 +10390,7 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             steps,
             input_source,
             conversion_sideband,
+            autonomous,
         }) => Analysis::Pnoise {
             period,
             harmonics,
@@ -10223,8 +10410,9 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             // core-at-run.
             input_source,
             conversion_sideband,
-            // Experiments gain NO `autonomous` argument (deferred).
-            autonomous: false,
+            // `pnoiseAutonomous`: the PAC arm's rule; referral
+            // composes with autonomous at the solved `f0`.
+            autonomous,
         },
         None => Analysis::Op,
     }
@@ -10376,7 +10564,7 @@ fn bound_experiment_analysis<'a>(
 /// the Noise argument appends `,"noiseFreq":<number>` last, after the
 /// AC argument's position, with the number in the shared history
 /// spelling; the PAC group appends
-/// `,"pacPeriod":<number>,"pacHarmonics":<int>[,"pacInputSource":"<escaped>"],"pacStartFrequency":<number>,"pacStopFrequency":<number>,"pacPoints":<int>[,"pacSteps":<int>]`
+/// `,"pacPeriod":<number>,"pacHarmonics":<int>[,"pacInputSource":"<escaped>"],"pacStartFrequency":<number>,"pacStopFrequency":<number>,"pacPoints":<int>[,"pacAutonomous":true][,"pacSteps":<int>]`
 /// last, after the Noise argument's position, with the numbers in the
 /// shared history spelling, the counts as plain integers, and the
 /// `pacInputSource` member present only when the typed source is
@@ -10385,18 +10573,21 @@ fn bound_experiment_analysis<'a>(
 /// explicit empty one produce the identical descriptor and hash;
 /// a whitespace-only source is non-empty as typed and spells its
 /// member, while still resolving to the core default at run time);
-/// the `pacSteps` member is present only when the PSS trajectory
+/// the `pacAutonomous` member is present only when the autonomous
+/// trajectory was selected (`autonomous` true), before the steps
+/// member; the `pacSteps` member is present only when the PSS trajectory
 /// was selected (`steps` > 0), so absent and explicit 0 produce
 /// the identical legacy descriptor and hash; the PXF group appends
-/// `,"pxfPeriod":<number>,"pxfHarmonics":<int>,"pxfInputSources":[<escaped>,...],"pxfStartFrequency":<number>,"pxfStopFrequency":<number>,"pxfPoints":<int>[,"pxfSteps":<int>]`
+/// `,"pxfPeriod":<number>,"pxfHarmonics":<int>,"pxfInputSources":[<escaped>,...],"pxfStartFrequency":<number>,"pxfStopFrequency":<number>,"pxfPoints":<int>[,"pxfAutonomous":true][,"pxfSteps":<int>]`
 /// last, after the PAC group's position, with the numbers in the
 /// shared history spelling, the counts as plain integers, and the
 /// probe list as a JSON array with no spaces, each name spelled
 /// exactly as typed through [`json_string`] and list order
 /// preserved (the first entry is the measured probe), the
-/// `pxfSteps` member present only when `steps` > 0 as for PAC; the PNoise
+/// `pxfAutonomous` member present only when `autonomous` is true
+/// and the `pxfSteps` member present only when `steps` > 0 as for PAC; the PNoise
 /// group appends
-/// `,"pnoisePeriod":<number>,"pnoiseHarmonics":<int>,"pnoiseFreq":<number>[,"pnoiseInputSource":"<escaped>","pnoiseConversionSideband":<int>][,"pnoiseSteps":<int>]`
+/// `,"pnoisePeriod":<number>,"pnoiseHarmonics":<int>,"pnoiseFreq":<number>[,"pnoiseInputSource":"<escaped>","pnoiseConversionSideband":<int>][,"pnoiseAutonomous":true][,"pnoiseSteps":<int>]`
 /// last, after the PXF group's position, with the numbers in the
 /// shared history spelling and the count as a plain integer, the
 /// referral members both present only when referral is on (a probe
@@ -10404,8 +10595,10 @@ fn bound_experiment_analysis<'a>(
 /// members whenever a probe is present, the sideband at its parsed
 /// integer including the carrier `0`, so explicit `0` and omitted
 /// hash identically; the probe spelled exactly as typed through
-/// [`json_string`]), the `pnoiseSteps` member present only when
-/// `steps` > 0 as for PAC, after the referral members.
+/// [`json_string`]), the `pnoiseAutonomous` member present only
+/// when `autonomous` is true and the `pnoiseSteps` member present
+/// only when `steps` > 0 as for PAC, both after the referral
+/// members (autonomous before steps).
 /// Callers apply this after
 /// [`with_optional_supply_descriptor`], so the mode lands last, after
 /// `supplySource`/`supplyVolts` when present (the four pairs and the
@@ -10503,6 +10696,7 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
             stop,
             points,
             steps,
+            autonomous,
         }) => {
             let mut extended = descriptor;
             debug_assert!(extended.ends_with('}'));
@@ -10522,6 +10716,14 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
                 experiment_history_number(*start),
                 experiment_history_number(*stop)
             ));
+            // The autonomous member is present only when the
+            // autonomous trajectory was selected (`autonomous`
+            // true), before the steps member (the validator's
+            // key order): absent and explicit false both spell
+            // nothing (byte-identical legacy descriptor and hash).
+            if *autonomous {
+                extended.push_str(",\"pacAutonomous\":true");
+            }
             // The steps member is present only for a PSS trajectory
             // (`steps` > 0): absent and explicit 0 both spell nothing
             // (byte-identical legacy descriptor and hash).
@@ -10539,6 +10741,7 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
             stop,
             points,
             steps,
+            autonomous,
         }) => {
             let mut extended = descriptor;
             debug_assert!(extended.ends_with('}'));
@@ -10555,6 +10758,14 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
                 experiment_history_number(*start),
                 experiment_history_number(*stop)
             ));
+            // The autonomous member is present only when the
+            // autonomous trajectory was selected (`autonomous`
+            // true), before the steps member (the validator's
+            // key order): absent and explicit false both spell
+            // nothing (byte-identical legacy descriptor and hash).
+            if *autonomous {
+                extended.push_str(",\"pxfAutonomous\":true");
+            }
             // The steps member is present only for a PSS trajectory
             // (`steps` > 0): absent and explicit 0 both spell nothing
             // (byte-identical legacy descriptor and hash).
@@ -10571,6 +10782,7 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
             steps,
             input_source,
             conversion_sideband,
+            autonomous,
         }) => {
             let mut extended = descriptor;
             debug_assert!(extended.ends_with('}'));
@@ -10592,6 +10804,15 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
                     json_string(source),
                     conversion_sideband
                 ));
+            }
+            // The autonomous member is present only when the
+            // autonomous trajectory was selected (`autonomous`
+            // true), after the referral members and before the
+            // steps member (the validator's key order): absent
+            // and explicit false both spell nothing
+            // (byte-identical legacy descriptor and hash).
+            if *autonomous {
+                extended.push_str(",\"pnoiseAutonomous\":true");
             }
             // The steps member is present only for a PSS trajectory
             // (`steps` > 0): absent and explicit 0 both spell nothing
@@ -11229,6 +11450,64 @@ fn optional_trajectory_steps(object: &JsonValue, key: &str) -> Result<usize, Str
     }
 }
 
+/// Reads an optional experiment autonomous flag (`pacAutonomous`/
+/// `pxfAutonomous`/`pnoiseAutonomous` for the `experiment.*`
+/// PAC/PXF/PNoise groups) through the shared [`optional_bool`]
+/// precedent (the `simulate` `autonomous` parse): absent is `false`
+/// (the legacy trajectory byte-identically); a present value must
+/// be a JSON boolean, and a wrong-typed value (including `null`,
+/// `1`, or `"true"`) is `-32602` naming the field as
+/// `invalid '<key>': JSON value is not a boolean; expected a
+/// boolean` (the `simulate` autonomous wording; the store
+/// validator's saved-spec wording is `'<key>' must be a boolean`).
+fn experiment_autonomous_bool(object: &JsonValue, key: &str) -> Result<bool, String> {
+    match optional_bool(object, key) {
+        Ok(value) => Ok(value),
+        Err(message) => Err(format!("invalid '{key}': {message}; expected a boolean")),
+    }
+}
+
+/// The steps-required rule for an autonomous experiment run (the
+/// landed project validator's
+/// `experiment_validate_autonomous_steps_required`, adapted to the
+/// direct-path wording precedent): `autonomous == true` requires
+/// the mode's steps key present and positive -- absent or `0` is
+/// `-32602` with the validator's wording `'<autonomous_key>'
+/// requires '<steps_key>'; <autonomous_key> is true while
+/// <steps_key> is absent or 0, <steps_key> must be present and
+/// positive when <autonomous_key> is true`. The rule reads the
+/// steps integer through [`optional_usize`], so a wrong-typed
+/// steps value names the direct steps shape refusal here
+/// (identical wording to the steps stage, which runs next); a
+/// positive count below the `4*H + 1` floor passes this stage
+/// and, for autonomous runs, the floor itself is deferred to the
+/// core at the solved period (see
+/// [`optional_experiment_trajectory_steps`]). Runs after the
+/// mode's values (and, within PNoise, its referral values) and
+/// before the steps values.
+fn experiment_autonomous_steps_required(
+    object: &JsonValue,
+    autonomous_key: &str,
+    steps_key: &str,
+    autonomous: bool,
+) -> Result<(), String> {
+    if !autonomous {
+        return Ok(());
+    }
+    let required = format!(
+        "'{autonomous_key}' requires '{steps_key}'; \
+         {autonomous_key} is true while {steps_key} is absent or 0, \
+         {steps_key} must be present and positive when {autonomous_key} is true"
+    );
+    match optional_usize(object, steps_key, 0) {
+        Ok(0) => Err(required),
+        Ok(_) => Ok(()),
+        Err(message) => Err(format!(
+            "invalid '{steps_key}': {message}; expected a non-negative integer"
+        )),
+    }
+}
+
 /// Reads an optional experiment trajectory-step count (`pacSteps`/
 /// `pxfSteps`/`pnoiseSteps` for the `experiment.*` PAC/PXF/PNoise
 /// groups): absent is `0` (the HB legacy trajectory), and a present
@@ -11248,11 +11527,17 @@ fn optional_trajectory_steps(object: &JsonValue, key: &str) -> Result<usize, Str
 /// [`optional_experiment_pss`]). `harmonics` is the mode's already
 /// validated retained-harmonic count and `harmonics_label` its
 /// argument name (`pacHarmonics`/`pxfHarmonics`/`pnoiseHarmonics`).
+/// When `autonomous` is true the floor `4*harmonics + 1` is
+/// deferred to the core at the solved period (the landed
+/// validator's split: integer/range still checked here, the core
+/// names the autonomous floor at run time), so only the range
+/// mirror above runs.
 fn optional_experiment_trajectory_steps(
     object: &JsonValue,
     key: &str,
     harmonics_label: &str,
     harmonics: usize,
+    autonomous: bool,
 ) -> Result<usize, String> {
     let steps = optional_trajectory_steps(object, key)?;
     if steps > 20_000 {
@@ -11260,7 +11545,7 @@ fn optional_experiment_trajectory_steps(
             "'{key}' must be between 0 and 20000, found '{steps}'"
         ));
     }
-    if steps > 0 {
+    if !autonomous && steps > 0 {
         let minimum = 4 * harmonics + 1;
         if steps < minimum {
             return Err(format!(

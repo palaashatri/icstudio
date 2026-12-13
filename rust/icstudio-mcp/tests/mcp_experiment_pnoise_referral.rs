@@ -1130,9 +1130,18 @@ fn experiment_tools_list_the_referral_properties_additively() {
             index_of("pnoiseInputSource") + 1,
             "{name}: {keys:?}"
         );
+        // `pnoiseSteps` follows `pnoiseAutonomous` (the
+        // autonomous experiment slice inserted it between the
+        // conversion sideband and the steps); referral placement
+        // itself is unchanged.
+        assert_eq!(
+            index_of("pnoiseAutonomous"),
+            index_of("pnoiseConversionSideband") + 1,
+            "{name}: {keys:?}"
+        );
         assert_eq!(
             index_of("pnoiseSteps"),
-            index_of("pnoiseConversionSideband") + 1,
+            index_of("pnoiseAutonomous") + 1,
             "{name}: {keys:?}"
         );
         let required: Vec<&str> = schema
