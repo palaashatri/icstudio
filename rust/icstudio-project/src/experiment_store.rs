@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseSteps?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseSteps?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseSteps?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseSteps?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, dcSource?, dcStart?, dcStop?, dcStep?, tranStop?, tranStep?, acFreq?, noiseFreq?, pacPeriod?, pacHarmonics?, pacStartFrequency?, pacStopFrequency?, pacPoints?, pacInputSource?, pacSteps?, pxfPeriod?, pxfHarmonics?, pxfInputSources?, pxfStartFrequency?, pxfStopFrequency?, pxfPoints?, pxfSteps?, pnoisePeriod?, pnoiseHarmonics?, pnoiseFreq?, pnoiseSteps?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -452,7 +452,8 @@
 //! seconds, retained sideband count, and a log-spaced input-frequency
 //! sweep from `pacStartFrequency` to `pacStopFrequency` over
 //! `pacPoints` points -- threaded into every measure evaluation by
-//! the surfaces as a periodic-AC run about the HB trajectory whose
+//! the surfaces as a periodic-AC run about the trajectory
+//! selected by the optional `pacSteps` key (see below) whose
 //! measure value is the documented invented-but-precise PAC measure
 //! definition: the `k = 0` sideband magnitude at the measure node at
 //! the first input frequency, which is `pacStartFrequency` by the
@@ -550,7 +551,8 @@
 //! driven in turn, and a log-spaced input-frequency sweep from
 //! `pxfStartFrequency` to `pxfStopFrequency` over `pxfPoints`
 //! points per probe -- threaded into every measure evaluation by
-//! the surfaces as a PXF run about the HB trajectory whose measure
+//! the surfaces as a PXF run about the trajectory selected by
+//! the optional `pxfSteps` key (see below) whose measure
 //! value is the documented invented-but-precise PXF definition:
 //! the FIRST probe's `k = 0` sideband magnitude at the measure
 //! node at the first input frequency, which is
@@ -668,9 +670,9 @@
 //! periodic-noise (PNoise) stimulus -- LO period in seconds,
 //! retained sideband count, and a single output frequency in
 //! hertz -- threaded into every measure evaluation by the
-//! surfaces as a PNoise run about the HB trajectory (experiments
-//! are HB-trajectory only; PSS-trajectory PNoise experiments are
-//! deferred and no trajectory selection is stored here) whose
+//! surfaces as a PNoise run about the trajectory selected by
+//! the optional `pnoiseSteps` key (see the trajectory-steps
+//! paragraph below; absent/`0` is the HB trajectory) whose
 //! measure value is the documented invented-but-precise PNoise
 //! definition: the output-referred periodic noise density
 //! `sqrt(PSD)` in V/sqrt(Hz) at the measure node at `pnoiseFreq`,
@@ -750,6 +752,69 @@
 //! grouping, which wins over the PNoise values, which win over
 //! `persist`.
 //!
+//! A spec in a PAC, PXF, or PNoise measure mode may also carry
+//! that mode's optional trajectory-steps key -- `pacSteps`,
+//! `pxfSteps`, or `pnoiseSteps`, each independent and
+//! presence-keyed within its mode, after that mode's existing
+//! keys (`pacInputSource`, `pxfPoints`, and `pnoiseFreq`
+//! respectively) and before the next mode and `persist`.
+//! Absent is `0`: the HB trajectory, byte-identical legacy
+//! everywhere (stored bytes, and the legacy mutual-exclusion
+//! group spellings, are unchanged when no steps key is present).
+//! An explicit `0` is semantically identical to absent (the HB
+//! trajectory) but is stored verbatim like every other key; this
+//! validator only stores keys, so whether a surface folds an
+//! explicit `0` into its run descriptor/identity is the surface
+//! layer's decision (the recommended descriptor-fragment
+//! position is steps right after the mode's last existing key,
+//! mirroring this key order). A positive count selects the
+//! driven-PSS shooting trajectory at that many steps per period
+//! for that mode's run. When present, the key must be an
+//! unsigned integer through [`experiment_integer_value`]
+//! (otherwise `'<key>' must be an unsigned 64-bit integer`, for a
+//! present string, `null`, boolean, non-finite number text such
+//! as `1e999`, negative, or non-integer number) in `0..=20000`
+//! (otherwise `'<key>' must be between 0 and 20000, found
+//! '<text>'`, the harmonics/points range wording), and the
+//! floor mirrors the core's `PacTrajectory::validate` in
+//! `icstudio-spice`'s `pac` module exactly (the same validation
+//! the PNoise trajectory entry runs): `0` is always floor-valid
+//! (the HB trajectory), while a positive count must be at least
+//! `4*H + 1` for the same spec's mode harmonics `H` (otherwise
+//! `'<key>' must be 0 or at least <minimum> (4*<mode harmonics
+//! key> + 1), found '<text>'`, using the same spec's
+//! `pacHarmonics`/`pxfHarmonics`/`pnoiseHarmonics` value; the
+//! floor check is skipped when that harmonics key is absent
+//! from the spec, because the mode grouping refusal fires
+//! first). Ordering within each mode group is mutual exclusion
+//! (the steps key alone counts as mode presence, so steps alone
+//! with any prior selection in the driven, autonomous, HB, DC,
+//! tran, AC, noise, PAC, PXF precedence chain is the named
+//! mutual refusal, whose group spelling then gains the steps
+//! key), then the existing mode grouping (unchanged: steps does
+//! not join the required-together group, so steps alone without
+//! the mode group is the grouping refusal naming the first
+//! missing required key), then the existing mode values, then
+//! the steps value (integer, range, floor) last within the
+//! group -- so, cross-mode, a PAC error (including a `pacSteps`
+//! floor error) wins over a PXF mutual exclusion, a PXF error
+//! (including `pxfSteps`) wins over a PNoise mutual exclusion,
+//! a PAC mutual exclusion wins over PXF grouping, and every
+//! steps error wins over `persist`. The remaining bounds stay
+//! runtime-only exactly as above: the graded work caps (which
+//! need the circuit unknown count `n`, as does the shared HB
+//! block cap) are not mirrored here and stay in the core's
+//! `PacOptions::validate`/`PxfOptions::validate`/
+//! `PnoiseOptions::validate` at run time (the PSS trajectory
+//! cost is not in those caps; the steps cap itself is the
+//! `20000` bound mirrored above). PSS-trajectory summaries
+//! carry the same `PacSummary`/`PxfSummary`/`PnoiseSummary`
+//! blocks and sweep previews as HB summaries (the trajectory
+//! JSON keys are omitted only on the HB path), so the
+//! `pac_k0_node_magnitude`/`pxf_first_k0_node_magnitude`/
+//! `pnoise_node_density` measure helpers, whose gates are the
+//! block-and-sweep presence, apply unchanged on the PSS path.
+//!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
 //! (`"experiment"`, 1..=128 bytes of `[A-Za-z0-9_.-]`, never `.` or `..`),
@@ -820,7 +885,11 @@
 //! every kind, mutually exclusive with every prior measure
 //! selection including PXF -- the PNoise graded work cap and
 //! block cap stay runtime-only, in the core's
-//! `PnoiseOptions::validate`). Full
+//! `PnoiseOptions::validate`), and an optional per-mode
+//! trajectory-steps key (`pacSteps`/`pxfSteps`/`pnoiseSteps` within
+//! its mode, after that mode's existing keys: an unsigned integer
+//! in `0..=20000`, with a positive count at least
+//! `4*<mode harmonics> + 1`) on every kind. Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -865,7 +934,9 @@
 //! PAC), and the validated required-together
 //! `pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq` handling (also on
 //! every kind, mutually exclusive with every prior measure
-//! selection including PXF).
+//! selection including PXF), and the validated optional per-mode
+//! trajectory-steps handling (`pacSteps` within PAC, `pxfSteps`
+//! within PXF, `pnoiseSteps` within PNoise; see below).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -2583,9 +2654,60 @@ fn experiment_validate_optional_noise_freq(spec: &JsonValue) -> Result<(), Strin
     Ok(())
 }
 
+/// Optional per-mode trajectory-steps key (`pacSteps`/`pxfSteps`/
+/// `pnoiseSteps`): an unsigned integer in `0..=20000` through
+/// [`experiment_integer_value`] (`'<label>' must be an unsigned
+/// 64-bit integer` for a present string, `null`, boolean,
+/// non-finite number text such as `1e999`, negative, or
+/// non-integer number), with an integral out-of-range value refused
+/// as `'<label>' must be between 0 and 20000, found '<text>'` (the
+/// harmonics/points range wording), and with the floor mirrored
+/// from the core's `PacTrajectory::validate` in `icstudio-spice`'s
+/// `pac` module (also the `Pnoise` trajectory validation): `0`
+/// selects the HB trajectory and is always floor-valid, while a
+/// positive count must be at least `4*H + 1` for the same spec's
+/// mode harmonics `H` -- refused as `'<label>' must be 0 or at
+/// least <minimum> (4*<harmonics label> + 1), found '<text>'`.
+/// Callers invoke this only after their mode grouping and existing
+/// values (including that mode's harmonics, already proved in
+/// `1..=10`) have passed, so the floor check is skipped whenever
+/// the mode harmonics are absent (the grouping refusal fires
+/// first).
+fn experiment_validate_trajectory_steps(
+    steps: &JsonValue,
+    label: &str,
+    harmonics_label: &str,
+    harmonics: u64,
+) -> Result<(), String> {
+    let steps_value = experiment_integer_value(steps, label)?;
+    // `experiment_integer_value` already proved the value is a
+    // JSON number, so its stored text is available for the named
+    // range/floor refusals (the harmonics/points precedent).
+    let found = match steps {
+        JsonValue::Number(raw) => raw.as_str(),
+        _ => return Err(format!("'{label}' must be an unsigned 64-bit integer")),
+    };
+    if steps_value > 20_000 {
+        return Err(format!(
+            "'{label}' must be between 0 and 20000, found '{found}'"
+        ));
+    }
+    if steps_value > 0 {
+        let minimum = 4 * harmonics + 1;
+        if steps_value < minimum {
+            return Err(format!(
+                "'{label}' must be 0 or at least {minimum} \
+                 (4*{harmonics_label} + 1), found '{found}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Required-together PAC keys (plus the optional input-source key) on
 /// every kind, mutually exclusive with every prior measure selection:
-/// all six absent is valid (the legacy non-PAC measure, byte-identical
+/// all PAC keys (including `pacSteps`) absent is valid (the legacy
+/// non-PAC measure, byte-identical
 /// specs when every prior selection is also absent); any PAC key
 /// present alongside any driven key, then any autonomous key, then
 /// any HB key, then any DC key, then any tran key, then `acFreq`,
@@ -2657,12 +2779,29 @@ fn experiment_validate_optional_noise_freq(spec: &JsonValue) -> Result<(), Strin
 /// sweep's `<node>|mag|` preview first sample
 /// (`icstudio_spice::pac_k0_node_magnitude`); the preview is
 /// multi-point by design and the first sample is defined at every
-/// point count, so no single-point bound applies.
+/// point count, so no single-point bound applies. The optional
+/// `pacSteps` key counts as PAC presence for the mutual exclusion,
+/// does not join the required-together group, and is validated
+/// last within the group (see
+/// [`experiment_validate_trajectory_steps`]): absent/`0` is the HB
+/// trajectory (byte-identical legacy when absent), a positive
+/// count is the driven-PSS trajectory at that many steps.
 fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String> {
     /// Stored-spec spelling of the optional PAC key group as it
-    /// appears in the mutual-exclusion refusals.
+    /// appears in the mutual-exclusion refusals. The legacy
+    /// spelling (no steps key) is kept byte-identical when
+    /// `pacSteps` is absent; when it is present the spelling gains
+    /// `/pacSteps` (the steps key lives within the PAC group, after
+    /// `pacInputSource`).
     const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
                             pacPoints/pacInputSource";
+    const PAC_KEYS_WITH_STEPS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/\
+                                       pacStopFrequency/pacPoints/pacInputSource/pacSteps";
+    let pac_keys = if spec.get("pacSteps").is_some() {
+        PAC_KEYS_WITH_STEPS
+    } else {
+        PAC_KEYS
+    };
     let keys = [
         ("pacPeriod", spec.get("pacPeriod")),
         ("pacHarmonics", spec.get("pacHarmonics")),
@@ -2670,6 +2809,7 @@ fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String>
         ("pacStopFrequency", spec.get("pacStopFrequency")),
         ("pacPoints", spec.get("pacPoints")),
         ("pacInputSource", spec.get("pacInputSource")),
+        ("pacSteps", spec.get("pacSteps")),
     ];
     if keys.iter().all(|(_, value)| value.is_none()) {
         return Ok(());
@@ -2677,19 +2817,19 @@ fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String>
     if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
         return Err(format!(
             "'pssPeriod'/'pacPeriod' are mutually exclusive; \
-             pssPeriod/pssTimeStep and {PAC_KEYS} must not be given together"
+             pssPeriod/pssTimeStep and {pac_keys} must not be given together"
         ));
     }
     if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
         return Err(format!(
             "'pssAutoPeriod'/'pacPeriod' are mutually exclusive; \
-             pssAutoPeriod/pssAutoTimeStep and {PAC_KEYS} must not be given together"
+             pssAutoPeriod/pssAutoTimeStep and {pac_keys} must not be given together"
         ));
     }
     if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
         return Err(format!(
             "'hbPeriod'/'pacPeriod' are mutually exclusive; \
-             hbPeriod/hbHarmonics and {PAC_KEYS} must not be given together"
+             hbPeriod/hbHarmonics and {pac_keys} must not be given together"
         ));
     }
     if spec.get("dcSource").is_some()
@@ -2699,25 +2839,25 @@ fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String>
     {
         return Err(format!(
             "'dcSource'/'pacPeriod' are mutually exclusive; \
-             dcSource/dcStart/dcStop/dcStep and {PAC_KEYS} must not be given together"
+             dcSource/dcStart/dcStop/dcStep and {pac_keys} must not be given together"
         ));
     }
     if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
         return Err(format!(
             "'tranStop'/'pacPeriod' are mutually exclusive; \
-             tranStop/tranStep and {PAC_KEYS} must not be given together"
+             tranStop/tranStep and {pac_keys} must not be given together"
         ));
     }
     if spec.get("acFreq").is_some() {
         return Err(format!(
             "'acFreq'/'pacPeriod' are mutually exclusive; \
-             acFreq and {PAC_KEYS} must not be given together"
+             acFreq and {pac_keys} must not be given together"
         ));
     }
     if spec.get("noiseFreq").is_some() {
         return Err(format!(
             "'noiseFreq'/'pacPeriod' are mutually exclusive; \
-             noiseFreq and {PAC_KEYS} must not be given together"
+             noiseFreq and {pac_keys} must not be given together"
         ));
     }
     // The five required keys are all-or-none; `pacInputSource` alone
@@ -2806,6 +2946,10 @@ fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String>
              and pacStopFrequency '{stop_text}'"
         ));
     }
+    // The optional trajectory-steps key, last within the PAC group.
+    if let Some(steps) = keys[6].1 {
+        experiment_validate_trajectory_steps(steps, "pacSteps", "pacHarmonics", harmonics_value)?;
+    }
     Ok(())
 }
 
@@ -2816,7 +2960,8 @@ fn experiment_validate_optional_pac_keys(spec: &JsonValue) -> Result<(), String>
 const PXF_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 
 /// Required-together PXF keys on every kind, mutually exclusive with
-/// every prior measure selection: all six absent is valid (the
+/// every prior measure selection: all PXF keys (including
+/// `pxfSteps`) absent is valid (the
 /// legacy non-PXF measure, byte-identical specs when every prior
 /// selection is also absent); any PXF key present alongside any
 /// driven key, then any autonomous key, then any HB key, then any
@@ -2917,12 +3062,40 @@ const PXF_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// (`icstudio_spice::pxf_first_k0_node_magnitude`); the preview is
 /// the first probe's `k = 0` preview only by the landed contract
 /// and is multi-point by design, so the first sample is defined at
-/// every point count and no single-point bound applies.
+/// every point count and no single-point bound applies. The
+/// optional `pxfSteps` key counts as PXF presence for the mutual
+/// exclusion (and `pacSteps` as PAC presence in the PAC-cross
+/// refusal), does not join the required-together group, and is
+/// validated last within the group (see
+/// [`experiment_validate_trajectory_steps`]): absent/`0` is the HB
+/// trajectory (byte-identical legacy when absent), a positive
+/// count is the driven-PSS trajectory at that many steps.
 fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String> {
     /// Stored-spec spelling of the PXF key group as it appears in
-    /// the mutual-exclusion refusals.
+    /// the mutual-exclusion refusals. The legacy spelling (no
+    /// steps key) is kept byte-identical when `pxfSteps` is absent;
+    /// when present the spelling gains `/pxfSteps` (the steps key
+    /// lives within the PXF group, after `pxfPoints`). The PAC
+    /// group spelling in the PAC-cross refusal follows the same
+    /// rule for `pacSteps`.
     const PXF_KEYS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
                             pxfStopFrequency/pxfPoints";
+    const PXF_KEYS_WITH_STEPS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/\
+                                       pxfStartFrequency/pxfStopFrequency/pxfPoints/pxfSteps";
+    const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+                            pacPoints/pacInputSource";
+    const PAC_KEYS_WITH_STEPS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/\
+                                       pacStopFrequency/pacPoints/pacInputSource/pacSteps";
+    let pxf_keys = if spec.get("pxfSteps").is_some() {
+        PXF_KEYS_WITH_STEPS
+    } else {
+        PXF_KEYS
+    };
+    let pac_keys = if spec.get("pacSteps").is_some() {
+        PAC_KEYS_WITH_STEPS
+    } else {
+        PAC_KEYS
+    };
     let keys = [
         ("pxfPeriod", spec.get("pxfPeriod")),
         ("pxfHarmonics", spec.get("pxfHarmonics")),
@@ -2930,6 +3103,7 @@ fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String>
         ("pxfStartFrequency", spec.get("pxfStartFrequency")),
         ("pxfStopFrequency", spec.get("pxfStopFrequency")),
         ("pxfPoints", spec.get("pxfPoints")),
+        ("pxfSteps", spec.get("pxfSteps")),
     ];
     if keys.iter().all(|(_, value)| value.is_none()) {
         return Ok(());
@@ -2937,19 +3111,19 @@ fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String>
     if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
         return Err(format!(
             "'pssPeriod'/'pxfPeriod' are mutually exclusive; \
-             pssPeriod/pssTimeStep and {PXF_KEYS} must not be given together"
+             pssPeriod/pssTimeStep and {pxf_keys} must not be given together"
         ));
     }
     if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
         return Err(format!(
             "'pssAutoPeriod'/'pxfPeriod' are mutually exclusive; \
-             pssAutoPeriod/pssAutoTimeStep and {PXF_KEYS} must not be given together"
+             pssAutoPeriod/pssAutoTimeStep and {pxf_keys} must not be given together"
         ));
     }
     if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
         return Err(format!(
             "'hbPeriod'/'pxfPeriod' are mutually exclusive; \
-             hbPeriod/hbHarmonics and {PXF_KEYS} must not be given together"
+             hbPeriod/hbHarmonics and {pxf_keys} must not be given together"
         ));
     }
     if spec.get("dcSource").is_some()
@@ -2959,25 +3133,25 @@ fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String>
     {
         return Err(format!(
             "'dcSource'/'pxfPeriod' are mutually exclusive; \
-             dcSource/dcStart/dcStop/dcStep and {PXF_KEYS} must not be given together"
+             dcSource/dcStart/dcStop/dcStep and {pxf_keys} must not be given together"
         ));
     }
     if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
         return Err(format!(
             "'tranStop'/'pxfPeriod' are mutually exclusive; \
-             tranStop/tranStep and {PXF_KEYS} must not be given together"
+             tranStop/tranStep and {pxf_keys} must not be given together"
         ));
     }
     if spec.get("acFreq").is_some() {
         return Err(format!(
             "'acFreq'/'pxfPeriod' are mutually exclusive; \
-             acFreq and {PXF_KEYS} must not be given together"
+             acFreq and {pxf_keys} must not be given together"
         ));
     }
     if spec.get("noiseFreq").is_some() {
         return Err(format!(
             "'noiseFreq'/'pxfPeriod' are mutually exclusive; \
-             noiseFreq and {PXF_KEYS} must not be given together"
+             noiseFreq and {pxf_keys} must not be given together"
         ));
     }
     if spec.get("pacPeriod").is_some()
@@ -2986,25 +3160,28 @@ fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String>
         || spec.get("pacStopFrequency").is_some()
         || spec.get("pacPoints").is_some()
         || spec.get("pacInputSource").is_some()
+        || spec.get("pacSteps").is_some()
     {
         return Err(format!(
             "'pacPeriod'/'pxfPeriod' are mutually exclusive; \
-             pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/\
-             pacInputSource and {PXF_KEYS} must not be given together"
+             {pac_keys} and {pxf_keys} must not be given together"
         ));
     }
-    // The six keys are required-together (all-or-none).
-    if keys.iter().any(|(_, value)| value.is_none()) {
+    // The six required keys are required-together (all-or-none);
+    // `pxfSteps` is optional within the mode and does not join the
+    // required group (it still counts as PXF presence above).
+    let required = &keys[..6];
+    if required.iter().any(|(_, value)| value.is_none()) {
         let present = keys
             .iter()
             .find(|(_, value)| value.is_some())
             .map(|(name, _)| *name)
             .expect("a PXF key is present");
-        let missing = keys
+        let missing = required
             .iter()
             .find(|(_, value)| value.is_none())
             .map(|(name, _)| *name)
-            .expect("a PXF key is missing");
+            .expect("a required PXF key is missing");
         return Err(format!(
             "'{present}' requires '{missing}'; pxfPeriod, pxfHarmonics, \
              pxfInputSources, pxfStartFrequency, pxfStopFrequency and pxfPoints \
@@ -3147,6 +3324,10 @@ fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String>
             }
         }
     }
+    // The optional trajectory-steps key, last within the PXF group.
+    if let Some(steps) = keys[6].1 {
+        experiment_validate_trajectory_steps(steps, "pxfSteps", "pxfHarmonics", harmonics_value)?;
+    }
     Ok(())
 }
 
@@ -3157,7 +3338,8 @@ fn experiment_validate_optional_pxf_keys(spec: &JsonValue) -> Result<(), String>
 const PNOISE_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 
 /// Required-together PNoise keys on every kind, mutually exclusive
-/// with every prior measure selection: all three absent is valid
+/// with every prior measure selection: all PNoise keys (including
+/// `pnoiseSteps`) absent is valid
 /// (the legacy non-PNoise measure, byte-identical specs when every
 /// prior selection is also absent); any PNoise key present
 /// alongside any driven key, then any autonomous key, then any HB
@@ -3225,19 +3407,54 @@ const PNOISE_DC_CROSSING_REL_TOL: f64 = 1.0e-9;
 /// from a single-frequency PNoise run (`start == stop ==
 /// pnoiseFreq`, one point, output node set to the measure node
 /// per evaluation by the surfaces; the helper itself is
-/// node-agnostic beyond its gate) about the HB trajectory --
-/// experiments are HB-trajectory only (PSS-trajectory PNoise
-/// experiments deferred) -- read via
+/// node-agnostic beyond its gate) about the selected trajectory
+/// (`pnoiseSteps` absent/`0` is the HB trajectory, a positive
+/// count the driven-PSS trajectory) -- read via
 /// `icstudio_spice::pnoise_node_density`; a multi-point density
-/// trace is refused by name there.
+/// trace is refused by name there. The optional `pnoiseSteps`
+/// key counts as PNoise presence for the mutual exclusion (and
+/// `pacSteps`/`pxfSteps` as PAC/PXF presence in the cross
+/// refusals), does not join the required-together group, and is
+/// validated last within the group (see
+/// [`experiment_validate_trajectory_steps`]).
 fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), String> {
     /// Stored-spec spelling of the PNoise key group as it appears
-    /// in the mutual-exclusion refusals.
+    /// in the mutual-exclusion refusals. The legacy spelling (no
+    /// steps key) is kept byte-identical when `pnoiseSteps` is
+    /// absent; when present the spelling gains `/pnoiseSteps` (the
+    /// steps key lives within the PNoise group, after
+    /// `pnoiseFreq`). The PAC/PXF group spellings in the cross
+    /// refusals follow the same rule for `pacSteps`/`pxfSteps`.
     const PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
+    const PNOISE_KEYS_WITH_STEPS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseSteps";
+    const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+                            pacPoints/pacInputSource";
+    const PAC_KEYS_WITH_STEPS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/\
+                                       pacStopFrequency/pacPoints/pacInputSource/pacSteps";
+    const PXF_KEYS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+                            pxfStopFrequency/pxfPoints";
+    const PXF_KEYS_WITH_STEPS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/\
+                                       pxfStartFrequency/pxfStopFrequency/pxfPoints/pxfSteps";
+    let pnoise_keys = if spec.get("pnoiseSteps").is_some() {
+        PNOISE_KEYS_WITH_STEPS
+    } else {
+        PNOISE_KEYS
+    };
+    let pac_keys = if spec.get("pacSteps").is_some() {
+        PAC_KEYS_WITH_STEPS
+    } else {
+        PAC_KEYS
+    };
+    let pxf_keys = if spec.get("pxfSteps").is_some() {
+        PXF_KEYS_WITH_STEPS
+    } else {
+        PXF_KEYS
+    };
     let keys = [
         ("pnoisePeriod", spec.get("pnoisePeriod")),
         ("pnoiseHarmonics", spec.get("pnoiseHarmonics")),
         ("pnoiseFreq", spec.get("pnoiseFreq")),
+        ("pnoiseSteps", spec.get("pnoiseSteps")),
     ];
     if keys.iter().all(|(_, value)| value.is_none()) {
         return Ok(());
@@ -3245,19 +3462,19 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
     if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
         return Err(format!(
             "'pssPeriod'/'pnoisePeriod' are mutually exclusive; \
-             pssPeriod/pssTimeStep and {PNOISE_KEYS} must not be given together"
+             pssPeriod/pssTimeStep and {pnoise_keys} must not be given together"
         ));
     }
     if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
         return Err(format!(
             "'pssAutoPeriod'/'pnoisePeriod' are mutually exclusive; \
-             pssAutoPeriod/pssAutoTimeStep and {PNOISE_KEYS} must not be given together"
+             pssAutoPeriod/pssAutoTimeStep and {pnoise_keys} must not be given together"
         ));
     }
     if spec.get("hbPeriod").is_some() || spec.get("hbHarmonics").is_some() {
         return Err(format!(
             "'hbPeriod'/'pnoisePeriod' are mutually exclusive; \
-             hbPeriod/hbHarmonics and {PNOISE_KEYS} must not be given together"
+             hbPeriod/hbHarmonics and {pnoise_keys} must not be given together"
         ));
     }
     if spec.get("dcSource").is_some()
@@ -3267,26 +3484,26 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
     {
         return Err(format!(
             "'dcSource'/'pnoisePeriod' are mutually exclusive; \
-             dcSource/dcStart/dcStop/dcStep and {PNOISE_KEYS} must not be \
+             dcSource/dcStart/dcStop/dcStep and {pnoise_keys} must not be \
              given together"
         ));
     }
     if spec.get("tranStop").is_some() || spec.get("tranStep").is_some() {
         return Err(format!(
             "'tranStop'/'pnoisePeriod' are mutually exclusive; \
-             tranStop/tranStep and {PNOISE_KEYS} must not be given together"
+             tranStop/tranStep and {pnoise_keys} must not be given together"
         ));
     }
     if spec.get("acFreq").is_some() {
         return Err(format!(
             "'acFreq'/'pnoisePeriod' are mutually exclusive; \
-             acFreq and {PNOISE_KEYS} must not be given together"
+             acFreq and {pnoise_keys} must not be given together"
         ));
     }
     if spec.get("noiseFreq").is_some() {
         return Err(format!(
             "'noiseFreq'/'pnoisePeriod' are mutually exclusive; \
-             noiseFreq and {PNOISE_KEYS} must not be given together"
+             noiseFreq and {pnoise_keys} must not be given together"
         ));
     }
     if spec.get("pacPeriod").is_some()
@@ -3295,11 +3512,11 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
         || spec.get("pacStopFrequency").is_some()
         || spec.get("pacPoints").is_some()
         || spec.get("pacInputSource").is_some()
+        || spec.get("pacSteps").is_some()
     {
         return Err(format!(
             "'pacPeriod'/'pnoisePeriod' are mutually exclusive; \
-             pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/\
-             pacInputSource and {PNOISE_KEYS} must not be given together"
+             {pac_keys} and {pnoise_keys} must not be given together"
         ));
     }
     if spec.get("pxfPeriod").is_some()
@@ -3308,26 +3525,29 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
         || spec.get("pxfStartFrequency").is_some()
         || spec.get("pxfStopFrequency").is_some()
         || spec.get("pxfPoints").is_some()
+        || spec.get("pxfSteps").is_some()
     {
         return Err(format!(
             "'pxfPeriod'/'pnoisePeriod' are mutually exclusive; \
-             pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
-             pxfStopFrequency/pxfPoints and {PNOISE_KEYS} must not be \
+             {pxf_keys} and {pnoise_keys} must not be \
              given together"
         ));
     }
-    // The three keys are required-together (all-or-none).
-    if keys.iter().any(|(_, value)| value.is_none()) {
+    // The three required keys are required-together (all-or-none);
+    // `pnoiseSteps` is optional within the mode and does not join
+    // the required group (it still counts as PNoise presence).
+    let required = &keys[..3];
+    if required.iter().any(|(_, value)| value.is_none()) {
         let present = keys
             .iter()
             .find(|(_, value)| value.is_some())
             .map(|(name, _)| *name)
             .expect("a PNoise key is present");
-        let missing = keys
+        let missing = required
             .iter()
             .find(|(_, value)| value.is_none())
             .map(|(name, _)| *name)
-            .expect("a PNoise key is missing");
+            .expect("a required PNoise key is missing");
         return Err(format!(
             "'{present}' requires '{missing}'; pnoisePeriod, pnoiseHarmonics \
              and pnoiseFreq must be given together"
@@ -3383,6 +3603,15 @@ fn experiment_validate_optional_pnoise_keys(spec: &JsonValue) -> Result<(), Stri
                  {harmonics_value})"
             ));
         }
+    }
+    // The optional trajectory-steps key, last within the PNoise group.
+    if let Some(steps) = keys[3].1 {
+        experiment_validate_trajectory_steps(
+            steps,
+            "pnoiseSteps",
+            "pnoiseHarmonics",
+            harmonics_value,
+        )?;
     }
     Ok(())
 }
@@ -9899,6 +10128,461 @@ mod tests {
                     "{name}: {error}"
                 );
             }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trajectory_steps_keys_are_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        // Full valid mode extras with a raw steps text, so
+        // wrong-type cases stay exact.
+        let pac_steps = |harmonics: &str, steps: &str| {
+            format!(
+                r##","pacPeriod":1e-3,"pacHarmonics":{harmonics},"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2,"pacSteps":{steps}"##
+            )
+        };
+        let pxf_steps = |harmonics: &str, steps: &str| {
+            format!(
+                r##","pxfPeriod":1e-3,"pxfHarmonics":{harmonics},"pxfInputSources":["VPROBE"],"pxfStartFrequency":300,"pxfStopFrequency":1700,"pxfPoints":2,"pxfSteps":{steps}"##
+            )
+        };
+        let pnoise_steps = |harmonics: &str, steps: &str| {
+            format!(
+                r##","pnoisePeriod":1e-3,"pnoiseHarmonics":{harmonics},"pnoiseFreq":300,"pnoiseSteps":{steps}"##
+            )
+        };
+        let valid_pxf_no_steps = r##","pxfPeriod":1e-3,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":300,"pxfStopFrequency":1700,"pxfPoints":2"##;
+        let valid_pnoise_no_steps =
+            r##","pnoisePeriod":1e-3,"pnoiseHarmonics":1,"pnoiseFreq":300"##;
+        const PAC_GROUP_SUFFIX: &str = "pacPeriod, pacHarmonics, pacStartFrequency, \
+             pacStopFrequency and pacPoints must be given together";
+        const PXF_GROUP_SUFFIX: &str = "pxfPeriod, pxfHarmonics, pxfInputSources, \
+             pxfStartFrequency, pxfStopFrequency and pxfPoints must be given together";
+        const PNOISE_GROUP_SUFFIX: &str =
+            "pnoisePeriod, pnoiseHarmonics and pnoiseFreq must be given together";
+        const MUTUAL_DRIVEN_PAC_STEPS: &str = "'pssPeriod'/'pacPeriod' are mutually \
+             exclusive; pssPeriod/pssTimeStep and pacPeriod/pacHarmonics/\
+             pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource/pacSteps \
+             must not be given together";
+        const MUTUAL_DRIVEN_PXF_STEPS: &str = "'pssPeriod'/'pxfPeriod' are mutually \
+             exclusive; pssPeriod/pssTimeStep and pxfPeriod/pxfHarmonics/\
+             pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints/pxfSteps \
+             must not be given together";
+        const MUTUAL_DRIVEN_PNOISE_STEPS: &str = "'pssPeriod'/'pnoisePeriod' are \
+             mutually exclusive; pssPeriod/pssTimeStep and \
+             pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseSteps must not be given \
+             together";
+        const MUTUAL_PAC_STEPS_PXF: &str = "'pacPeriod'/'pxfPeriod' are mutually \
+             exclusive; pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+             pacPoints/pacInputSource/pacSteps and pxfPeriod/pxfHarmonics/\
+             pxfInputSources/pxfStartFrequency/pxfStopFrequency/pxfPoints must not \
+             be given together";
+        const MUTUAL_PAC_STEPS_PNOISE_STEPS: &str = "'pacPeriod'/'pnoisePeriod' are \
+             mutually exclusive; pacPeriod/pacHarmonics/pacStartFrequency/\
+             pacStopFrequency/pacPoints/pacInputSource/pacSteps and \
+             pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseSteps must not be given \
+             together";
+        const MUTUAL_PXF_STEPS_PNOISE: &str = "'pxfPeriod'/'pnoisePeriod' are mutually \
+             exclusive; pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+             pxfStopFrequency/pxfPoints/pxfSteps and \
+             pnoisePeriod/pnoiseHarmonics/pnoiseFreq must not be given together";
+
+        // Valid steps -- explicit 0 (floor-exempt at any harmonics),
+        // the floor-exact 4H+1, and the 20000 cap boundary --
+        // round-trip save/open on every kind with exact stored
+        // texts preserved (explicit 0 stored verbatim); absent
+        // stores no steps key at all (byte-identical legacy).
+        let root = temporary("steps-keys-ok");
+        for (kind, template) in templates {
+            for (mode, extra, needle) in [
+                ("pac-zero", pac_steps("10", "0"), r#""pacSteps":0"#),
+                ("pac-floor", pac_steps("1", "5"), r#""pacSteps":5"#),
+                ("pac-cap", pac_steps("1", "20000"), r#""pacSteps":20000"#),
+                ("pxf-zero", pxf_steps("10", "0"), r#""pxfSteps":0"#),
+                ("pxf-floor", pxf_steps("2", "9"), r#""pxfSteps":9"#),
+                ("pxf-cap", pxf_steps("1", "20000"), r#""pxfSteps":20000"#),
+                ("pnoise-zero", pnoise_steps("10", "0"), r#""pnoiseSteps":0"#),
+                (
+                    "pnoise-floor",
+                    pnoise_steps("3", "13"),
+                    r#""pnoiseSteps":13"#,
+                ),
+                (
+                    "pnoise-cap",
+                    pnoise_steps("1", "20000"),
+                    r#""pnoiseSteps":20000"#,
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {mode}: {}",
+                    experiment_validate_spec(kind, &spec).unwrap_err()
+                );
+                let name = format!("{kind}-steps-{mode}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {mode}"
+                );
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                assert!(text.contains(needle), "{kind} {mode}: {text}");
+            }
+            // Absent steps (and absent mode) store no steps key.
+            let spec = parse(&template.replace("__EXTRA__", "")).unwrap();
+            assert!(
+                experiment_validate_spec(kind, &spec).is_ok(),
+                "{kind} absent"
+            );
+            let name = format!("{kind}-steps-absent");
+            ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+            let text =
+                std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+            assert!(
+                !text.contains("pacSteps")
+                    && !text.contains("pxfSteps")
+                    && !text.contains("pnoiseSteps"),
+                "{kind} absent: {text}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Steps alone is the mode grouping refusal (steps does not
+        // join/satisfy the required group), including explicit 0
+        // and steps alongside only the harmonics key.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r##","pacSteps":0"##.to_string(),
+                    format!("'pacSteps' requires 'pacPeriod'; {PAC_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pacHarmonics":1,"pacSteps":0"##.to_string(),
+                    format!("'pacHarmonics' requires 'pacPeriod'; {PAC_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pacSteps":null"##.to_string(),
+                    format!("'pacSteps' requires 'pacPeriod'; {PAC_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pxfSteps":0"##.to_string(),
+                    format!("'pxfSteps' requires 'pxfPeriod'; {PXF_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pxfHarmonics":1,"pxfSteps":0"##.to_string(),
+                    format!("'pxfHarmonics' requires 'pxfPeriod'; {PXF_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pnoiseSteps":0"##.to_string(),
+                    format!("'pnoiseSteps' requires 'pnoisePeriod'; {PNOISE_GROUP_SUFFIX}"),
+                ),
+                (
+                    r##","pnoiseHarmonics":1,"pnoiseSteps":0"##.to_string(),
+                    format!("'pnoiseHarmonics' requires 'pnoisePeriod'; {PNOISE_GROUP_SUFFIX}"),
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+            }
+        }
+
+        // Steps alone with a prior mode is the mutual refusal
+        // (steps counts as mode presence, group spelling gains
+        // the steps key), on every kind.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pacSteps":5"##.to_string(),
+                    MUTUAL_DRIVEN_PAC_STEPS.to_string(),
+                ),
+                (
+                    r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pxfSteps":5"##.to_string(),
+                    MUTUAL_DRIVEN_PXF_STEPS.to_string(),
+                ),
+                (
+                    r##","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pnoiseSteps":5"##.to_string(),
+                    MUTUAL_DRIVEN_PNOISE_STEPS.to_string(),
+                ),
+                // Cross-mode: a PAC group carrying pacSteps is PAC
+                // presence against PXF, and a lone pnoiseSteps is
+                // PNoise presence against that PAC group.
+                (
+                    format!(r##"{}{valid_pxf_no_steps}"##, pac_steps("1", "5")),
+                    MUTUAL_PAC_STEPS_PXF.to_string(),
+                ),
+                (
+                    format!(r##"{},"pnoiseSteps":5"##, pac_steps("1", "5")),
+                    MUTUAL_PAC_STEPS_PNOISE_STEPS.to_string(),
+                ),
+                (
+                    format!(r##"{}{valid_pnoise_no_steps}"##, pxf_steps("1", "5")),
+                    MUTUAL_PXF_STEPS_PNOISE.to_string(),
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+            }
+        }
+
+        // Wrong-typed / non-finite / negative / non-integer and
+        // over-cap steps values are the named refusals per mode,
+        // on every kind.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    pac_steps("1", r#""5""#),
+                    "'pacSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pac_steps("1", "null"),
+                    "'pacSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pac_steps("1", "true"),
+                    "'pacSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pac_steps("1", "1.5"),
+                    "'pacSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pac_steps("1", "-1"),
+                    "'pacSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pac_steps("1", "1e999"),
+                    "'pacSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pac_steps("1", "20001"),
+                    "'pacSteps' must be between 0 and 20000, found '20001'".to_string(),
+                ),
+                (
+                    pxf_steps("1", r#""5""#),
+                    "'pxfSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pxf_steps("1", "null"),
+                    "'pxfSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pxf_steps("1", "false"),
+                    "'pxfSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pxf_steps("1", "1.5"),
+                    "'pxfSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pxf_steps("1", "-200"),
+                    "'pxfSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pxf_steps("1", "20001"),
+                    "'pxfSteps' must be between 0 and 20000, found '20001'".to_string(),
+                ),
+                (
+                    pnoise_steps("1", r#""5""#),
+                    "'pnoiseSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pnoise_steps("1", "null"),
+                    "'pnoiseSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pnoise_steps("1", "true"),
+                    "'pnoiseSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pnoise_steps("1", "0.5"),
+                    "'pnoiseSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pnoise_steps("1", "-1"),
+                    "'pnoiseSteps' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    pnoise_steps("1", "20001"),
+                    "'pnoiseSteps' must be between 0 and 20000, found '20001'".to_string(),
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+            }
+        }
+
+        // Floor: steps == 4H is refused, 4H+1 is valid (covered
+        // above), per mode with that mode's harmonics.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    pac_steps("1", "4"),
+                    "'pacSteps' must be 0 or at least 5 (4*pacHarmonics + 1), found '4'"
+                        .to_string(),
+                ),
+                (
+                    pac_steps("2", "8"),
+                    "'pacSteps' must be 0 or at least 9 (4*pacHarmonics + 1), found '8'"
+                        .to_string(),
+                ),
+                (
+                    pac_steps("1", "1"),
+                    "'pacSteps' must be 0 or at least 5 (4*pacHarmonics + 1), found '1'"
+                        .to_string(),
+                ),
+                (
+                    pxf_steps("2", "8"),
+                    "'pxfSteps' must be 0 or at least 9 (4*pxfHarmonics + 1), found '8'"
+                        .to_string(),
+                ),
+                (
+                    pnoise_steps("3", "12"),
+                    "'pnoiseSteps' must be 0 or at least 13 (4*pnoiseHarmonics + 1), \
+                     found '12'"
+                        .to_string(),
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", &extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+            }
+        }
+
+        // Ordering exemplars (corners): a PAC value error wins
+        // over a PXF mutual exclusion; a PAC mutual exclusion
+        // wins over PXF grouping; PXF grouping wins over a
+        // PNoise mutual exclusion; a PXF steps error wins over a
+        // PNoise mutual exclusion; steps floor/range errors win
+        // over `persist`.
+        let ordering: Vec<(String, String)> = vec![
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{}{valid_pxf_no_steps}}}"##,
+                    pac_steps("1", "4")
+                ),
+                "'pacSteps' must be 0 or at least 5 (4*pacHarmonics + 1), found '4'".to_string(),
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pacSteps":5,"pxfSteps":5}"#.to_string(),
+                MUTUAL_DRIVEN_PAC_STEPS.to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfSteps":0{valid_pnoise_no_steps}}}"##
+                ),
+                format!("'pxfSteps' requires 'pxfPeriod'; {PXF_GROUP_SUFFIX}"),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{}{valid_pnoise_no_steps}}}"##,
+                    pxf_steps("1", "4")
+                ),
+                "'pxfSteps' must be 0 or at least 5 (4*pxfHarmonics + 1), found '4'".to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"##,
+                    pac_steps("1", "4")
+                ),
+                "'pacSteps' must be 0 or at least 5 (4*pacHarmonics + 1), found '4'".to_string(),
+            ),
+            (
+                format!(
+                    r##"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"{},"persist":"yes"}}"##,
+                    pnoise_steps("1", "20001")
+                ),
+                "'pnoiseSteps' must be between 0 and 20000, found '20001'".to_string(),
+            ),
+            // Existing mode values still precede the steps value:
+            // a bad pacPeriod wins over a bad pacSteps.
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":"bad","pacHarmonics":1,"pacStartFrequency":300,"pacStopFrequency":1700,"pacPoints":2,"pacSteps":20001}"#.to_string(),
+                "'pacPeriod' must be a finite number".to_string(),
+            ),
+        ];
+        for (text, needle) in &ordering {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                *needle,
+                "{text}"
+            );
+        }
+
+        // The same refusals fire at open of a hand-written stored
+        // file; a valid steps spec opens (also covered above).
+        let root = temporary("steps-keys-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (name, extra, needle) in [
+            (
+                "pac-floor",
+                pac_steps("1", "4"),
+                "'pacSteps' must be 0 or at least 5 (4*pacHarmonics + 1), found '4'".to_string(),
+            ),
+            (
+                "pxf-range",
+                pxf_steps("1", "20001"),
+                "'pxfSteps' must be between 0 and 20000, found '20001'".to_string(),
+            ),
+            (
+                "pnoise-alone",
+                r##","pnoiseSteps":0"##.to_string(),
+                format!("'pnoiseSteps' requires 'pnoisePeriod'; {PNOISE_GROUP_SUFFIX}"),
+            ),
+        ] {
+            let spec_text = templates[0].1.replace("__EXTRA__", &extra);
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                format!(r#"{{"kind":"corners","spec":{spec_text}}}"#),
+            )
+            .unwrap();
+            let error = ExperimentStore::open(&root, name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid spec for kind 'corners': {needle}")),
+                "{name}: {error}"
+            );
         }
         std::fs::remove_dir_all(root).unwrap();
     }
