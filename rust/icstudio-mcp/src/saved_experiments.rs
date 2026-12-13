@@ -857,6 +857,42 @@ fn experiment_optional_trajectory_steps_fragment(
     }
 }
 
+/// Signed-integer JSON number (the PNoise `pnoiseConversionSideband`
+/// of a stored spec), mirroring the project validator's
+/// `experiment_signed_integer_value` exactly -- an integer-valued
+/// number canonicalized to its `i64` value (spellings like `-2.0`
+/// parse as `-2`), otherwise
+/// `'pnoiseConversionSideband' must be a signed 64-bit integer`
+/// (a present string, `null`, boolean, non-finite number text such
+/// as `1e999`, or non-integer number). Local because the validator
+/// helper is not re-exported from `icstudio-project` at this
+/// writing; the wording and parse mirror it verbatim.
+fn experiment_signed_integer_value_local(
+    value: &JsonValue,
+) -> Result<i64, ExperimentRunArgumentsError> {
+    let invalid = || {
+        ExperimentRunArgumentsError::InvalidSpec(
+            "'pnoiseConversionSideband' must be a signed 64-bit integer".to_string(),
+        )
+    };
+    let JsonValue::Number(raw) = value else {
+        return Err(invalid());
+    };
+    if let Ok(integer) = raw.parse::<i64>() {
+        return Ok(integer);
+    }
+    match raw.parse::<f64>() {
+        Ok(number)
+            if number.is_finite()
+                && number.fract() == 0.0
+                && (i64::MIN as f64..=i64::MAX as f64).contains(&number) =>
+        {
+            Ok(number as i64)
+        }
+        _ => Err(invalid()),
+    }
+}
+
 /// The PSS/HB/DC/Tran/AC/Noise/PAC/PXF/PNoise fragment for a stored spec: when the driven pair is
 /// present, `,"pssPeriod":<exact stored source text>,"pssTimeStep":<exact
 /// stored source text>`; when the mutually exclusive autonomous pair
@@ -992,12 +1028,19 @@ fn experiment_optional_trajectory_steps_fragment(
 /// mirrored DC-crossing rejection (the single output frequency
 /// refused when it lands on `f + k*f0 = 0` within relative
 /// tolerance 1e-9, in the validator's wording with the exact
-/// stored texts), then the optional `pnoiseSteps` trajectory
-/// steps last (validator wordings, exact stored texts; the key
-/// alone counts as PNoise presence), synthesizing
-/// `,"pnoisePeriod":<exact text>,"pnoiseHarmonics":<exact text>,"pnoiseFreq":<exact text>[,"pnoiseSteps":<exact text>]`
-/// after the PXF group's position (the graded work/block caps
-/// are core-at-run, not mirrored here).
+/// stored texts), then the referral sub-stage (`pnoiseInputSource`
+/// a non-blank string, `pnoiseConversionSideband` a signed integer
+/// in -10..=10 with `|κ| <= pnoiseHarmonics`, a nonzero sideband
+/// without a source refused -- explicit `0` without a source stays
+/// valid -- then the derived-axis positivity and DC-crossing
+/// mirrors, all in the validator's wordings with the exact stored
+/// texts), then the optional `pnoiseSteps` trajectory steps last
+/// (validator wordings, exact stored texts; the referral and steps
+/// keys alone each count as PNoise presence), synthesizing
+/// `,"pnoisePeriod":<exact text>,"pnoiseHarmonics":<exact text>,"pnoiseFreq":<exact text>[,"pnoiseInputSource":<exact text>][,"pnoiseConversionSideband":<exact text>][,"pnoiseSteps":<exact text>]`
+/// after the PXF group's position (the graded work/block caps,
+/// probe existence, and zero gain are core-at-run, not mirrored
+/// here).
 fn experiment_optional_pss(
     spec: &JsonValue,
 ) -> Result<Option<String>, ExperimentRunArgumentsError> {
@@ -1952,6 +1995,11 @@ fn experiment_optional_pss(
         ("pnoisePeriod", spec.get("pnoisePeriod")),
         ("pnoiseHarmonics", spec.get("pnoiseHarmonics")),
         ("pnoiseFreq", spec.get("pnoiseFreq")),
+        ("pnoiseInputSource", spec.get("pnoiseInputSource")),
+        (
+            "pnoiseConversionSideband",
+            spec.get("pnoiseConversionSideband"),
+        ),
         ("pnoiseSteps", spec.get("pnoiseSteps")),
     ];
     if pnoise_keys.iter().any(|(_, value)| value.is_some()) {
@@ -1961,7 +2009,11 @@ fn experiment_optional_pss(
                     "pssPeriod",
                     "pssPeriod/pssTimeStep",
                     "pnoisePeriod",
-                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                    &pnoise_keys_spelling(
+                        spec.get("pnoiseInputSource").is_some(),
+                        spec.get("pnoiseConversionSideband").is_some(),
+                        spec.get("pnoiseSteps").is_some(),
+                    ),
                 ),
             ));
         }
@@ -1971,7 +2023,11 @@ fn experiment_optional_pss(
                     "pssAutoPeriod",
                     "pssAutoPeriod/pssAutoTimeStep",
                     "pnoisePeriod",
-                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                    &pnoise_keys_spelling(
+                        spec.get("pnoiseInputSource").is_some(),
+                        spec.get("pnoiseConversionSideband").is_some(),
+                        spec.get("pnoiseSteps").is_some(),
+                    ),
                 ),
             ));
         }
@@ -1981,7 +2037,11 @@ fn experiment_optional_pss(
                     "hbPeriod",
                     "hbPeriod/hbHarmonics",
                     "pnoisePeriod",
-                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                    &pnoise_keys_spelling(
+                        spec.get("pnoiseInputSource").is_some(),
+                        spec.get("pnoiseConversionSideband").is_some(),
+                        spec.get("pnoiseSteps").is_some(),
+                    ),
                 ),
             ));
         }
@@ -1995,7 +2055,11 @@ fn experiment_optional_pss(
                     "dcSource",
                     "dcSource/dcStart/dcStop/dcStep",
                     "pnoisePeriod",
-                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                    &pnoise_keys_spelling(
+                        spec.get("pnoiseInputSource").is_some(),
+                        spec.get("pnoiseConversionSideband").is_some(),
+                        spec.get("pnoiseSteps").is_some(),
+                    ),
                 ),
             ));
         }
@@ -2005,7 +2069,11 @@ fn experiment_optional_pss(
                     "tranStop",
                     "tranStop/tranStep",
                     "pnoisePeriod",
-                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                    &pnoise_keys_spelling(
+                        spec.get("pnoiseInputSource").is_some(),
+                        spec.get("pnoiseConversionSideband").is_some(),
+                        spec.get("pnoiseSteps").is_some(),
+                    ),
                 ),
             ));
         }
@@ -2015,7 +2083,11 @@ fn experiment_optional_pss(
                     "acFreq",
                     "acFreq",
                     "pnoisePeriod",
-                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                    &pnoise_keys_spelling(
+                        spec.get("pnoiseInputSource").is_some(),
+                        spec.get("pnoiseConversionSideband").is_some(),
+                        spec.get("pnoiseSteps").is_some(),
+                    ),
                 ),
             ));
         }
@@ -2025,7 +2097,11 @@ fn experiment_optional_pss(
                     "noiseFreq",
                     "noiseFreq",
                     "pnoisePeriod",
-                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                    &pnoise_keys_spelling(
+                        spec.get("pnoiseInputSource").is_some(),
+                        spec.get("pnoiseConversionSideband").is_some(),
+                        spec.get("pnoiseSteps").is_some(),
+                    ),
                 ),
             ));
         }
@@ -2042,7 +2118,11 @@ fn experiment_optional_pss(
                     "pacPeriod",
                     pac_keys_spelling(spec.get("pacSteps").is_some()),
                     "pnoisePeriod",
-                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                    &pnoise_keys_spelling(
+                        spec.get("pnoiseInputSource").is_some(),
+                        spec.get("pnoiseConversionSideband").is_some(),
+                        spec.get("pnoiseSteps").is_some(),
+                    ),
                 ),
             ));
         }
@@ -2059,14 +2139,19 @@ fn experiment_optional_pss(
                     "pxfPeriod",
                     pxf_keys_spelling(spec.get("pxfSteps").is_some()),
                     "pnoisePeriod",
-                    pnoise_keys_spelling(spec.get("pnoiseSteps").is_some()),
+                    &pnoise_keys_spelling(
+                        spec.get("pnoiseInputSource").is_some(),
+                        spec.get("pnoiseConversionSideband").is_some(),
+                        spec.get("pnoiseSteps").is_some(),
+                    ),
                 ),
             ));
         }
         // The three required keys are all-or-none: the first
-        // present key requires the first missing key. `pnoiseSteps`
-        // is optional within the mode and does not join the
-        // required group (it still counts as PNoise presence).
+        // present key requires the first missing key. The referral
+        // keys and `pnoiseSteps` are optional within the mode and
+        // do not join the required group (they still count as
+        // PNoise presence).
         let pnoise_required = &pnoise_keys[..3];
         if pnoise_required.iter().any(|(_, value)| value.is_none()) {
             let present = pnoise_keys
@@ -2087,8 +2172,8 @@ fn experiment_optional_pss(
         // The validator's value order: `pnoisePeriod` finite and
         // positive, `pnoiseHarmonics` an integer in 1..=10,
         // `pnoiseFreq` finite and positive, then the mirrored
-        // DC-crossing rejection, then the optional `pnoiseSteps`
-        // trajectory steps last.
+        // DC-crossing rejection, then the referral sub-stage, then
+        // the optional `pnoiseSteps` trajectory steps last.
         let (period, harmonics, freq) = (
             pnoise_keys[0].1.expect("all PNoise keys present"),
             pnoise_keys[1].1.expect("all PNoise keys present"),
@@ -2141,10 +2226,104 @@ fn experiment_optional_pss(
                 )));
             }
         }
+        // Referral sub-stage, mirroring the landed validator with
+        // the exact stored texts: source string/non-blank first,
+        // then the signed sideband (`-10..=10`, `|κ| <=
+        // pnoiseHarmonics`, nonzero-without-source pair rule --
+        // explicit `0` without a source stays valid), then the
+        // derived-axis bounds with a probe. Each present key passes
+        // through verbatim after `pnoiseFreq` in the synthesized
+        // arguments (absent stays absent, explicit `0` included);
+        // the dispatched handler re-validates as `-32602`.
+        let source_value = pnoise_keys[3].1;
+        let sideband_value = pnoise_keys[4].1;
+        let mut referral_fragment = String::new();
+        let mut conversion_sideband: i64 = 0;
+        let mut sideband_text = "0".to_string();
+        if let Some(source) = source_value {
+            let text = experiment_string_value(source, "pnoiseInputSource")?;
+            if text.trim().is_empty() {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(
+                    "'pnoiseInputSource' must be a non-blank string".to_string(),
+                ));
+            }
+            referral_fragment.push_str(&format!(",\"pnoiseInputSource\":{}", json_string(text)));
+        }
+        if let Some(sideband) = sideband_value {
+            let value = experiment_signed_integer_value_local(sideband)?;
+            let found = match sideband {
+                JsonValue::Number(raw) => raw.as_str(),
+                _ => {
+                    return Err(ExperimentRunArgumentsError::InvalidSpec(
+                        "'pnoiseConversionSideband' must be a signed 64-bit integer".to_string(),
+                    ));
+                }
+            };
+            if !(-10..=10).contains(&value) {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                    "'pnoiseConversionSideband' must be between -10 and 10, \
+                     found '{found}'"
+                )));
+            }
+            let harmonics_i64 = harmonics_value as i64;
+            if value.abs() > harmonics_i64 {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                    "'pnoiseConversionSideband' must be between -{harmonics_i64} \
+                     and {harmonics_i64} (|pnoiseConversionSideband| <= \
+                     pnoiseHarmonics), found '{found}'"
+                )));
+            }
+            if source_value.is_none() && value != 0 {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                    "'pnoiseConversionSideband' requires 'pnoiseInputSource': \
+                     pnoiseConversionSideband '{found}' is nonzero while \
+                     pnoiseInputSource is absent; name the independent source \
+                     element to drive with a unit phasor for the referral \
+                     (pnoiseInputSource), or set pnoiseConversionSideband to 0 \
+                     or absent with pnoiseInputSource absent for referral off"
+                )));
+            }
+            conversion_sideband = value;
+            sideband_text = found.to_string();
+            referral_fragment.push_str(&format!(",\"pnoiseConversionSideband\":{found}"));
+        }
+        if source_value.is_some() {
+            let derived = freq_value - conversion_sideband as f64 * f0;
+            if !derived.is_finite() || derived <= 0.0 {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                    "'pnoiseConversionSideband' must give a positive derived \
+                     input frequency, found pnoisePeriod '{period_text}', \
+                     pnoiseFreq '{freq_text}' and pnoiseConversionSideband \
+                     '{sideband_text}': derived input frequency f_in = \
+                     {derived:e} Hz (f_in = pnoiseFreq - κ*f0 with κ = \
+                     {conversion_sideband} and f0 = {f0:e} Hz) must be finite \
+                     and positive (Hz); choose a \
+                     pnoiseConversionSideband/pnoiseFreq pair whose derived \
+                     f_in is positive"
+                )));
+            }
+            for k in -(harmonics_value as i64)..=(harmonics_value as i64) {
+                let crossing = -(k as f64) * f0;
+                let tolerance = 1.0e-9 * derived.abs().max(crossing.abs());
+                if (derived - crossing).abs() <= tolerance {
+                    return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                        "'pnoiseConversionSideband' derived input frequency \
+                         must not cross DC at a sideband, found pnoisePeriod \
+                         '{period_text}', pnoiseFreq '{freq_text}' and \
+                         pnoiseConversionSideband '{sideband_text}': derived \
+                         input frequency {derived:e} Hz crosses DC at \
+                         sideband k = {k} (f_in + k*f0 = 0 within relative \
+                         tolerance {tol:e}, f0 = {f0:e} Hz, harmonics = \
+                         {harmonics_value})",
+                        tol = 1.0e-9_f64
+                    )));
+                }
+            }
+        }
         // The optional trajectory-steps key, last within the
-        // PNoise group: its fragment lands after `pnoiseFreq` in
-        // the synthesized arguments (present only when stored,
-        // explicit 0 included verbatim).
+        // PNoise group: its fragment lands after `pnoiseFreq` (and
+        // any referral members) in the synthesized arguments
+        // (present only when stored, explicit 0 included verbatim).
         let steps_fragment = experiment_optional_trajectory_steps_fragment(
             spec,
             "pnoiseSteps",
@@ -2153,7 +2332,7 @@ fn experiment_optional_pss(
         )?;
         fragment.push_str(&format!(
             ",\"pnoisePeriod\":{period_text},\"pnoiseHarmonics\":{harmonics_text},\
-             \"pnoiseFreq\":{freq_text}{steps_fragment}"
+             \"pnoiseFreq\":{freq_text}{referral_fragment}{steps_fragment}"
         ));
     }
     Ok(if fragment.is_empty() {
@@ -2236,16 +2415,22 @@ fn experiment_optional_pss(
 /// frequency crossing DC at a sideband is an invalid-spec synthesis
 /// failure (in practice the store's open-time validation reports
 /// it first, as a corrupt stored file). Every kind's PNoise group
-/// (`pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq`) likewise passes
+/// (`pnoisePeriod`/`pnoiseHarmonics`/`pnoiseFreq`, with the optional
+/// referral keys `pnoiseInputSource`/`pnoiseConversionSideband`
+/// after `pnoiseFreq` and before `pnoiseSteps`) likewise passes
 /// through in its exact stored source text when present (absent
 /// stays absent, after the PXF group and before `persist`); any
-/// key missing, a prior-mode key (driven, autonomous, HB, DC,
+/// trio key missing, a prior-mode key (driven, autonomous, HB, DC,
 /// Tran, AC, noise, PAC, or PXF) present with any PNoise key, a
 /// wrong-typed/non-finite or non-positive value, a
-/// non-integer/out-of-range `pnoiseHarmonics`, or the single
-/// output frequency crossing DC at a sideband is an invalid-spec
-/// synthesis failure (in practice the store's open-time validation
-/// reports it first, as a corrupt stored file).
+/// non-integer/out-of-range `pnoiseHarmonics`, a blank or
+/// wrong-typed `pnoiseInputSource`, a wrong-typed/out-of-range or
+/// over-cap `pnoiseConversionSideband`, a nonzero sideband without
+/// a source, a non-positive or DC-crossing derived input
+/// frequency, or the single output frequency crossing DC at a
+/// sideband is an invalid-spec synthesis failure (in practice the
+/// store's open-time validation reports it first, as a corrupt
+/// stored file).
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {

@@ -960,7 +960,8 @@ fn experiment_tools_list_the_trajectory_steps_properties_additively() {
             );
         }
         // Placement: each steps property immediately after its
-        // mode's points/freq property.
+        // mode's points/freq property (for PNoise, after the
+        // referral properties that follow `pnoiseFreq`).
         let JsonValue::Object(object) = properties else {
             panic!("properties object: {properties:?}");
         };
@@ -982,7 +983,7 @@ fn experiment_tools_list_the_trajectory_steps_properties_additively() {
         );
         assert_eq!(
             index_of("pnoiseSteps"),
-            index_of("pnoiseFreq") + 1,
+            index_of("pnoiseConversionSideband") + 1,
             "{name}: {keys:?}"
         );
         let required: Vec<&str> = schema

@@ -34,8 +34,8 @@ use icstudio_spice::{
     ac_node_magnitude, dc_endpoint_node_voltage, device_model_package, device_package,
     hb_endpoint_node_voltage, load_circuit, load_circuit_with_device_package, mosfet_model,
     noise_node_density, pac_k0_node_magnitude, parse_spice_value, parse_verilog_a,
-    pnoise_node_density, pss_endpoint_node_voltage, pxf_first_k0_node_magnitude,
-    run_netlist_simulation_with_supply_verilog_a_and_device_package,
+    pnoise_node_density, pnoise_referred_density, pss_endpoint_node_voltage,
+    pxf_first_k0_node_magnitude, run_netlist_simulation_with_supply_verilog_a_and_device_package,
     run_simulation_with_accuracy_and_device_package, schematic_library, significant,
     tran_endpoint_node_voltage,
 };
@@ -920,9 +920,10 @@ impl McpServer {
     /// is `-32602` naming `conversionSideband` (the `steps`
     /// stray precedent); `inputSource` stray semantics are
     /// unchanged (it is the shared pac/noise/pnoise argument).
-    /// The `experiment.*` tools gain NO referral arguments
-    /// (experiments measure the output density only; referral
-    /// in experiments is deferred, documented). `outputNode` is optional,
+    /// The `experiment.*` tools gain their own referral pair
+    /// (`pnoiseInputSource`/`pnoiseConversionSideband`, below):
+    /// with a probe they measure the pair-referred density, otherwise
+    /// the output density only. `outputNode` is optional,
     /// mirroring the landed core `resolve` contract in its
     /// `String` form (the `pac` `inputSource` precedent): an
     /// absent, empty, or whitespace-only value passes through to
@@ -2420,8 +2421,17 @@ impl McpServer {
     /// `pnoisePeriod`/`pnoiseFreq` are finite positive numbers,
     /// `pnoiseHarmonics` is an integer in 1..=10, and the single
     /// output frequency may not cross DC at a sideband (the
-    /// validator's pure-value DC-crossing mirror); the graded
-    /// work cap remains a core-at-run refusal.
+    /// validator's pure-value DC-crossing mirror); the optional
+    /// referral pair (`pnoiseInputSource` a non-blank string --
+    /// blank refused, no default probe -- and
+    /// `pnoiseConversionSideband` a signed integer in -10..=10
+    /// with `|κ| <= pnoiseHarmonics`, a nonzero sideband without a
+    /// probe refused naming both while an explicit `0` without a
+    /// probe stays valid referral-off, and with a probe the
+    /// derived `f_in` positive and clear of DC crossings on the
+    /// derived axis, all validator pure-value mirrors); the graded
+    /// work cap, probe existence, and zero gain remain core-at-run
+    /// refusals.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -2439,7 +2449,11 @@ impl McpServer {
     /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
     /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
     /// input frequency), or for PNoise [`pnoise_node_density`]
-    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`)
+    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`),
+    /// or for PNoise with referral [`pnoise_referred_density`]
+    /// (the pair-referred density in probe-referred units --
+    /// V/sqrt(Hz) for a voltage probe, A/sqrt(Hz) for a current
+    /// probe -- at `pnoiseFreq`)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
@@ -3096,8 +3110,17 @@ impl McpServer {
     /// `pnoisePeriod`/`pnoiseFreq` are finite positive numbers,
     /// `pnoiseHarmonics` is an integer in 1..=10, and the single
     /// output frequency may not cross DC at a sideband (the
-    /// validator's pure-value DC-crossing mirror); the graded
-    /// work cap remains a core-at-run refusal.
+    /// validator's pure-value DC-crossing mirror); the optional
+    /// referral pair (`pnoiseInputSource` a non-blank string --
+    /// blank refused, no default probe -- and
+    /// `pnoiseConversionSideband` a signed integer in -10..=10
+    /// with `|κ| <= pnoiseHarmonics`, a nonzero sideband without a
+    /// probe refused naming both while an explicit `0` without a
+    /// probe stays valid referral-off, and with a probe the
+    /// derived `f_in` positive and clear of DC crossings on the
+    /// derived axis, all validator pure-value mirrors); the graded
+    /// work cap, probe existence, and zero gain remain core-at-run
+    /// refusals.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -3115,7 +3138,11 @@ impl McpServer {
     /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
     /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
     /// input frequency), or for PNoise [`pnoise_node_density`]
-    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`)
+    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`),
+    /// or for PNoise with referral [`pnoise_referred_density`]
+    /// (the pair-referred density in probe-referred units --
+    /// V/sqrt(Hz) for a voltage probe, A/sqrt(Hz) for a current
+    /// probe -- at `pnoiseFreq`)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
@@ -3753,8 +3780,17 @@ impl McpServer {
     /// `pnoisePeriod`/`pnoiseFreq` are finite positive numbers,
     /// `pnoiseHarmonics` is an integer in 1..=10, and the single
     /// output frequency may not cross DC at a sideband (the
-    /// validator's pure-value DC-crossing mirror); the graded
-    /// work cap remains a core-at-run refusal.
+    /// validator's pure-value DC-crossing mirror); the optional
+    /// referral pair (`pnoiseInputSource` a non-blank string --
+    /// blank refused, no default probe -- and
+    /// `pnoiseConversionSideband` a signed integer in -10..=10
+    /// with `|κ| <= pnoiseHarmonics`, a nonzero sideband without a
+    /// probe refused naming both while an explicit `0` without a
+    /// probe stays valid referral-off, and with a probe the
+    /// derived `f_in` positive and clear of DC crossings on the
+    /// derived axis, all validator pure-value mirrors); the graded
+    /// work cap, probe existence, and zero gain remain core-at-run
+    /// refusals.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -3772,7 +3808,11 @@ impl McpServer {
     /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
     /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
     /// input frequency), or for PNoise [`pnoise_node_density`]
-    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`)
+    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`),
+    /// or for PNoise with referral [`pnoise_referred_density`]
+    /// (the pair-referred density in probe-referred units --
+    /// V/sqrt(Hz) for a voltage probe, A/sqrt(Hz) for a current
+    /// probe -- at `pnoiseFreq`)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
@@ -4430,8 +4470,17 @@ impl McpServer {
     /// `pnoisePeriod`/`pnoiseFreq` are finite positive numbers,
     /// `pnoiseHarmonics` is an integer in 1..=10, and the single
     /// output frequency may not cross DC at a sideband (the
-    /// validator's pure-value DC-crossing mirror); the graded
-    /// work cap remains a core-at-run refusal.
+    /// validator's pure-value DC-crossing mirror); the optional
+    /// referral pair (`pnoiseInputSource` a non-blank string --
+    /// blank refused, no default probe -- and
+    /// `pnoiseConversionSideband` a signed integer in -10..=10
+    /// with `|κ| <= pnoiseHarmonics`, a nonzero sideband without a
+    /// probe refused naming both while an explicit `0` without a
+    /// probe stays valid referral-off, and with a probe the
+    /// derived `f_in` positive and clear of DC crossings on the
+    /// derived axis, all validator pure-value mirrors); the graded
+    /// work cap, probe existence, and zero gain remain core-at-run
+    /// refusals.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -4449,7 +4498,11 @@ impl McpServer {
     /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
     /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
     /// input frequency), or for PNoise [`pnoise_node_density`]
-    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`)
+    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`),
+    /// or for PNoise with referral [`pnoise_referred_density`]
+    /// (the pair-referred density in probe-referred units --
+    /// V/sqrt(Hz) for a voltage probe, A/sqrt(Hz) for a current
+    /// probe -- at `pnoiseFreq`)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
@@ -5149,8 +5202,17 @@ impl McpServer {
     /// `pnoisePeriod`/`pnoiseFreq` are finite positive numbers,
     /// `pnoiseHarmonics` is an integer in 1..=10, and the single
     /// output frequency may not cross DC at a sideband (the
-    /// validator's pure-value DC-crossing mirror); the graded
-    /// work cap remains a core-at-run refusal.
+    /// validator's pure-value DC-crossing mirror); the optional
+    /// referral pair (`pnoiseInputSource` a non-blank string --
+    /// blank refused, no default probe -- and
+    /// `pnoiseConversionSideband` a signed integer in -10..=10
+    /// with `|κ| <= pnoiseHarmonics`, a nonzero sideband without a
+    /// probe refused naming both while an explicit `0` without a
+    /// probe stays valid referral-off, and with a probe the
+    /// derived `f_in` positive and clear of DC crossings on the
+    /// derived axis, all validator pure-value mirrors); the graded
+    /// work cap, probe existence, and zero gain remain core-at-run
+    /// refusals.
     /// Present, every measure/persist evaluation runs the
     /// selected periodic analysis ([`experiment_analysis`]) with
     /// temperature, supply, Verilog-A, and package composition
@@ -5168,7 +5230,11 @@ impl McpServer {
     /// or for PXF [`pxf_first_k0_node_magnitude`] (the first probe's
     /// `k = 0` sideband magnitude at `pxfStartFrequency`, the first
     /// input frequency), or for PNoise [`pnoise_node_density`]
-    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`)
+    /// (the periodic noise density in V/sqrt(Hz) at `pnoiseFreq`),
+    /// or for PNoise with referral [`pnoise_referred_density`]
+    /// (the pair-referred density in probe-referred units --
+    /// V/sqrt(Hz) for a voltage probe, A/sqrt(Hz) for a current
+    /// probe -- at `pnoiseFreq`)
     /// ([`experiment_measure_voltage`]),
     /// with failures routed through this arm's existing failure shapes.
     /// Absent (all three pairs, the DC quad, the Tran pair,
@@ -7918,25 +7984,33 @@ pub(crate) fn pxf_keys_spelling(with_steps: bool) -> &'static str {
 /// Stored-spec spelling of the PNoise key group as it appears in
 /// the mutual-exclusion refusals, verbatim from the project
 /// validator (`experiment_validate_optional_pnoise_keys` in
-/// `icstudio-project`): the legacy spelling (no steps key) is kept
-/// byte-identical when `pnoiseSteps` is absent; when it is present
-/// the spelling gains `/pnoiseSteps` (the steps key lives within
-/// the PNoise group, after `pnoiseFreq`).
+/// `icstudio-project`): the legacy spelling is kept byte-identical
+/// when no add-on key is present; each present add-on key gains its
+/// segment in group order -- `/pnoiseInputSource`, then
+/// `/pnoiseConversionSideband` (the referral keys, after
+/// `pnoiseFreq`), then `/pnoiseSteps` (last).
 pub(crate) const EXPERIMENT_PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
 
-/// The PNoise key-group spelling with a present `pnoiseSteps` key
-/// (see [`EXPERIMENT_PNOISE_KEYS`]).
-pub(crate) const EXPERIMENT_PNOISE_KEYS_WITH_STEPS: &str =
-    "pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseSteps";
-
-/// The PNoise key-group spelling for a spec with steps key present
-/// (`with_steps`) or absent (legacy, byte-identical).
-pub(crate) fn pnoise_keys_spelling(with_steps: bool) -> &'static str {
-    if with_steps {
-        EXPERIMENT_PNOISE_KEYS_WITH_STEPS
-    } else {
-        EXPERIMENT_PNOISE_KEYS
+/// The PNoise key-group spelling for a spec, gaining each present
+/// add-on segment in group order (referral keys after `pnoiseFreq`,
+/// then steps last); no add-on present is the legacy spelling
+/// byte-identical.
+pub(crate) fn pnoise_keys_spelling(
+    with_input_source: bool,
+    with_conversion_sideband: bool,
+    with_steps: bool,
+) -> String {
+    let mut spelling = EXPERIMENT_PNOISE_KEYS.to_string();
+    if with_input_source {
+        spelling.push_str("/pnoiseInputSource");
     }
+    if with_conversion_sideband {
+        spelling.push_str("/pnoiseConversionSideband");
+    }
+    if with_steps {
+        spelling.push_str("/pnoiseSteps");
+    }
+    spelling
 }
 
 /// The both-modes mutual-exclusion refusal shared by the direct
@@ -8199,7 +8273,12 @@ enum ExperimentPss {
     /// (MOSFET flicker under the POST convention, KF = 1e-25
     /// representative, not process data; resistor and diode
     /// flicker zero; capacitor/inductor/Verilog-A excluded by
-    /// name).
+    /// name). With referral on (`input_source` present) the measure
+    /// is instead the pair-referred density
+    /// (`pnoise_referred_density`, sqrt of the referred PSD in
+    /// probe-referred units: V/sqrt(Hz) for a voltage-source probe,
+    /// A/sqrt(Hz) for a current-source probe) at the derived
+    /// `f_in = freq - conversion_sideband * f0`.
     Pnoise {
         /// LO period in seconds (`pnoisePeriod`), finite and positive.
         period: f64,
@@ -8212,6 +8291,18 @@ enum ExperimentPss {
         /// (absent or explicit 0) is the HB trajectory; > 0 (in
         /// `4*pnoiseHarmonics+1..=20000`) is a PSS trajectory.
         steps: usize,
+        /// Referral probe instance/bound name (`pnoiseInputSource`),
+        /// or `None` for referral off (the legacy output-density
+        /// measure). Kept exactly as typed and resolved per
+        /// evaluation (see `bound_experiment_analysis`); a blank
+        /// probe is refused at validation (the landed validator
+        /// split: referral has no default probe).
+        input_source: Option<String>,
+        /// Conversion sideband (`pnoiseConversionSideband`): absent
+        /// is the carrier `0` (with a probe, the explicit-0 and
+        /// omitted spellings build the identical analysis); with
+        /// referral off it is `0`.
+        conversion_sideband: i32,
     },
 }
 
@@ -8349,8 +8440,9 @@ enum ExperimentPss {
 /// required key), mirroring the project validator's
 /// PXF check (`experiment_validate_optional_pxf_keys`) exactly.
 /// Finally the periodic-noise group: any PNoise key
-/// (`pnoisePeriod`, `pnoiseHarmonics`, `pnoiseFreq`, or the
-/// optional `pnoiseSteps`) with any
+/// (`pnoisePeriod`, `pnoiseHarmonics`, `pnoiseFreq`, the optional
+/// referral keys `pnoiseInputSource`/`pnoiseConversionSideband`,
+/// or the optional `pnoiseSteps`) with any
 /// driven key (driven wording first), autonomous key, HB key, DC
 /// key, Tran key, AC key, `noiseFreq`, any PAC key, or any PXF key
 /// is refused naming both modes
@@ -8358,14 +8450,27 @@ enum ExperimentPss {
 /// the PNoise grouping or any PNoise value; then the three
 /// required keys are all-or-none (the first present key requires
 /// the first missing key, in `pnoisePeriod`/`pnoiseHarmonics`/
-/// `pnoiseFreq` order); then the values in the validator's order:
+/// `pnoiseFreq` order, a referral or steps key alone naming itself);
+/// then the values in the validator's order:
 /// `pnoisePeriod` and `pnoiseFreq` as finite positive numbers
 /// ([`required_positive_finite_number`]) with `pnoiseHarmonics` as
 /// a bounded integer 1..=10 ([`required_hb_harmonics_for`]) between
 /// them; then the validator's mirrored DC-crossing rejection (the
 /// single output frequency refused when it lands on
-/// `f + k*f0 = 0` within the core relative tolerance `1e-9`); then,
-/// last within the PNoise stage, the optional `pnoiseSteps`
+/// `f + k*f0 = 0` within the core relative tolerance `1e-9`); then
+/// the referral sub-stage (the landed validator's order):
+/// `pnoiseInputSource` as a string, non-blank refused as a
+/// pure value (referral has no default probe, unlike
+/// `pacInputSource`); `pnoiseConversionSideband` as a signed
+/// integer through [`optional_i32`] (absent = carrier `0`), in
+/// `-10..=10` and `|κ| <= pnoiseHarmonics` (the validator's
+/// wordings, parsed rendering); a nonzero sideband without a probe
+/// refused by name (an explicit `0` without a probe stays valid,
+/// the carrier referral-off pair, exactly as the validator and
+/// core pair rules); then, with a probe, the derived
+/// `f_in = pnoiseFreq - κ*f0` finite-and-positive bound and the
+/// derived-axis DC-crossing mirror (exact core tolerance/formula);
+/// then, last within the PNoise stage, the optional `pnoiseSteps`
 /// trajectory steps ([`optional_experiment_trajectory_steps`]:
 /// absent or 0 is the HB trajectory, > 0 (range
 /// `4*pnoiseHarmonics+1..=20000`) a PSS trajectory; `pnoiseSteps`
@@ -8713,6 +8818,8 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     let pac_steps_present = object.get("pacSteps").is_some();
     let pxf_steps_present = object.get("pxfSteps").is_some();
     let pnoise_steps_present = object.get("pnoiseSteps").is_some();
+    let pnoise_input_present = object.get("pnoiseInputSource").is_some();
+    let pnoise_sideband_present = object.get("pnoiseConversionSideband").is_some();
     let pac_keys = [
         ("pacPeriod", object.get("pacPeriod")),
         ("pacHarmonics", object.get("pacHarmonics")),
@@ -8997,7 +9104,8 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
     // validator's PNoise check
     // (`experiment_validate_optional_pnoise_keys`, which runs
     // immediately after the PXF check): any PNoise key -- the
-    // three required keys or the optional `pnoiseSteps` alone --
+    // three required keys, the optional referral keys, or the
+    // optional `pnoiseSteps` alone --
     // together with any key of a mode
     // validated above is refused naming both modes, driven
     // wording first, before the PNoise grouping or any PNoise
@@ -9010,6 +9118,11 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         ("pnoisePeriod", object.get("pnoisePeriod")),
         ("pnoiseHarmonics", object.get("pnoiseHarmonics")),
         ("pnoiseFreq", object.get("pnoiseFreq")),
+        ("pnoiseInputSource", object.get("pnoiseInputSource")),
+        (
+            "pnoiseConversionSideband",
+            object.get("pnoiseConversionSideband"),
+        ),
         ("pnoiseSteps", object.get("pnoiseSteps")),
     ];
     let pnoise_present = pnoise_keys.iter().any(|(_, value)| value.is_some());
@@ -9018,7 +9131,11 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "pssPeriod",
             "pssPeriod/pssTimeStep",
             "pnoisePeriod",
-            pnoise_keys_spelling(pnoise_steps_present),
+            &pnoise_keys_spelling(
+                pnoise_input_present,
+                pnoise_sideband_present,
+                pnoise_steps_present,
+            ),
         ));
     }
     if pnoise_present && autonomous_values.is_some() {
@@ -9026,7 +9143,11 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "pssAutoPeriod",
             "pssAutoPeriod/pssAutoTimeStep",
             "pnoisePeriod",
-            pnoise_keys_spelling(pnoise_steps_present),
+            &pnoise_keys_spelling(
+                pnoise_input_present,
+                pnoise_sideband_present,
+                pnoise_steps_present,
+            ),
         ));
     }
     if pnoise_present && hb_values.is_some() {
@@ -9034,7 +9155,11 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "hbPeriod",
             "hbPeriod/hbHarmonics",
             "pnoisePeriod",
-            pnoise_keys_spelling(pnoise_steps_present),
+            &pnoise_keys_spelling(
+                pnoise_input_present,
+                pnoise_sideband_present,
+                pnoise_steps_present,
+            ),
         ));
     }
     if pnoise_present && dc_values.is_some() {
@@ -9042,7 +9167,11 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "dcSource",
             "dcSource/dcStart/dcStop/dcStep",
             "pnoisePeriod",
-            pnoise_keys_spelling(pnoise_steps_present),
+            &pnoise_keys_spelling(
+                pnoise_input_present,
+                pnoise_sideband_present,
+                pnoise_steps_present,
+            ),
         ));
     }
     if pnoise_present && tran_values.is_some() {
@@ -9050,7 +9179,11 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "tranStop",
             "tranStop/tranStep",
             "pnoisePeriod",
-            pnoise_keys_spelling(pnoise_steps_present),
+            &pnoise_keys_spelling(
+                pnoise_input_present,
+                pnoise_sideband_present,
+                pnoise_steps_present,
+            ),
         ));
     }
     if pnoise_present && ac_values.is_some() {
@@ -9058,7 +9191,11 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "acFreq",
             "acFreq",
             "pnoisePeriod",
-            pnoise_keys_spelling(pnoise_steps_present),
+            &pnoise_keys_spelling(
+                pnoise_input_present,
+                pnoise_sideband_present,
+                pnoise_steps_present,
+            ),
         ));
     }
     if pnoise_present && noise_values.is_some() {
@@ -9066,7 +9203,11 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "noiseFreq",
             "noiseFreq",
             "pnoisePeriod",
-            pnoise_keys_spelling(pnoise_steps_present),
+            &pnoise_keys_spelling(
+                pnoise_input_present,
+                pnoise_sideband_present,
+                pnoise_steps_present,
+            ),
         ));
     }
     if pnoise_present && pac_values.is_some() {
@@ -9074,7 +9215,11 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "pacPeriod",
             pac_keys_spelling(pac_steps_present),
             "pnoisePeriod",
-            pnoise_keys_spelling(pnoise_steps_present),
+            &pnoise_keys_spelling(
+                pnoise_input_present,
+                pnoise_sideband_present,
+                pnoise_steps_present,
+            ),
         ));
     }
     if pnoise_present && pxf_values.is_some() {
@@ -9082,14 +9227,19 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             "pxfPeriod",
             pxf_keys_spelling(pxf_steps_present),
             "pnoisePeriod",
-            pnoise_keys_spelling(pnoise_steps_present),
+            &pnoise_keys_spelling(
+                pnoise_input_present,
+                pnoise_sideband_present,
+                pnoise_steps_present,
+            ),
         ));
     }
     let pnoise_values = if pnoise_present {
-        // The three required keys are all-or-none; `pnoiseSteps`
-        // is optional within the mode and does not join the
-        // required group (it still counts as PNoise presence
-        // above) -- the validator's grouping, verbatim.
+        // The three required keys are all-or-none; the referral
+        // keys and `pnoiseSteps` are optional within the mode and
+        // do not join the required group (they still count as
+        // PNoise presence above) -- the validator's grouping,
+        // verbatim.
         let pnoise_required = &pnoise_keys[..3];
         if pnoise_required.iter().any(|(_, value)| value.is_none()) {
             let present = pnoise_keys
@@ -9109,11 +9259,73 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
         }
         // The validator's value order: `pnoisePeriod`,
         // `pnoiseHarmonics`, `pnoiseFreq`, then the mirrored
-        // DC-crossing rejection.
+        // DC-crossing rejection, then the referral sub-stage, then
+        // the trajectory-steps key last.
         let period = required_positive_finite_number(object, "pnoisePeriod")?;
         let harmonics = required_hb_harmonics_for(object, "pnoiseHarmonics")?;
         let freq = required_positive_finite_number(object, "pnoiseFreq")?;
         if let Some(message) = pnoise_dc_crossing_refusal(period, harmonics, freq) {
+            return Err(message);
+        }
+        // Referral sub-stage, mirroring the landed validator
+        // (`experiment_validate_optional_pnoise_keys`): source
+        // string/non-blank first, then the signed sideband
+        // (`-10..=10`, `|κ| <= pnoiseHarmonics`), then the pair
+        // rule (nonzero without a probe refused; explicit `0`
+        // without a probe is the valid carrier referral-off pair),
+        // then the derived-axis bounds with a probe. Direct-path
+        // rendering is from the parsed numbers, per the noise /
+        // DC-crossing precedent above. The graded work cap
+        // (doubled with referral on), probe existence, and the
+        // zero-gain refusal stay core-at-run.
+        let input_source = match object.get("pnoiseInputSource") {
+            Some(value) => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| "'pnoiseInputSource' must be a string".to_string())?;
+                if text.trim().is_empty() {
+                    return Err("'pnoiseInputSource' must be a non-blank string".to_string());
+                }
+                Some(text.to_string())
+            }
+            None => None,
+        };
+        let conversion_sideband = match optional_i32(object, "pnoiseConversionSideband") {
+            Ok(value) => value.unwrap_or(0),
+            Err(message) => {
+                return Err(format!(
+                    "invalid 'pnoiseConversionSideband': {message}; expected a \
+                     signed integer"
+                ));
+            }
+        };
+        if !(-10..=10).contains(&conversion_sideband) {
+            return Err(format!(
+                "'pnoiseConversionSideband' must be between -10 and 10, \
+                 found '{conversion_sideband}'"
+            ));
+        }
+        if conversion_sideband.unsigned_abs() as usize > harmonics {
+            return Err(format!(
+                "'pnoiseConversionSideband' must be between -{harmonics} and \
+                 {harmonics} (|pnoiseConversionSideband| <= pnoiseHarmonics), \
+                 found '{conversion_sideband}'"
+            ));
+        }
+        if input_source.is_none() && conversion_sideband != 0 {
+            return Err(format!(
+                "'pnoiseConversionSideband' requires 'pnoiseInputSource': \
+                 pnoiseConversionSideband '{conversion_sideband}' is nonzero \
+                 while pnoiseInputSource is absent; name the independent \
+                 source element to drive with a unit phasor for the referral \
+                 (pnoiseInputSource), or set pnoiseConversionSideband to 0 or \
+                 absent with pnoiseInputSource absent for referral off"
+            ));
+        }
+        if input_source.is_some()
+            && let Some(message) =
+                pnoise_referral_derived_refusal(period, harmonics, freq, conversion_sideband)
+        {
             return Err(message);
         }
         // The optional trajectory-steps key, last within the
@@ -9129,6 +9341,8 @@ fn optional_experiment_pss(object: &JsonValue) -> Result<Option<ExperimentPss>, 
             harmonics,
             freq,
             steps,
+            input_source,
+            conversion_sideband,
         })
     } else {
         None
@@ -9267,6 +9481,57 @@ fn pnoise_dc_crossing_refusal(period: f64, harmonics: usize, freq: f64) -> Optio
     None
 }
 
+/// The mirrored PNoise referral derived-axis refusal for an
+/// already-validated PNoise group with a probe (finite positive
+/// `period`/`freq`, `harmonics` in 1..=10, sideband in `-10..=10`
+/// with `|κ| <= harmonics`): computes the derived input frequency
+/// `f_in = freq - κ*f0` (`f0 = 1/period`) exactly as the core
+/// conversion check does, refuses a non-finite/non-positive
+/// derived frequency first, then a derived frequency landing on
+/// a DC crossing `f_in + k*f0 = 0` for some `|k| <= harmonics`
+/// within [`PXF_DC_CROSSING_REL_TOL`] by the core formula, in the
+/// project validator's wordings with the three values rendered
+/// from the parsed numbers (the direct-call precedent above).
+/// Mirrors `experiment_validate_optional_pnoise_keys` in
+/// `icstudio-project` exactly, including the sideband order.
+fn pnoise_referral_derived_refusal(
+    period: f64,
+    harmonics: usize,
+    freq: f64,
+    conversion_sideband: i32,
+) -> Option<String> {
+    let f0 = 1.0 / period;
+    let derived = freq - conversion_sideband as f64 * f0;
+    if !derived.is_finite() || derived <= 0.0 {
+        return Some(format!(
+            "'pnoiseConversionSideband' must give a positive derived input \
+             frequency, found pnoisePeriod '{period}', pnoiseFreq '{freq}' \
+             and pnoiseConversionSideband '{conversion_sideband}': derived \
+             input frequency f_in = {derived:e} Hz (f_in = pnoiseFreq - κ*f0 \
+             with κ = {conversion_sideband} and f0 = {f0:e} Hz) must be \
+             finite and positive (Hz); choose a \
+             pnoiseConversionSideband/pnoiseFreq pair whose derived f_in is \
+             positive"
+        ));
+    }
+    for k in -(harmonics as i64)..=(harmonics as i64) {
+        let crossing = -(k as f64) * f0;
+        let tolerance = PXF_DC_CROSSING_REL_TOL * derived.abs().max(crossing.abs());
+        if (derived - crossing).abs() <= tolerance {
+            return Some(format!(
+                "'pnoiseConversionSideband' derived input frequency must not \
+                 cross DC at a sideband, found pnoisePeriod '{period}', \
+                 pnoiseFreq '{freq}' and pnoiseConversionSideband \
+                 '{conversion_sideband}': derived input frequency {derived:e} \
+                 Hz crosses DC at sideband k = {k} (f_in + k*f0 = 0 within \
+                 relative tolerance {PXF_DC_CROSSING_REL_TOL:e}, f0 = {f0:e} \
+                 Hz, harmonics = {harmonics})"
+            ));
+        }
+    }
+    None
+}
+
 /// The analysis every `experiment.*` measure/persist evaluation runs
 /// under: the legacy operating point when no periodic pair was given,
 /// else driven PSS over one stimulus `period` on the fixed `time_step`
@@ -9303,9 +9568,13 @@ fn pnoise_dc_crossing_refusal(period: f64, harmonics: usize, freq: f64) -> Optio
 /// periodic-noise (PNoise) analysis at the LO `period`/`harmonics`
 /// for the single output frequency `freq` (the measure is the
 /// periodic noise density in V/sqrt(Hz) at `freq`,
-/// [`pnoise_node_density`]; the sweep's output node is `measure`,
-/// the only node the helper defines a density for, as in the
-/// noise arm above).
+/// [`pnoise_node_density`]; with referral on it is the
+/// pair-referred density in probe-referred units,
+/// [`pnoise_referred_density`]; the sweep's output node is
+/// `measure`, the only node the helpers define a density for, as
+/// in the noise arm above; its referral `input_source` here is
+/// the caller's instance name, resolved per evaluation by
+/// [`bound_experiment_analysis`]).
 /// The DC
 /// `source` here is the caller's schematic instance name; each
 /// evaluation resolves it to the flattened bound element name with
@@ -9396,6 +9665,8 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             harmonics,
             freq,
             steps,
+            input_source,
+            conversion_sideband,
         }) => Analysis::Pnoise {
             period,
             harmonics,
@@ -9406,11 +9677,15 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
             // 0 (absent or explicit 0) is the HB trajectory legacy;
             // > 0 selects the PSS shooting trajectory.
             trajectory_steps: steps,
-            // Experiments gain no referral arguments (deferred,
-            // documented): the experiment measure is the output
-            // density only, so referral stays off mechanically.
-            input_source: None,
-            conversion_sideband: 0,
+            // Referral pair: `input_source` here is the caller's
+            // typed instance name, resolved to its bound element
+            // name per evaluation by `bound_experiment_analysis`
+            // (`None` is referral off, the legacy output density);
+            // the sideband composes with either trajectory and the
+            // graded work cap (doubled with referral on) is
+            // core-at-run.
+            input_source,
+            conversion_sideband,
         },
         None => Analysis::Op,
     }
@@ -9430,11 +9705,19 @@ fn experiment_analysis(pss: Option<ExperimentPss>, measure: &str) -> Analysis {
 /// name the core PXF probe matching expects for that probe (a typed
 /// instance name or an already-bound element name, resolved per
 /// entry with [`resolve_bound_supply_source`]; list order and any
-/// duplicates are preserved verbatim by the mapping). Any other analysis
-/// is returned cloned
-/// unchanged, byte-identical. Unresolved names pass through verbatim
-/// so spice's named unknown-source refusal surfaces as-is in the
-/// arm's measure error surface.
+/// duplicates are preserved verbatim by the mapping), and likewise a
+/// PNoise analysis's referral probe (`input_source` when `Some`) to
+/// the bound element name the core referral matching expects (a
+/// typed instance name or an already-bound element name, resolved
+/// with [`resolve_bound_supply_source`]; `None` stays `None` --
+/// referral off, never a default probe -- and a blank `Some(..)`
+/// passes through verbatim to the core's named blank-probe refusal;
+/// validated experiment paths refuse a blank probe at `-32602`
+/// before this point, per the landed validator split). Any other
+/// analysis is returned cloned unchanged, byte-identical.
+/// Unresolved names pass through verbatim so spice's named
+/// unknown-source refusal surfaces as-is in the arm's measure error
+/// surface.
 fn bound_experiment_analysis<'a>(
     analysis: &Analysis,
     instance_names: impl Iterator<Item = &'a String>,
@@ -9496,6 +9779,29 @@ fn bound_experiment_analysis<'a>(
             points: *points,
             trajectory_steps: *trajectory_steps,
         },
+        Analysis::Pnoise {
+            period,
+            harmonics,
+            output_node,
+            start_frequency,
+            stop_frequency,
+            points,
+            trajectory_steps,
+            input_source,
+            conversion_sideband,
+        } => Analysis::Pnoise {
+            period: *period,
+            harmonics: *harmonics,
+            output_node: output_node.clone(),
+            start_frequency: *start_frequency,
+            stop_frequency: *stop_frequency,
+            points: *points,
+            trajectory_steps: *trajectory_steps,
+            input_source: input_source
+                .as_ref()
+                .map(|source| resolve_bound_supply_source(instance_names.iter().copied(), source)),
+            conversion_sideband: *conversion_sideband,
+        },
         other => other.clone(),
     }
 }
@@ -9542,10 +9848,16 @@ fn bound_experiment_analysis<'a>(
 /// preserved (the first entry is the measured probe), the
 /// `pxfSteps` member present only when `steps` > 0 as for PAC; the PNoise
 /// group appends
-/// `,"pnoisePeriod":<number>,"pnoiseHarmonics":<int>,"pnoiseFreq":<number>[,"pnoiseSteps":<int>]`
+/// `,"pnoisePeriod":<number>,"pnoiseHarmonics":<int>,"pnoiseFreq":<number>[,"pnoiseInputSource":"<escaped>","pnoiseConversionSideband":<int>][,"pnoiseSteps":<int>]`
 /// last, after the PXF group's position, with the numbers in the
 /// shared history spelling and the count as a plain integer, the
-/// `pnoiseSteps` member present only when `steps` > 0 as for PAC.
+/// referral members both present only when referral is on (a probe
+/// is present -- the landed CLI fragment decision, mirrored: both
+/// members whenever a probe is present, the sideband at its parsed
+/// integer including the carrier `0`, so explicit `0` and omitted
+/// hash identically; the probe spelled exactly as typed through
+/// [`json_string`]), the `pnoiseSteps` member present only when
+/// `steps` > 0 as for PAC, after the referral members.
 /// Callers apply this after
 /// [`with_optional_supply_descriptor`], so the mode lands last, after
 /// `supplySource`/`supplyVolts` when present (the four pairs and the
@@ -9709,6 +10021,8 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
             harmonics,
             freq,
             steps,
+            input_source,
+            conversion_sideband,
         }) => {
             let mut extended = descriptor;
             debug_assert!(extended.ends_with('}'));
@@ -9718,6 +10032,19 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
                 experiment_history_number(*period),
                 experiment_history_number(*freq)
             ));
+            // Referral members, both present only when referral is
+            // on (a probe is present), after `pnoiseFreq`: the
+            // sideband at its parsed integer (explicit carrier `0`
+            // and omitted hash identically), the probe spelled
+            // exactly as typed. Absent referral spells nothing
+            // (byte-identical legacy descriptor and hash).
+            if let Some(source) = input_source {
+                extended.push_str(&format!(
+                    ",\"pnoiseInputSource\":{},\"pnoiseConversionSideband\":{}",
+                    json_string(source),
+                    conversion_sideband
+                ));
+            }
             // The steps member is present only for a PSS trajectory
             // (`steps` > 0): absent and explicit 0 both spell nothing
             // (byte-identical legacy descriptor and hash).
@@ -9751,7 +10078,10 @@ fn with_optional_pss_descriptor(descriptor: String, pss: Option<&ExperimentPss>)
 /// group (the first probe's `k = 0` sideband magnitude at
 /// `pxfStartFrequency`, the first input frequency), or
 /// [`pnoise_node_density`] for the PNoise group (the periodic
-/// noise density in V/sqrt(Hz) at `pnoiseFreq`). Each helper's
+/// noise density in V/sqrt(Hz) at `pnoiseFreq`), or
+/// [`pnoise_referred_density`] for the PNoise group with referral
+/// on (the pair-referred density in probe-referred units at
+/// `pnoiseFreq`). Each helper's
 /// named runtime errors
 /// surface verbatim, so each arm's existing
 /// per-slot/objective/whole-call failure routing carries them
@@ -9763,6 +10093,10 @@ fn experiment_measure_voltage(
     pss: Option<&ExperimentPss>,
 ) -> Result<f64, String> {
     match pss {
+        Some(ExperimentPss::Pnoise { input_source, .. }) if input_source.is_some() => {
+            return pnoise_referred_density(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
         Some(ExperimentPss::Pnoise { .. }) => {
             return pnoise_node_density(run_summary, measure)
                 .map_err(|error| error.message().to_string());

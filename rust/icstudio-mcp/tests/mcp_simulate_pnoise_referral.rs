@@ -778,7 +778,7 @@ fn simulate_tools_list_advertises_conversion_sideband_additively() {
         "D1 pair referral",
         "SSB-style",
         "inputSource",
-        "experiments deferred",
+        "pnoiseInputSource",
         "rejected for other analyses",
     ] {
         assert!(
@@ -840,7 +840,7 @@ fn simulate_tools_list_advertises_conversion_sideband_additively() {
         "D1 pair referral",
         "SSB-style",
         "conversionSideband",
-        "experiments deferred",
+        "pnoiseInputSource",
     ] {
         assert!(
             description.contains(fragment),
