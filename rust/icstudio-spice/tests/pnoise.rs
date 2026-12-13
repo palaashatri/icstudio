@@ -141,6 +141,15 @@ fn pnoise_options_referred(
 /// smooth `gm(t)`, no cutoff/triode kink). No load capacitor:
 /// the drain node is algebraic.
 fn mosfet_stage(amplitude: f64) -> (Circuit, f64) {
+    mosfet_stage_with_flicker(amplitude, None, None)
+}
+
+/// [`mosfet_stage`] with per-device flicker card overrides on M1.
+fn mosfet_stage_with_flicker(
+    amplitude: f64,
+    flicker_kf: Option<f64>,
+    flicker_af: Option<f64>,
+) -> (Circuit, f64) {
     let mut circuit = Circuit::new();
     let vdd = circuit.node("vdd");
     let input = circuit.node("in");
@@ -165,6 +174,8 @@ fn mosfet_stage(amplitude: f64) -> (Circuit, f64) {
         gamma: 0.0,
         kt1: 0.0,
         ute: 0.0,
+        flicker_kf,
+        flicker_af,
         ..MosfetModel::nmos(0.4, 2.0e-6)
     };
     circuit.mosfet("M1", output, input, ground, ground, 1.0e-3, 1.0e-6, model);
@@ -257,12 +268,23 @@ fn isolated_lo_level1_stage() -> (Circuit, f64) {
 /// `bsim_intensity_path_smoke` (gate DC 0.9 V instead of a gate
 /// LO) plus the same isolated sine branch, at a 10 MHz LO.
 fn isolated_lo_bsim_stage() -> (Circuit, f64) {
+    isolated_lo_bsim_stage_with_flicker(None, None)
+}
+
+/// [`isolated_lo_bsim_stage`] with per-device flicker card
+/// overrides on M1.
+fn isolated_lo_bsim_stage_with_flicker(
+    flicker_kf: Option<f64>,
+    flicker_af: Option<f64>,
+) -> (Circuit, f64) {
     let mut card = match DeviceModelPackage::open_demo_bsim4().device("nmos") {
         Some(DeviceModel::Bsim4(card)) => *card,
         other => panic!("open_demo_bsim4 must declare an nmos card: {other:?}"),
     };
     card.width = 1.0e-3;
     card.u0 = 0.8;
+    card.flicker_kf = flicker_kf;
+    card.flicker_af = flicker_af;
     let mut circuit = Circuit::new();
     let vdd = circuit.node("vdd");
     let gate = circuit.node("gate");
@@ -2276,4 +2298,344 @@ fn ir_legacy_referral_none_bit_identical_and_fields_none() {
     assert_eq!(solution.input_referred, None);
     assert_eq!(solution.integrated_input_variance, None);
     assert_eq!(solution.integrate_input_referred(), None);
+}
+
+// ---------------------------------------------------------------------
+// Per-device flicker card overrides (PNoise half of gates 1/2/4/6/8).
+// ---------------------------------------------------------------------
+
+#[test]
+fn flicker_card_none_vs_some_global_bit_identical_pnoise() {
+    // Gate 1 (PNoise half): Some(global KF), Some(global AF) on M1
+    // reproduces the no-card densities bit-for-bit (full and
+    // diagonal), because the resolver substitutes identical values
+    // into the same flicker_density arithmetic.
+    let (reference_circuit, period) = mosfet_stage(0.05);
+    let noise = flicker_noise();
+    let reference = reference_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.3e6], noise),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    let (card_circuit, _) =
+        mosfet_stage_with_flicker(0.05, Some(noise.flicker_kf), Some(noise.flicker_af));
+    let card = card_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.3e6], noise),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    println!(
+        "PNoise card-vs-global bit-identical: full={} diag={} classes={:?} (reference full={:e})",
+        reference.output_density == card.output_density,
+        reference.diagonal_density == card.diagonal_density,
+        card.included_source_classes,
+        reference.output_density[0]
+    );
+    assert_eq!(card.output_density, reference.output_density);
+    assert_eq!(card.diagonal_density, reference.diagonal_density);
+    assert_eq!(
+        card.included_source_classes,
+        reference.included_source_classes
+    );
+}
+
+#[test]
+fn flicker_card_kf0_pin_bit_identical_pnoise() {
+    // Gate 2 (PNoise half, mirroring the KF=0 pin pattern of
+    // `kf0_regression_switching_detector_density_bit_identical`):
+    // card KF = Some(0.0) under a global KF > 0 is bit-identical to
+    // the global-KF=0 thermal-only run, full and diagonal, and the
+    // class metadata reads thermal (no effective-active device).
+    let (pinned_circuit, period) = mosfet_stage_with_flicker(0.05, Some(0.0), None);
+    let pinned = pinned_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.3e6], flicker_noise()),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    let (thermal_circuit, _) = mosfet_stage(0.05);
+    let thermal = thermal_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.3e6], thermal_noise()),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    println!(
+        "PNoise KF0 pin bit-identical: full={} diag={} full={:e} thermal={:e} classes={:?}",
+        pinned.output_density == thermal.output_density,
+        pinned.diagonal_density == thermal.diagonal_density,
+        pinned.output_density[0],
+        thermal.output_density[0],
+        pinned.included_source_classes
+    );
+    assert_eq!(pinned.output_density, thermal.output_density);
+    assert_eq!(pinned.diagonal_density, thermal.diagonal_density);
+    assert_eq!(
+        pinned.included_source_classes,
+        vec!["resistor thermal", "Level-1 MOSFET thermal"]
+    );
+}
+
+#[test]
+fn flicker_card_kf4_scales_post_density_pnoise() {
+    // Gate 4: F1-style saturation fixture (eps = 0.05, H = 5,
+    // f = 1.3 MHz, Moderate). The POST flicker density is
+    // homogeneous of degree one in KF (s(t) scales with KF,
+    // a(t) = sqrt(s(t)) with sqrt(KF), the kernel is quadratic in
+    // a(t)), and the trajectory/transfers/white terms are
+    // flicker-independent, so with the card at 4x the global KF:
+    //   full_card - full_KF0 == 4 * (full_global - full_KF0)
+    // within the F1/GMIN-derived band (5e-9, see G1b/F1).
+    // Dominance sanity: the flicker part at the probe dwarfs the
+    // KF0 density (printed; asserted > 10x).
+    const GMIN_BAND: f64 = 5.0e-9;
+    let frequency = 1.3e6;
+    let noise = flicker_noise();
+    let (thermal_circuit, period) = mosfet_stage(0.05);
+    let full_kf0 = thermal_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[frequency], thermal_noise()),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    let full_global = thermal_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[frequency], noise),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    let (card_circuit, _) = mosfet_stage_with_flicker(0.05, Some(4.0 * noise.flicker_kf), None);
+    let full_card = card_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[frequency], noise),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    let flicker_global = full_global.output_density[0] - full_kf0.output_density[0];
+    let flicker_card = full_card.output_density[0] - full_kf0.output_density[0];
+    let expected = 4.0 * flicker_global;
+    let rel = (flicker_card - expected).abs() / expected;
+    let dominance = flicker_global / full_kf0.output_density[0];
+    println!(
+        "PNoise KF4x: KF0={:e} global={:e} card4x={:e} flicker_global={flicker_global:e} \
+         flicker_card={flicker_card:e} expected4x={expected:e} rel_dev={rel:e} \
+         dominance_over_KF0={dominance:e} classes_card={:?}",
+        full_kf0.output_density[0],
+        full_global.output_density[0],
+        full_card.output_density[0],
+        full_card.included_source_classes
+    );
+    assert!(flicker_global > 0.0 && flicker_card > 0.0);
+    assert!(
+        dominance > 10.0,
+        "fixture must be flicker-dominated, ratio {dominance:e}"
+    );
+    assert!(
+        rel <= GMIN_BAND,
+        "KF4x flicker scaling rel dev {rel:e} over F1 band {GMIN_BAND:e}"
+    );
+    let flicker_global_diag = full_global.diagonal_density[0] - full_kf0.diagonal_density[0];
+    let flicker_card_diag = full_card.diagonal_density[0] - full_kf0.diagonal_density[0];
+    let rel_diag =
+        (flicker_card_diag - 4.0 * flicker_global_diag).abs() / (4.0 * flicker_global_diag);
+    println!(
+        "PNoise KF4x diagonal: rel_dev={rel_diag:e} (flicker_diag_global={flicker_global_diag:e})"
+    );
+    assert!(rel_diag <= GMIN_BAND, "diagonal KF4x rel dev {rel_diag:e}");
+}
+
+#[test]
+fn flicker_card_guards_pnoise_named_and_global_byte_identical() {
+    // Gate 6 (PNoise half): card AF < 0 with effective KF > 0 is
+    // refused by name at trajectory entry (device + effective
+    // values); card KF = Some(0.0) admits a negative card AF
+    // (effective KF = 0, bit-identical to thermal-only); a
+    // global-only circuit keeps the legacy global refusal
+    // byte-identically.
+    let (circuit, period) = mosfet_stage_with_flicker(0.05, None, Some(-1.0));
+    let error = circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.3e6], flicker_noise()),
+            AccuracyMode::Moderate,
+        )
+        .expect_err("card AF<0 with effective KF>0 must be refused by name");
+    let message = error.to_string();
+    println!("PNoise card-AF guard: {message}");
+    assert!(
+        message.contains("PNoise flicker AF is negative (-1) for device 'M1'"),
+        "{message}"
+    );
+    assert!(
+        message.contains("effective KF > 0 (0.0000000000000000000000001)"),
+        "{message}"
+    );
+    // Card KF > 0 under a global KF = 0 with negative global AF.
+    let mut resurrect_bad = thermal_noise();
+    resurrect_bad.flicker_af = -1.0;
+    let (circuit, _) = mosfet_stage_with_flicker(0.05, Some(1.0e-25), None);
+    let error = circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.3e6], resurrect_bad),
+            AccuracyMode::Moderate,
+        )
+        .expect_err("card KF>0 with effective AF<0 must be refused by name");
+    let message = error.to_string();
+    println!("PNoise card-KF guard: {message}");
+    assert!(
+        message.contains("PNoise flicker AF is negative (-1) for device 'M1'"),
+        "{message}"
+    );
+    // Card KF = Some(0.0) with card AF < 0: admitted, thermal-only.
+    let (circuit, _) = mosfet_stage_with_flicker(0.05, Some(0.0), Some(-1.0));
+    let admitted = circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.3e6], flicker_noise()),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    let (thermal_circuit, _) = mosfet_stage(0.05);
+    let thermal = thermal_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.3e6], thermal_noise()),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    println!(
+        "PNoise card-KF0/AF<0 admitted bit-identical to thermal: full={} diag={}",
+        admitted.output_density == thermal.output_density,
+        admitted.diagonal_density == thermal.diagonal_density
+    );
+    assert_eq!(admitted.output_density, thermal.output_density);
+    assert_eq!(admitted.diagonal_density, thermal.diagonal_density);
+    // Global-only circuit: legacy refusal byte-identical.
+    let mut bad = flicker_noise();
+    bad.flicker_af = -1.0;
+    let (circuit, _) = mosfet_stage(0.05);
+    let error = circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[1.3e6], bad),
+            AccuracyMode::Moderate,
+        )
+        .expect_err("global AF<0 with KF>0 must keep the legacy refusal");
+    let message = error.to_string();
+    println!("PNoise global guard: {message}");
+    assert_eq!(
+        message,
+        "PNoise flicker AF is negative (-1) with KF > 0 \
+         (0.0000000000000000000000001): the POST flicker numerator \
+         KF*|Id|^AF is singular at Id = 0 crossings on a periodic \
+         trajectory; refusing AF < 0 with KF > 0 in PNoise (set KF \
+         = 0 for the flicker-off legacy behaviour, or use AF >= 0)"
+    );
+}
+
+#[test]
+fn flicker_card_resurrection_under_global_kf0_pnoise() {
+    // Gate 8 (PNoise half): global KF = 0 with a card KF > 0 shows
+    // flicker present -- density above the thermal-only run,
+    // bit-identical to carrying the same KF globally with a None
+    // card, and the class metadata reads thermal+flicker (the
+    // any-effective-KF circuit scan, not the global alone).
+    let frequency = 1.3e6;
+    let (thermal_circuit, period) = mosfet_stage(0.05);
+    let thermal = thermal_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[frequency], thermal_noise()),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    let global_carried = thermal_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[frequency], flicker_noise()),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    let (card_circuit, _) = mosfet_stage_with_flicker(0.05, Some(1.0e-25), None);
+    let resurrected = card_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &[frequency], thermal_noise()),
+            AccuracyMode::Moderate,
+        )
+        .unwrap();
+    println!(
+        "PNoise resurrection: thermal={:e} global={:e} card_under_KF0={:e} \
+         bit-identical-to-global={} classes={:?}",
+        thermal.output_density[0],
+        global_carried.output_density[0],
+        resurrected.output_density[0],
+        resurrected.output_density == global_carried.output_density,
+        resurrected.included_source_classes
+    );
+    assert!(resurrected.output_density[0] > thermal.output_density[0]);
+    assert_eq!(resurrected.output_density, global_carried.output_density);
+    assert_eq!(
+        resurrected.diagonal_density,
+        global_carried.diagonal_density
+    );
+    assert_eq!(
+        resurrected.included_source_classes,
+        vec!["resistor thermal", "Level-1 MOSFET thermal+flicker"]
+    );
+}
+
+#[test]
+fn bsim4_flicker_card_legacy_and_resurrection_pnoise() {
+    // The BSIM4 intensity arm substitutes through the same
+    // resolver in the periodic seam: Some(global) is
+    // bit-identical to None, and a card KF > 0 under a global
+    // KF = 0 resurrects the BSIM flicker class and density
+    // (isolated-LO fixture, flicker-dominated probe).
+    let frequencies = [1_000.0];
+    let (reference_circuit, period) = isolated_lo_bsim_stage();
+    let reference = reference_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &frequencies, flicker_noise()),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    let (card_circuit, _) = isolated_lo_bsim_stage_with_flicker(Some(1.0e-25), Some(1.0));
+    let card = card_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &frequencies, flicker_noise()),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    println!(
+        "BSIM4 PNoise legacy bit-identical: full={} diag={} full={:e} classes={:?}",
+        reference.output_density == card.output_density,
+        reference.diagonal_density == card.diagonal_density,
+        reference.output_density[0],
+        card.included_source_classes
+    );
+    assert_eq!(card.output_density, reference.output_density);
+    assert_eq!(card.diagonal_density, reference.diagonal_density);
+    let (resurrect_circuit, _) = isolated_lo_bsim_stage_with_flicker(Some(1.0e-25), None);
+    let resurrected = resurrect_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &frequencies, thermal_noise()),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    let thermal = reference_circuit
+        .periodic_noise(
+            &pnoise_options_with(period, 5, "out", &frequencies, thermal_noise()),
+            AccuracyMode::Conservative,
+        )
+        .unwrap();
+    println!(
+        "BSIM4 PNoise resurrection: thermal={:e} resurrected={:e} \
+         bit-identical-to-global={} classes={:?}",
+        thermal.output_density[0],
+        resurrected.output_density[0],
+        resurrected.output_density == reference.output_density,
+        resurrected.included_source_classes
+    );
+    assert!(resurrected.output_density[0] > thermal.output_density[0]);
+    assert_eq!(resurrected.output_density, reference.output_density);
+    assert_eq!(
+        resurrected.included_source_classes,
+        vec!["resistor thermal", "BSIM4 MOSFET thermal+flicker"]
+    );
 }

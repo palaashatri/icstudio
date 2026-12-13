@@ -944,6 +944,61 @@ fn pnoise_flicker_identity(noise: &NoiseParameters) -> String {
     }
 }
 
+/// Per-device flicker card overrides as folded into the run
+/// identity by `run_bound` (the only caller): `""` for every
+/// analysis other than [`Analysis::Noise`] / [`Analysis::Pnoise`]
+/// (flicker cards cannot affect OP/AC/DC results, so those runs
+/// keep their legacy identity byte-identically), and `""` for
+/// noise analyses whose circuit carries no card override anywhere
+/// (byte-identical legacy identity for every analysis). Otherwise
+/// one line per card-carrying MOSFET, sorted by instance name
+/// (order-stable regardless of element order), appended after the
+/// existing identity text (after the PNoise flicker token, which
+/// sits inside the analysis line above):
+///
+/// ```text
+/// flickerCards <name>:kf=<v>,af=<v>\n
+/// ```
+///
+/// with each `<v>` via [`canonical_number`] for a `Some` field and
+/// `-` for a `None` field, so the override folds per-field
+/// independently: `KF`-only, `AF`-only, and both-field cards all
+/// fold distinctly, and a device with no `Some` field emits no
+/// line. BSIM4-subset devices fold exactly like Level-1 devices
+/// (their card fields are programmatic only; see the models crate).
+fn flicker_card_identity(circuit: &Circuit, analysis: &Analysis) -> String {
+    if !matches!(analysis, Analysis::Noise { .. } | Analysis::Pnoise { .. }) {
+        return String::new();
+    }
+    let mut cards: Vec<(&String, Option<f64>, Option<f64>)> = Vec::new();
+    for element in circuit.elements() {
+        match element {
+            Element::Mosfet { name, model, .. }
+                if model.flicker_kf.is_some() || model.flicker_af.is_some() =>
+            {
+                cards.push((name, model.flicker_kf, model.flicker_af));
+            }
+            Element::Bsim4Mosfet { name, card, .. }
+                if card.flicker_kf.is_some() || card.flicker_af.is_some() =>
+            {
+                cards.push((name, card.flicker_kf, card.flicker_af));
+            }
+            _ => {}
+        }
+    }
+    if cards.is_empty() {
+        return String::new();
+    }
+    cards.sort_by(|left, right| left.0.cmp(right.0));
+    let mut text = String::new();
+    for (name, kf, af) in cards {
+        let kf = kf.map_or("-".to_string(), canonical_number);
+        let af = af.map_or("-".to_string(), canonical_number);
+        text.push_str(&format!("flickerCards {name}:kf={kf},af={af}\n"));
+    }
+    text
+}
+
 /// The PNoise input-referral pair as folded into the run identity
 /// (see [`Analysis::identity_text`]), presence-keyed on
 /// `input_source.is_some()`: `""` when referral is off (`None`,
@@ -4244,7 +4299,7 @@ fn run_bound(
     // non-empty Verilog-A registry, and as do supplied diode cards (the
     // canonical text excludes `.model` lines and the package line folds
     // only the package name, so extracted cards need their own fold).
-    let run_input = run_input_text(
+    let mut run_input = run_input_text(
         canonical,
         model_package_name,
         accuracy,
@@ -4256,6 +4311,11 @@ fn run_bound(
         diode_models,
         analysis,
     );
+    // Per-device flicker card overrides fold only for Noise/Pnoise
+    // runs (see `flicker_card_identity`): appended after the
+    // existing identity text, `""` byte-identical when no device
+    // carries an override (and for every other analysis).
+    run_input.push_str(&flicker_card_identity(circuit, analysis));
     let (run_id, input_hash) = run_identity(schematic_name, analysis.name(), &run_input);
     let (project_id, project_revision) = project_identity(root, persist)?;
     let manifest = build_run_manifest(
@@ -5558,6 +5618,159 @@ mod tests {
         assert_eq!(summary.maximum, 198.0);
         assert_eq!(summary.first, 0.0);
         assert_eq!(summary.last, 198.0);
+    }
+
+    #[test]
+    fn flicker_card_identity_folds_only_for_noise_analyses() {
+        // Gate: absent overrides fold nothing (legacy identity
+        // byte-identical); present overrides fold per-field,
+        // sorted by instance name, for Noise/Pnoise only; an OP
+        // run's identity is unchanged by the same cards (proven
+        // through `run_bound` run ids below).
+        let plain = MosfetModel {
+            lambda: 0.0,
+            gamma: 0.0,
+            ..MosfetModel::nmos(0.4, 1.0e-3)
+        };
+        let build = |reverse: bool| {
+            let mut circuit = Circuit::new();
+            let vdd = circuit.node("vdd");
+            let input = circuit.node("in");
+            let output = circuit.node("out");
+            let ground = circuit.ground();
+            circuit.voltage_source("VDD", vdd, ground, 3.3);
+            circuit.voltage_source_ac("VIN", input, ground, 0.6, crate::Complex::real(1.0));
+            circuit.resistor("RD", vdd, output, 1_000.0);
+            let bsim = icstudio_models::Bsim4Subset {
+                flicker_kf: Some(0.0),
+                ..icstudio_models::Bsim4Subset::default()
+            };
+            let m1 = MosfetModel {
+                flicker_kf: Some(4.0e-25),
+                ..plain
+            };
+            let m2 = MosfetModel {
+                flicker_af: Some(2.0),
+                ..plain
+            };
+            if reverse {
+                circuit.mosfet("M2", output, input, ground, ground, 10.0, 1.0, m2);
+                circuit.bsim4_mosfet("M0", output, input, ground, ground, bsim);
+                circuit.mosfet("M1", output, input, ground, ground, 10.0, 1.0, m1);
+            } else {
+                circuit.mosfet("M1", output, input, ground, ground, 10.0, 1.0, m1);
+                circuit.bsim4_mosfet("M0", output, input, ground, ground, bsim);
+                circuit.mosfet("M2", output, input, ground, ground, 10.0, 1.0, m2);
+            }
+            // A no-override device emits no line.
+            circuit.mosfet("M3", output, input, ground, ground, 10.0, 1.0, plain);
+            circuit
+        };
+        let noise = Analysis::Noise {
+            start_frequency: 1_000.0,
+            stop_frequency: 1_000.0,
+            points: 1,
+            output_node: Some("out".to_string()),
+            input_source: Some("VIN".to_string()),
+        };
+        let pnoise = Analysis::Pnoise {
+            period: 1.0e-6,
+            harmonics: 5,
+            output_node: "out".to_string(),
+            start_frequency: 1_300_000.0,
+            stop_frequency: 1_300_000.0,
+            points: 1,
+            trajectory_steps: 0,
+            input_source: None,
+            conversion_sideband: 0,
+        };
+        let present = build(false);
+        let expected = format!(
+            "flickerCards M0:kf=0,af=-\n\
+             flickerCards M1:kf={},af=-\n\
+             flickerCards M2:kf=-,af=2\n",
+            canonical_number(4.0e-25)
+        );
+        println!("flickerCard identity (present cases): {expected:?}");
+        assert_eq!(flicker_card_identity(&present, &noise), expected);
+        assert_eq!(flicker_card_identity(&present, &pnoise), expected);
+        // Order-stable: element order never matters (sorted names).
+        assert_eq!(flicker_card_identity(&build(true), &noise), expected);
+        // Neither OP nor any other non-noise analysis folds cards.
+        for analysis in [
+            Analysis::Op,
+            Analysis::Ac {
+                start_frequency: 1_000.0,
+                stop_frequency: 1_000.0,
+                points: 1,
+            },
+            Analysis::Tran {
+                time_step: 1.0e-9,
+                stop_time: 1.0e-6,
+            },
+        ] {
+            assert_eq!(
+                flicker_card_identity(&present, &analysis),
+                "",
+                "{}",
+                analysis.name()
+            );
+        }
+        // End-to-end through `run_bound` (the only caller): OP run
+        // ids are unchanged by card overrides, Noise run ids fold
+        // them per-field, and absent cards keep the legacy run id.
+        let op_circuit = |card: Option<(Option<f64>, Option<f64>)>| {
+            let (flicker_kf, flicker_af) = card.unwrap_or((None, None));
+            let mut circuit = Circuit::new();
+            let vdd = circuit.node("vdd");
+            let input = circuit.node("in");
+            let output = circuit.node("out");
+            let ground = circuit.ground();
+            circuit.voltage_source("VDD", vdd, ground, 3.3);
+            circuit.voltage_source_ac("VIN", input, ground, 0.6, crate::Complex::real(1.0));
+            circuit.resistor("RD", vdd, output, 1_000.0);
+            let model = MosfetModel {
+                flicker_kf,
+                flicker_af,
+                ..plain
+            };
+            circuit.mosfet("M1", output, input, ground, ground, 10.0, 1.0, model);
+            circuit
+        };
+        let root = package_unique_temp();
+        let run = |card: Option<(Option<f64>, Option<f64>)>, analysis: &Analysis| {
+            run_bound_for_test(
+                &root,
+                &op_circuit(card),
+                analysis,
+                AccuracyMode::Moderate,
+                false,
+            )
+            .unwrap()
+            .run_id()
+            .to_string()
+        };
+        let op_plain = run(None, &Analysis::Op);
+        let op_card = run(Some((Some(4.0e-25), Some(2.0))), &Analysis::Op);
+        println!("flickerCard identity OP run ids: plain={op_plain} card={op_card}");
+        assert_eq!(op_plain, op_card, "OP identity unchanged by flicker cards");
+        let noise_plain = run(None, &noise);
+        let noise_kf = run(Some((Some(4.0e-25), None)), &noise);
+        let noise_af = run(Some((None, Some(2.0))), &noise);
+        let noise_both = run(Some((Some(4.0e-25), Some(2.0))), &noise);
+        println!(
+            "flickerCard identity Noise run ids: plain={noise_plain} kf={noise_kf} \
+             af={noise_af} both={noise_both}"
+        );
+        assert_ne!(noise_plain, noise_kf);
+        assert_ne!(noise_plain, noise_af);
+        assert_ne!(noise_kf, noise_af, "overrides fold per-field");
+        assert_ne!(noise_both, noise_kf);
+        assert_ne!(noise_both, noise_af);
+        // Absent overrides are byte-identical legacy for Noise too:
+        // the plain circuit's helper fold is empty.
+        assert_eq!(flicker_card_identity(&op_circuit(None), &noise), "");
+        assert_eq!(flicker_card_identity(&op_circuit(None), &pnoise), "");
     }
 
     #[test]

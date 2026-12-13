@@ -899,10 +899,15 @@ pub(crate) struct NoiseIntensity {
 /// [`NoiseParameters::oxide_capacitance`] and `L` the element
 /// length (the OP-noise precedent, [`crate::noise`]); for a
 /// BSIM4-subset MOSFET `Cox`/`L` are the temperature-adjusted
-/// card's (`oxide_capacitance()`/`length`). Resistors and diodes
+/// card's (`oxide_capacitance()`/`length`). A card's per-device
+/// `flicker_kf`/`flicker_af` `Some` fields substitute into the
+/// global pair independently via
+/// [`crate::noise::effective_noise_parameters`] (the same funnel
+/// as OP noise; `None`/`None` is a value-identical copy, so the
+/// legacy densities are bit-identical). Resistors and diodes
 /// carry `flicker_t = 0.0` (no flicker is modeled for them
-/// anywhere), and `KF == 0` makes every `flicker_t` exactly `0.0`
-/// via [`crate::noise::flicker_density`].
+/// anywhere), and an effective `KF == 0` makes that device's
+/// `flicker_t` exactly `0.0` via [`crate::noise::flicker_density`].
 ///
 /// `T` is the HB context temperature
 /// ([`HbContext::temperature_k`], the circuit effective
@@ -959,14 +964,19 @@ pub(crate) fn sample_noise_intensities(
                     model,
                     context.temperature_k,
                 );
+                let effective = crate::noise::effective_noise_parameters(
+                    noise,
+                    model.flicker_kf,
+                    model.flicker_af,
+                );
                 intensities.push(NoiseIntensity {
                     from: *drain,
                     to: *source,
                     white_t: four_kt * noise.gamma * point.gm,
                     flicker_t: crate::noise::flicker_density(
-                        noise,
+                        &effective,
                         point.current,
-                        noise.oxide_capacitance,
+                        effective.oxide_capacitance,
                         *length,
                     ),
                 });
@@ -985,12 +995,17 @@ pub(crate) fn sample_noise_intensities(
                 let vb = sample_node_voltage(xm, node_count, *bulk);
                 let card = circuit.bsim4_card_at_temperature(card);
                 let point = bsim4_operating_point(vd, vg, vs, vb, &card);
+                let effective = crate::noise::effective_noise_parameters(
+                    noise,
+                    card.flicker_kf,
+                    card.flicker_af,
+                );
                 intensities.push(NoiseIntensity {
                     from: *drain,
                     to: *source,
                     white_t: four_kt * noise.gamma * point.gm,
                     flicker_t: crate::noise::flicker_density(
-                        noise,
+                        &effective,
                         point.current,
                         card.oxide_capacitance(),
                         card.length,

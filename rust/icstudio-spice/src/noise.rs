@@ -28,7 +28,11 @@
 //!   [`DEFAULT_FLICKER_KF`] and [`DEFAULT_FLICKER_AF`]. For a Level-1 device
 //!   `Cox` is [`NoiseParameters::oxide_capacitance`] (the Level-1 card has no
 //!   oxide thickness), while a [`crate::Element::Bsim4Mosfet`] uses its own
-//!   `TOXE` and `L`.
+//!   `TOXE` and `L`. A MOSFET card may override `KF`/`AF` per device
+//!   (`flicker_kf`/`flicker_af`): each `Some` field replaces the global
+//!   value independently, `None` falls back to the global, and
+//!   `Some(0.0)` disables that device's flicker (see
+//!   [`effective_noise_parameters`]); gamma and Level-1 `Cox` stay global.
 //! - **Diode shot and thermal noise**: a current source from anode to
 //!   cathode with the white density
 //!   `S = 2 q |Id| + 4 k T gd` (A^2/Hz; `q` is [`ELECTRON_CHARGE`]),
@@ -72,6 +76,16 @@
 //! returns exactly `0.0` before any `powf`, the exact legacy
 //! flicker-off behaviour. The periodic-noise path applies the
 //! mirror rejection in [`crate::PnoiseOptions::validate`].
+//!
+//! With per-device card overrides the bound is on each device's
+//! *effective* pair: a card-carrying device with effective
+//! `KF > 0` and `AF < 0` is refused by name (device and effective
+//! values) at OP-noise entry and at periodic-noise trajectory
+//! entry; a `None`-card device (and a circuit with no card
+//! overrides at all) keeps the legacy global refusal above
+//! byte-identically (see `validate_op_flicker_for_circuit`). A
+//! device whose effective `KF` is `0` (for example card
+//! `KF = Some(0.0)`) is admitted with any finite effective `AF`.
 
 use crate::{
     Circuit, Complex, Element, SimError, ac_frequencies, bsim4_operating_point,
@@ -185,6 +199,107 @@ fn validate_op_flicker(parameters: &NoiseParameters) -> Result<(), SimError> {
     Ok(())
 }
 
+/// Per-device effective noise parameters: a copy of the global
+/// `parameters` with the card's flicker fields substituted wherever
+/// they are `Some` (each field independently; `None` keeps the
+/// global value, and every other field -- gamma, temperature,
+/// oxide capacitance -- stays global). When both card fields are
+/// `None` the result is a value-identical copy of the globals, so
+/// the no-card path through [`flicker_density`] performs the exact
+/// same operations on the exact same values (bit-identical legacy
+/// densities). This is the single substitution funnel for both the
+/// OP-noise arms below and the periodic-noise intensity seam in
+/// `hb.rs`.
+pub(crate) fn effective_noise_parameters(
+    parameters: &NoiseParameters,
+    flicker_kf: Option<f64>,
+    flicker_af: Option<f64>,
+) -> NoiseParameters {
+    let mut effective = *parameters;
+    if let Some(kf) = flicker_kf {
+        effective.flicker_kf = kf;
+    }
+    if let Some(af) = flicker_af {
+        effective.flicker_af = af;
+    }
+    effective
+}
+
+/// The per-device flicker card of a MOSFET element: instance name
+/// plus the card's `(flicker_kf, flicker_af)` overrides, for both
+/// Level-1 and BSIM4-subset devices. `None` for every non-MOSFET
+/// element (resistor/diode flicker stays zero, stipulated).
+pub(crate) fn element_flicker_card(element: &Element) -> Option<(&str, Option<f64>, Option<f64>)> {
+    match element {
+        Element::Mosfet { name, model, .. } => {
+            Some((name.as_str(), model.flicker_kf, model.flicker_af))
+        }
+        Element::Bsim4Mosfet { name, card, .. } => {
+            Some((name.as_str(), card.flicker_kf, card.flicker_af))
+        }
+        _ => None,
+    }
+}
+
+/// Whether any MOSFET in `circuit` has an effective flicker
+/// coefficient above zero under `parameters` (card `Some` fields
+/// substituted via [`effective_noise_parameters`]). PNoise class
+/// metadata keys off this circuit scan rather than the global
+/// coefficient alone, so a card `KF > 0` re-enables that circuit's
+/// flicker class metadata even under a global `KF = 0`.
+pub(crate) fn any_effective_flicker(circuit: &Circuit, parameters: &NoiseParameters) -> bool {
+    circuit.elements().iter().any(|element| {
+        element_flicker_card(element).is_some_and(|(_, kf, af)| {
+            effective_noise_parameters(parameters, kf, af).flicker_kf > 0.0
+        })
+    })
+}
+
+/// OP-noise flicker bound over a circuit (module docs, "Parameter
+/// bounds"): each MOSFET's effective pair is checked. A
+/// card-carrying device with effective `KF > 0` and `AF < 0` is
+/// refused by name with the device and its effective values; a
+/// `None`-card device falls through to the legacy global guard
+/// [`validate_op_flicker`] unchanged (byte-identical wording), as
+/// does a circuit with no card overrides anywhere (including a
+/// resistor-only circuit, which keeps the pre-existing entry
+/// refusal). A circuit whose card-carrying devices are all
+/// effective-safe is admitted even when the global pair alone
+/// would be refused, because every device stamps through its
+/// effective pair only.
+fn validate_op_flicker_for_circuit(
+    circuit: &Circuit,
+    parameters: &NoiseParameters,
+) -> Result<(), SimError> {
+    let mut has_card_override = false;
+    for element in circuit.elements() {
+        let Some((name, kf, af)) = element_flicker_card(element) else {
+            continue;
+        };
+        if kf.is_some() || af.is_some() {
+            has_card_override = true;
+        }
+        let effective = effective_noise_parameters(parameters, kf, af);
+        if effective.flicker_kf > 0.0 && effective.flicker_af < 0.0 {
+            if kf.is_none() && af.is_none() {
+                return validate_op_flicker(parameters);
+            }
+            return Err(invalid(format!(
+                "OP noise flicker AF is negative ({}) for device '{name}' with \
+                 effective KF > 0 ({}): the flicker numerator KF*|Id|^AF is \
+                 singular at Id = 0 at the operating point; refusing AF < 0 \
+                 with effective KF > 0 in OP noise for device '{name}' (set \
+                 the device flicker KF to 0, or use an effective AF >= 0)",
+                effective.flicker_af, effective.flicker_kf
+            )));
+        }
+    }
+    if !has_card_override {
+        return validate_op_flicker(parameters);
+    }
+    Ok(())
+}
+
 /// Output-referred and input-referred noise over a frequency sweep.
 ///
 /// Densities are one-sided power spectral densities; `output_density` is in
@@ -270,9 +385,11 @@ impl Circuit {
     /// Noise analysis with explicit noise-model parameters.
     ///
     /// Validates `parameters` (shared [`NoiseParameters::validate`],
-    /// then the OP flicker bound [`validate_op_flicker`]: `AF < 0`
-    /// with `KF > 0` is refused by name) before any sweep or
-    /// operating-point work.
+    /// then the OP flicker bound over each device's effective pair:
+    /// `AF < 0` with effective `KF > 0` is refused by name -- the
+    /// legacy global wording for `None`-card circuits, a
+    /// device-named refusal for card-carrying devices) before any
+    /// sweep or operating-point work.
     pub fn noise_with_parameters(
         &self,
         output_node: &str,
@@ -283,7 +400,7 @@ impl Circuit {
         parameters: &NoiseParameters,
     ) -> Result<NoiseResult, SimError> {
         parameters.validate()?;
-        validate_op_flicker(parameters)?;
+        validate_op_flicker_for_circuit(self, parameters)?;
         let frequencies = ac_frequencies(start_frequency, stop_frequency, points)?;
         let output = self
             .node_names()
@@ -365,14 +482,16 @@ impl Circuit {
                         *length,
                         model,
                     );
+                    let effective =
+                        effective_noise_parameters(parameters, model.flicker_kf, model.flicker_af);
                     sources.push(NoiseSource {
                         from: *drain,
                         to: *source,
                         white: four_kt * parameters.gamma * device.gm,
                         flicker: flicker_density(
-                            parameters,
+                            &effective,
                             device.current,
-                            parameters.oxide_capacitance,
+                            effective.oxide_capacitance,
                             *length,
                         ),
                     });
@@ -393,12 +512,14 @@ impl Circuit {
                         point.voltage_at(*bulk),
                         &card,
                     );
+                    let effective =
+                        effective_noise_parameters(parameters, card.flicker_kf, card.flicker_af);
                     sources.push(NoiseSource {
                         from: *drain,
                         to: *source,
                         white: four_kt * parameters.gamma * device.gm,
                         flicker: flicker_density(
-                            parameters,
+                            &effective,
                             device.current,
                             card.oxide_capacitance(),
                             card.length,
@@ -507,9 +628,13 @@ pub(crate) fn diode_noise_psd(current_a: f64, conductance_s: f64, temperature_k:
 /// [`crate::pnoise`]), so the OP and periodic-noise flicker numerators
 /// cannot drift. Returns exactly `0.0` when `KF == 0` (including at
 /// `Id == 0`, where a negative `AF` would otherwise be singular).
-/// The `KF > 0` with `AF < 0` combination never reaches here from
-/// either analysis: OP noise refuses it in [`validate_op_flicker`]
-/// and periodic noise in [`crate::PnoiseOptions::validate`].
+/// The effective `KF > 0` with `AF < 0` combination never reaches
+/// here from either analysis: OP noise refuses it in
+/// [`validate_op_flicker_for_circuit`] (legacy global wording for
+/// `None`-card devices, device-named for card-carrying ones) and
+/// periodic noise via [`crate::PnoiseOptions::validate`] plus its
+/// per-device trajectory-entry scan. Callers pass the per-device
+/// effective parameters from [`effective_noise_parameters`].
 pub(crate) fn flicker_density(
     parameters: &NoiseParameters,
     drain_current: f64,

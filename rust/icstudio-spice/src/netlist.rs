@@ -914,7 +914,11 @@ fn model_card_tokens(
 
 /// Parses one Level-1 `.model` line,
 /// `.model <name> NMOS|PMOS (LEVEL=1 VTO=.. KP=.. LAMBDA=.. GAMMA=.. PHI=..
-/// KT1=.. UTE=..)`, into its name and [`MosfetModel`] card.
+/// KT1=.. UTE=.. KF=.. AF=..)`, into its name and [`MosfetModel`] card.
+/// `KF`/`AF` are the optional per-device flicker overrides
+/// (`flicker_kf`/`flicker_af`: omitted stays `None`, the
+/// fall-back-to-global default; a negative `KF` is rejected by the
+/// card validity check below, exactly like a negative `KP`).
 ///
 /// SPICE spelling is case-insensitive, values take the usual SPICE
 /// suffixes ([`parse_spice_value`]), and omitted parameters keep the
@@ -962,6 +966,8 @@ pub fn parse_level1_model_card(line: &str) -> Result<(String, MosfetModel), SimE
             "PHI" => model.phi = *value,
             "KT1" => model.kt1 = *value,
             "UTE" => model.ute = *value,
+            "KF" => model.flicker_kf = Some(*value),
+            "AF" => model.flicker_af = Some(*value),
             other => {
                 return Err(SimError(format!(
                     "unsupported level-1 model parameter '{other}' in model '{name}'"
@@ -1175,6 +1181,27 @@ mod tests {
         assert_eq!(card.kt1, 0.0);
         assert_eq!(card.ute, 0.0);
         assert_eq!(card.phi, 0.6);
+        // Omitted flicker overrides keep the fall-back-to-global
+        // default; present KF/AF parse like every other parameter.
+        assert_eq!(card.flicker_kf, None);
+        assert_eq!(card.flicker_af, None);
+        let (name, card) =
+            parse_level1_model_card(".model nch NMOS (VTO=0.4 KP=2e-3 KF=4e-25 AF=2)").unwrap();
+        assert_eq!(name, "nch");
+        assert_eq!(card.flicker_kf, Some(4.0e-25));
+        assert_eq!(card.flicker_af, Some(2.0));
+        assert!(card.is_valid());
+        // A negative AF alone parses (the per-analysis guard owns
+        // it), but a negative KF is rejected by the card validity
+        // check with the invalid-card wording.
+        let (_, card) = parse_level1_model_card(".model nch NMOS (VTO=0.4 KP=2e-3 AF=-1)").unwrap();
+        assert_eq!(card.flicker_af, Some(-1.0));
+        let error = parse_level1_model_card(".model nch NMOS (VTO=0.4 KP=2e-3 KF=-1)").unwrap_err();
+        println!("level-1 KF<0 rejection: {}", error.0);
+        assert!(
+            error.0.contains("level-1 model 'nch' is not a valid card"),
+            "{error}"
+        );
     }
 
     #[test]

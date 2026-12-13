@@ -288,6 +288,8 @@ impl DeviceModelPackage {
                         cj: crate::DEMO_CJ,
                         pb: crate::DEMO_PB,
                         junction_length: crate::DEMO_JUNCTION_LENGTH,
+                        flicker_kf: None,
+                        flicker_af: None,
                     }),
                 ),
                 (

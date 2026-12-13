@@ -226,8 +226,19 @@
 //! `KF == 0` makes every `s_i(t)` (hence every `a~_{i,q}` and
 //! both flicker contributions) identically `0.0`, so the legacy
 //! thermal-only densities are reproduced bit-for-bit (regression
-//! gate in `tests/pnoise.rs`). `AF < 0` with `KF > 0` is refused
-//! by name in [`PnoiseOptions::validate`]: `|Id|^AF` is singular at
+//! gate in `tests/pnoise.rs`). Per-device card overrides
+//! (`flicker_kf`/`flicker_af` `Some` fields) substitute into the
+//! global pair independently per device through the shared
+//! [`crate::noise::effective_noise_parameters`] funnel in the
+//! intensity seam, so an *effective* `KF == 0` makes only that
+//! device's `s_i(t)` identically `0.0`, and a card `KF > 0`
+//! re-enables that device under a global `KF = 0`.
+//! `AF < 0` with `KF > 0` is refused
+//! by name in [`PnoiseOptions::validate`] (the legacy global
+//! wording, unchanged for `None`-card circuits) and, for
+//! card-carrying devices on their effective pair, by the
+//! trajectory-entry scan `validate_pnoise_flicker_effective`:
+//! `|Id|^AF` is singular at
 //! the `Id = 0` crossings every switching trajectory makes (the
 //! OP path applies the mirror named rejection at its entry,
 //! [`Circuit::noise_with_parameters`] -- see
@@ -655,9 +666,11 @@ impl PnoiseOptions {
 /// circuit is absent from its list; the excluded classes are
 /// noiseless whether present or not, see the module docs).
 /// MOSFET class names read `Level-1 MOSFET thermal` /
-/// `BSIM4 MOSFET thermal` at `KF == 0` and
-/// `Level-1 MOSFET thermal+flicker` /
-/// `BSIM4 MOSFET thermal+flicker` when `KF > 0`; resistor and
+/// `BSIM4 MOSFET thermal` when no device's effective `KF > 0`
+/// and `Level-1 MOSFET thermal+flicker` /
+/// `BSIM4 MOSFET thermal+flicker` when any device's effective
+/// `KF > 0` (a circuit scan over the effective pairs, so a card
+/// `KF > 0` under a global `KF = 0` reads flicker); resistor and
 /// diode class names are `resistor thermal` /
 /// `diode shot+thermal` regardless. Independent sources are
 /// drives and appear in
@@ -773,12 +786,56 @@ fn log_trapezoid_integral(frequencies: &[f64], density: &[f64]) -> f64 {
     total
 }
 
+/// Per-device flicker guard at periodic-noise trajectory entry
+/// (module docs, "Flicker (POST convention)"): each MOSFET whose
+/// card carries any `Some` override is checked on its *effective*
+/// pair (card fields substituted into the global pair
+/// independently, via the shared
+/// [`crate::noise::effective_noise_parameters`] funnel).
+/// Effective `KF > 0` with `AF < 0` is refused by name with the
+/// device and its effective values. `None`-card devices are the
+/// legacy global case and are not re-worded here: the global guard
+/// in [`PnoiseOptions::validate`] (which runs before this scan)
+/// already refuses a globally bad pair with the byte-identical
+/// legacy string, so this scan covers exactly the overrides that
+/// guard cannot see (a card `AF < 0`, or a card `KF > 0` under a
+/// global `KF = 0` with a negative global `AF`). A device whose
+/// effective `KF` is `0` (for example card `KF = Some(0.0)`) is
+/// admitted with any finite effective `AF`.
+fn validate_pnoise_flicker_effective(
+    circuit: &Circuit,
+    parameters: &NoiseParameters,
+) -> Result<(), SimError> {
+    for element in circuit.elements() {
+        let Some((name, kf, af)) = crate::noise::element_flicker_card(element) else {
+            continue;
+        };
+        if kf.is_none() && af.is_none() {
+            continue;
+        }
+        let effective = crate::noise::effective_noise_parameters(parameters, kf, af);
+        if effective.flicker_kf > 0.0 && effective.flicker_af < 0.0 {
+            return Err(invalid(format!(
+                "PNoise flicker AF is negative ({}) for device '{name}' with \
+                 effective KF > 0 ({}): the POST flicker numerator KF*|Id|^AF \
+                 is singular at Id = 0 crossings on a periodic trajectory; \
+                 refusing AF < 0 with effective KF > 0 in PNoise for device \
+                 '{name}' (set the device flicker KF to 0, or use an \
+                 effective AF >= 0)",
+                effective.flicker_af, effective.flicker_kf
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Included/excluded noise-source metadata (names, counts derived
 /// from the name lists by the caller, class names present in
 /// first-appearance order). See [`PnoiseSolution`]. MOSFET class
-/// names carry `thermal+flicker` exactly when flicker is active
-/// (`KF > 0`) and a MOSFET class is present; at `KF == 0` they
-/// keep the legacy `thermal` strings (existing tests assert
+/// names carry `thermal+flicker` exactly when `flicker_active`
+/// (any device's effective `KF > 0`, the caller's circuit scan)
+/// and a MOSFET class is present; when no device is effective-active
+/// they keep the legacy `thermal` strings (existing tests assert
 /// those verbatim). Resistor/diode classes never change (their
 /// flicker numerator is identically zero).
 fn source_metadata(
@@ -1032,6 +1089,11 @@ impl Circuit {
     ) -> Result<PnoiseSolution, SimError> {
         options.validate(self.unknowns())?;
         trajectory.validate(options.harmonics)?;
+        // Per-device effective flicker guard (see
+        // `validate_pnoise_flicker_effective`): runs after the
+        // legacy global guard in `validate`, before any
+        // trajectory work.
+        validate_pnoise_flicker_effective(self, &options.noise)?;
         // Resolve the output node before the trajectory, so an
         // unknown node fails by name without paying for HB/PSS.
         let node_names = self.node_names().to_vec();
@@ -1082,8 +1144,14 @@ impl Circuit {
         let (j_tilde, c_tilde) = pac_conversion_coefficients(self, &context, &samples, harmonics);
         let (terminals, intensity_tilde, flicker_tilde) =
             intensity_tilde_coefficients(self, &context, &samples, harmonics, &options.noise)?;
+        // Class metadata keys off any device's *effective* KF
+        // (circuit scan), not the global coefficient alone: a
+        // card KF > 0 under a global KF = 0 shows the flicker
+        // classes, and a circuit whose every device is pinned to
+        // effective KF = 0 shows the legacy thermal classes.
+        let flicker_active = crate::noise::any_effective_flicker(self, &options.noise);
         let (included_sources, included_source_classes, excluded_sources, excluded_source_classes) =
-            source_metadata(self, options.noise.flicker_kf > 0.0);
+            source_metadata(self, flicker_active);
         let included_source_count = included_sources.len();
         let excluded_source_count = excluded_sources.len();
 

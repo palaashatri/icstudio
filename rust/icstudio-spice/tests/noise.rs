@@ -2,6 +2,7 @@
 //! noise, RC shaping and `kT/C` integration, MOSFET thermal noise versus
 //! `gm`, the 1/f slope of flicker noise, and input referral.
 
+use icstudio_models::{DeviceModel, DeviceModelPackage};
 use icstudio_spice::{Circuit, Complex, DiodeModel, MosfetModel, NoiseParameters};
 
 /// Nominal temperature of the reference engine (K).
@@ -33,6 +34,85 @@ fn common_source(gate_bias: f64, supply: f64, load: f64) -> Circuit {
         ..MosfetModel::nmos(0.4, 1.0e-3)
     };
     circuit.mosfet("M1", output, input, ground, ground, 10.0, 1.0, driver);
+    circuit
+}
+
+/// [`common_source`] with per-device flicker card overrides on the
+/// single driver (the card fields under test in this file).
+fn common_source_with_flicker(
+    gate_bias: f64,
+    supply: f64,
+    load: f64,
+    flicker_kf: Option<f64>,
+    flicker_af: Option<f64>,
+) -> Circuit {
+    let mut circuit = Circuit::new();
+    let vdd = circuit.node("vdd");
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd, ground, supply);
+    circuit.voltage_source_ac("VIN", input, ground, gate_bias, Complex::real(1.0));
+    circuit.resistor("RD", vdd, output, load);
+    let driver = MosfetModel {
+        lambda: 0.0,
+        gamma: 0.0,
+        flicker_kf,
+        flicker_af,
+        ..MosfetModel::nmos(0.4, 1.0e-3)
+    };
+    circuit.mosfet("M1", output, input, ground, ground, 10.0, 1.0, driver);
+    circuit
+}
+
+/// Two identical Level-1 drivers in parallel on the common drain
+/// node (gate bias 0.6 V, 100 V rail, 1e5-ohm load, W/L = 10,
+/// lambda = gamma = 0): each carries half the total current in
+/// saturation (`beta = 1e-3 * 10 = 1e-2` A/V^2, overdrive 0.2 V,
+/// `Id = 2e-4 A` per device; the analytic gate derives `Id`/`gm`
+/// from the operating-point voltages in-test, not from these
+/// numbers).
+fn parallel_drivers(
+    m1_flicker_kf: Option<f64>,
+    m1_flicker_af: Option<f64>,
+    m2_flicker_kf: Option<f64>,
+    m2_flicker_af: Option<f64>,
+) -> Circuit {
+    let mut circuit = Circuit::new();
+    let vdd = circuit.node("vdd");
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd, ground, 100.0);
+    circuit.voltage_source_ac("VIN", input, ground, 0.6, Complex::real(1.0));
+    circuit.resistor("RD", vdd, output, 1.0e5);
+    let driver = |flicker_kf, flicker_af| MosfetModel {
+        lambda: 0.0,
+        gamma: 0.0,
+        flicker_kf,
+        flicker_af,
+        ..MosfetModel::nmos(0.4, 1.0e-3)
+    };
+    circuit.mosfet(
+        "M1",
+        output,
+        input,
+        ground,
+        ground,
+        10.0,
+        1.0,
+        driver(m1_flicker_kf, m1_flicker_af),
+    );
+    circuit.mosfet(
+        "M2",
+        output,
+        input,
+        ground,
+        ground,
+        10.0,
+        1.0,
+        driver(m2_flicker_kf, m2_flicker_af),
+    );
     circuit
 }
 
@@ -526,4 +606,402 @@ fn diode_reverse_bias_noise_is_the_shot_floor() {
         relative(actual, expected) < 1e-6,
         "reverse diode noise: expected {expected:e}, got {actual:e}"
     );
+}
+
+// ---------------------------------------------------------------------
+// Per-device flicker card overrides (`flicker_kf`/`flicker_af`).
+// ---------------------------------------------------------------------
+
+#[test]
+fn flicker_card_none_vs_some_global_is_bit_identical_op() {
+    // Gate 1 (OP half): a card carrying Some(global KF), Some(global
+    // AF) must reproduce the no-card (None/None) densities
+    // bit-for-bit -- the resolver substitutes value-identical
+    // copies, so every density operation is unchanged.
+    let parameters = NoiseParameters {
+        flicker_kf: 1.0e-6,
+        flicker_af: 1.0,
+        ..NoiseParameters::default()
+    };
+    let reference = common_source_with_flicker(0.6, 100.0, 1.0e5, None, None)
+        .noise_with_parameters("out", "VIN", 100.0, 1.0e4, 5, &parameters)
+        .unwrap();
+    let card = common_source_with_flicker(
+        0.6,
+        100.0,
+        1.0e5,
+        Some(parameters.flicker_kf),
+        Some(parameters.flicker_af),
+    )
+    .noise_with_parameters("out", "VIN", 100.0, 1.0e4, 5, &parameters)
+    .unwrap();
+    println!(
+        "card-vs-global OP bit-identical: output={} input_referred={} integrated: {} vs {}",
+        reference.output_density == card.output_density,
+        reference.input_referred == card.input_referred,
+        reference.integrated_output_variance,
+        card.integrated_output_variance
+    );
+    for (index, density) in card.output_density.iter().enumerate() {
+        println!(
+            "  f={:e}: none={:e} some={density:e}",
+            reference.frequencies[index], reference.output_density[index]
+        );
+    }
+    assert_eq!(card.output_density, reference.output_density);
+    assert_eq!(card.input_referred, reference.input_referred);
+    assert_eq!(
+        card.integrated_output_variance,
+        reference.integrated_output_variance
+    );
+    assert_eq!(
+        card.integrated_input_variance,
+        reference.integrated_input_variance
+    );
+}
+
+#[test]
+fn flicker_card_kf0_pin_is_bit_identical_to_global_kf0_op() {
+    // Gate 2 (OP half): card Some(0.0) under a global KF > 0 is
+    // exactly the global-KF=0 thermal-only density (the mirror of
+    // the PNoise KF=0 pin pattern in tests/pnoise.rs).
+    let global_on = NoiseParameters {
+        flicker_kf: 1.0e-6,
+        flicker_af: 1.0,
+        ..NoiseParameters::default()
+    };
+    let global_off = NoiseParameters {
+        flicker_kf: 0.0,
+        ..global_on
+    };
+    let pinned = common_source_with_flicker(0.6, 100.0, 1.0e5, Some(0.0), None)
+        .noise_with_parameters("out", "VIN", 100.0, 1.0e4, 5, &global_on)
+        .unwrap();
+    let thermal = common_source_with_flicker(0.6, 100.0, 1.0e5, None, None)
+        .noise_with_parameters("out", "VIN", 100.0, 1.0e4, 5, &global_off)
+        .unwrap();
+    println!(
+        "KF0 pin OP bit-identical: output={} input_referred={}",
+        pinned.output_density == thermal.output_density,
+        pinned.input_referred == thermal.input_referred
+    );
+    for (index, density) in pinned.output_density.iter().enumerate() {
+        println!(
+            "  f={:e}: pinned={density:e} thermal={:e}",
+            thermal.frequencies[index], thermal.output_density[index]
+        );
+    }
+    assert_eq!(pinned.output_density, thermal.output_density);
+    assert_eq!(pinned.input_referred, thermal.input_referred);
+}
+
+#[test]
+fn flicker_card_override_matches_analytic_op_currents() {
+    // Gate 3: two parallel Level-1 drivers, M1 card KF = 4x global
+    // (AF falls back to the global 1), M2 None. The expectation is
+    // derived in-test from the operating-point voltages with the
+    // square-law saturation formulas (beta = 1e-2, lambda = 0,
+    // gamma = 0): Id = beta/2 * Vov^2 per device (identical
+    // devices). The gate is held by an ideal voltage source (AC
+    // ground), so a drain-node current source sees only the
+    // drain-node admittance 1/RD + gds with gds = 0 at lambda = 0:
+    // transfer Z = RD. Flicker density is
+    // Z^2 * sum_i KF_eff,i |Id_i|^AF_eff,i / (Cox L^2) / f with
+    // Cox the global oxide capacitance and L = 1. The engine noise
+    // function is never used to build the expectation; the
+    // measured flicker part is (density - thermal-only density of
+    // the same topology with cards stripped and global KF = 0).
+    const BAND: f64 = 1.0e-6;
+    let parameters = NoiseParameters {
+        flicker_kf: 1.0e-6,
+        flicker_af: 1.0,
+        ..NoiseParameters::default()
+    };
+    let thermal_params = NoiseParameters {
+        flicker_kf: 0.0,
+        ..parameters
+    };
+    let circuit = parallel_drivers(Some(4.0e-6), None, None, None);
+    let op = circuit.operating_point().unwrap();
+    let vgs = op.voltage("in").unwrap() - op.voltage("0").unwrap_or(0.0);
+    let vds = op.voltage("out").unwrap() - op.voltage("0").unwrap_or(0.0);
+    let vov = vgs - 0.4;
+    assert!(
+        vov > 0.0 && vds > vov,
+        "saturation gate: vov={vov} vds={vds}"
+    );
+    let beta = 1.0e-3 * 10.0 / 1.0;
+    let id = 0.5 * beta * vov * vov;
+    // Gate AC-grounded and lambda = 0 (gds = 0): Z = RD (see above).
+    let transfer = 1.0e5;
+    println!(
+        "parallel analytic: vgs={vgs:e} vds={vds:e} vov={vov:e} Id={id:e} Z={transfer:e} (RD, gds=0)"
+    );
+    let run = |circuit: &Circuit, params: &NoiseParameters| {
+        circuit
+            .noise_with_parameters("out", "VIN", 100.0, 1.0e4, 5, params)
+            .unwrap()
+    };
+    let thermal = run(&parallel_drivers(None, None, None, None), &thermal_params);
+    let global_only = run(&parallel_drivers(None, None, None, None), &parameters);
+    let kf4 = run(&circuit, &parameters);
+    for (index, &frequency) in kf4.frequencies.iter().enumerate() {
+        let flicker_global = global_only.output_density[index] - thermal.output_density[index];
+        let flicker_kf4 = kf4.output_density[index] - thermal.output_density[index];
+        let cox = parameters.oxide_capacitance;
+        let expected_num = (4.0e-6 * id.abs().powf(1.0)
+            + parameters.flicker_kf * id.abs().powf(1.0))
+            / (cox * 1.0 * 1.0);
+        let expected = transfer * transfer * expected_num / frequency;
+        let ratio = flicker_kf4 / flicker_global;
+        println!(
+            "KF4x f={frequency:e}: measured flicker={flicker_kf4:e} expected={expected:e} \
+             rel_dev={:e} ratio_vs_global={ratio:e} (weighted theory 2.5) thermal={:e}",
+            relative(flicker_kf4, expected),
+            thermal.output_density[index]
+        );
+        assert!(
+            relative(flicker_kf4, expected) < BAND,
+            "KF4x flicker part at {frequency} Hz: expected {expected:e}, got {flicker_kf4:e}"
+        );
+        assert!(
+            relative(ratio, 2.5) < BAND,
+            "weighted 4x/1x scaling at {frequency} Hz: ratio {ratio:e}"
+        );
+    }
+    // AF variant: M1 card AF = 2 (KF falls back to the global),
+    // M2 None. Numerator M1 becomes KF |Id|^2 / (Cox L^2).
+    let af2_circuit = parallel_drivers(None, Some(2.0), None, None);
+    let af2 = run(&af2_circuit, &parameters);
+    for (index, &frequency) in af2.frequencies.iter().enumerate() {
+        let flicker_af2 = af2.output_density[index] - thermal.output_density[index];
+        let cox = parameters.oxide_capacitance;
+        let expected_num = (parameters.flicker_kf * id.abs().powf(2.0)
+            + parameters.flicker_kf * id.abs().powf(1.0))
+            / (cox * 1.0 * 1.0);
+        let expected = transfer * transfer * expected_num / frequency;
+        println!(
+            "AF2 f={frequency:e}: measured flicker={flicker_af2:e} expected={expected:e} \
+             rel_dev={:e}",
+            relative(flicker_af2, expected)
+        );
+        assert!(
+            relative(flicker_af2, expected) < BAND,
+            "AF=2 flicker part at {frequency} Hz: expected {expected:e}, got {flicker_af2:e}"
+        );
+    }
+}
+
+#[test]
+fn flicker_card_resurrection_under_global_kf0_op() {
+    // Gate 8 (OP half): global KF = 0 with a card KF > 0 re-enables
+    // that device's flicker. The flicker part equals the analytic
+    // card-KF value from the OP currents, the density exceeds the
+    // thermal-only density, and it is bit-identical to the same
+    // coefficient carried globally with a None card.
+    const BAND: f64 = 1.0e-6;
+    let card_kf = 1.0e-6;
+    let global_off = NoiseParameters {
+        flicker_kf: 0.0,
+        flicker_af: 1.0,
+        ..NoiseParameters::default()
+    };
+    let circuit = common_source_with_flicker(0.6, 100.0, 1.0e5, Some(card_kf), None);
+    let op = circuit.operating_point().unwrap();
+    let vgs = op.voltage("in").unwrap();
+    let vds = op.voltage("out").unwrap();
+    let vov = vgs - 0.4;
+    assert!(
+        vov > 0.0 && vds > vov,
+        "saturation gate: vov={vov} vds={vds}"
+    );
+    let beta = 1.0e-3 * 10.0 / 1.0;
+    let id = 0.5 * beta * vov * vov;
+    // Gate AC-grounded and lambda = 0 (gds = 0): Z = RD.
+    let transfer = 1.0e5;
+    println!("resurrection analytic: vgs={vgs:e} vds={vds:e} Id={id:e} Z={transfer:e} (RD, gds=0)");
+    let resurrected = circuit
+        .noise_with_parameters("out", "VIN", 100.0, 1.0e4, 5, &global_off)
+        .unwrap();
+    let thermal = common_source_with_flicker(0.6, 100.0, 1.0e5, None, None)
+        .noise_with_parameters("out", "VIN", 100.0, 1.0e4, 5, &global_off)
+        .unwrap();
+    let global_on = NoiseParameters {
+        flicker_kf: card_kf,
+        ..global_off
+    };
+    let global_carried = common_source_with_flicker(0.6, 100.0, 1.0e5, None, None)
+        .noise_with_parameters("out", "VIN", 100.0, 1.0e4, 5, &global_on)
+        .unwrap();
+    println!(
+        "resurrection bit-identical to global-carried KF: {}",
+        resurrected.output_density == global_carried.output_density
+    );
+    assert_eq!(resurrected.output_density, global_carried.output_density);
+    for (index, &frequency) in resurrected.frequencies.iter().enumerate() {
+        let flicker = resurrected.output_density[index] - thermal.output_density[index];
+        let cox = global_off.oxide_capacitance;
+        let expected =
+            transfer * transfer * (card_kf * id.abs().powf(1.0) / (cox * 1.0 * 1.0)) / frequency;
+        println!(
+            "resurrection f={frequency:e}: density={:e} thermal={:e} flicker={flicker:e} \
+             expected={expected:e} rel_dev={:e}",
+            resurrected.output_density[index],
+            thermal.output_density[index],
+            relative(flicker, expected)
+        );
+        assert!(resurrected.output_density[index] > thermal.output_density[index]);
+        assert!(
+            relative(flicker, expected) < BAND,
+            "resurrected flicker at {frequency} Hz: expected {expected:e}, got {flicker:e}"
+        );
+    }
+}
+
+#[test]
+fn flicker_card_guards_op_named_and_global_byte_identical() {
+    // Gate 6 (OP half): effective AF < 0 with effective KF > 0 on a
+    // card-carrying device is refused by name (device + effective
+    // values); card KF = 0 admits a negative card AF (effective
+    // KF = 0); a None-card (global-only) circuit keeps the legacy
+    // global refusal byte-identically.
+    let global_on = NoiseParameters {
+        flicker_kf: 1.0e-6,
+        flicker_af: 1.0,
+        ..NoiseParameters::default()
+    };
+    // Card AF < 0, KF falls back to the positive global.
+    let error = common_source_with_flicker(0.6, 100.0, 1.0e5, None, Some(-1.0))
+        .noise_with_parameters("out", "VIN", 100.0, 1.0e3, 3, &global_on)
+        .expect_err("card AF<0 with effective KF>0 must be refused by name");
+    let message = error.to_string();
+    println!("OP card-AF guard: {message}");
+    assert!(
+        message.contains("OP noise flicker AF is negative (-1) for device 'M1'"),
+        "{message}"
+    );
+    assert!(message.contains("effective KF > 0 (0.000001)"), "{message}");
+    // Card KF > 0 under a global KF = 0 with a negative global AF:
+    // the effective pair is still refused, by device name.
+    let global_off_negative_af = NoiseParameters {
+        flicker_kf: 0.0,
+        flicker_af: -1.0,
+        ..NoiseParameters::default()
+    };
+    let error = common_source_with_flicker(0.6, 100.0, 1.0e5, Some(1.0e-6), None)
+        .noise_with_parameters("out", "VIN", 100.0, 1.0e3, 3, &global_off_negative_af)
+        .expect_err("card KF>0 with effective AF<0 must be refused by name");
+    let message = error.to_string();
+    println!("OP card-KF guard: {message}");
+    assert!(
+        message.contains("OP noise flicker AF is negative (-1) for device 'M1'"),
+        "{message}"
+    );
+    assert!(message.contains("effective KF > 0 (0.000001)"), "{message}");
+    // Card KF = Some(0.0) with card AF < 0: admitted, and exactly
+    // the thermal-only density.
+    let admitted = common_source_with_flicker(0.6, 100.0, 1.0e5, Some(0.0), Some(-1.0))
+        .noise_with_parameters("out", "VIN", 100.0, 1.0e3, 3, &global_on)
+        .unwrap();
+    let global_off = NoiseParameters {
+        flicker_kf: 0.0,
+        ..global_on
+    };
+    let thermal = common_source_with_flicker(0.6, 100.0, 1.0e5, None, None)
+        .noise_with_parameters("out", "VIN", 100.0, 1.0e3, 3, &global_off)
+        .unwrap();
+    println!(
+        "OP card-KF0/AF<0 admitted bit-identical to thermal: {}",
+        admitted.output_density == thermal.output_density
+    );
+    assert_eq!(admitted.output_density, thermal.output_density);
+    // Global-only circuit: the legacy refusal string, byte-identical.
+    let global_bad = NoiseParameters {
+        flicker_kf: 1.0e-6,
+        flicker_af: -1.0,
+        ..NoiseParameters::default()
+    };
+    let error = common_source_with_flicker(0.6, 100.0, 1.0e5, None, None)
+        .noise_with_parameters("out", "VIN", 100.0, 1.0e3, 3, &global_bad)
+        .expect_err("global AF<0 with KF>0 must keep the legacy refusal");
+    let message = error.to_string();
+    println!("OP global guard: {message}");
+    assert_eq!(
+        message,
+        "OP noise flicker AF is negative (-1) with KF > 0 (0.000001): the flicker \
+         numerator KF*|Id|^AF is singular at Id = 0 at the operating point; \
+         refusing AF < 0 with KF > 0 in OP noise (set KF = 0 for the \
+         flicker-off legacy behaviour, or use AF >= 0)"
+    );
+}
+
+#[test]
+fn bsim4_flicker_card_legacy_pin_and_resurrection_op() {
+    // The BSIM4 OP arm substitutes through the same resolver:
+    // Some(global) is bit-identical to None, Some(0.0) pins to the
+    // thermal-only density, and a card KF > 0 resurrects flicker
+    // under a global KF = 0 (bit-identical to carrying it globally).
+    let bsim_circuit = |flicker_kf: Option<f64>, flicker_af: Option<f64>| {
+        let mut card = match DeviceModelPackage::open_demo_bsim4().device("nmos") {
+            Some(DeviceModel::Bsim4(card)) => *card,
+            other => panic!("open_demo_bsim4 must declare an nmos card: {other:?}"),
+        };
+        card.width = 1.0e-3;
+        card.u0 = 0.8;
+        card.flicker_kf = flicker_kf;
+        card.flicker_af = flicker_af;
+        let mut circuit = Circuit::new();
+        let vdd = circuit.node("vdd");
+        let gate = circuit.node("gate");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_source("VDD", vdd, ground, 1.8);
+        circuit.voltage_source("VG", gate, ground, 0.9);
+        circuit.resistor("RD", vdd, output, 2_000.0);
+        circuit.bsim4_mosfet("M1", output, gate, ground, ground, card);
+        circuit
+    };
+    let parameters = NoiseParameters {
+        flicker_kf: 1.0e-25,
+        flicker_af: 1.0,
+        ..NoiseParameters::default()
+    };
+    let reference = bsim_circuit(None, None)
+        .noise_with_parameters("out", "VG", 100.0, 1.0e4, 5, &parameters)
+        .unwrap();
+    let card = bsim_circuit(Some(parameters.flicker_kf), Some(parameters.flicker_af))
+        .noise_with_parameters("out", "VG", 100.0, 1.0e4, 5, &parameters)
+        .unwrap();
+    println!(
+        "BSIM4 OP legacy bit-identical: {} (density[0]={:e})",
+        reference.output_density == card.output_density,
+        reference.output_density[0]
+    );
+    assert_eq!(card.output_density, reference.output_density);
+    let pinned = bsim_circuit(Some(0.0), None)
+        .noise_with_parameters("out", "VG", 100.0, 1.0e4, 5, &parameters)
+        .unwrap();
+    let thermal_params = NoiseParameters {
+        flicker_kf: 0.0,
+        ..parameters
+    };
+    let thermal = bsim_circuit(None, None)
+        .noise_with_parameters("out", "VG", 100.0, 1.0e4, 5, &thermal_params)
+        .unwrap();
+    println!(
+        "BSIM4 OP KF0 pin bit-identical: {}",
+        pinned.output_density == thermal.output_density
+    );
+    assert_eq!(pinned.output_density, thermal.output_density);
+    let resurrected = bsim_circuit(Some(1.0e-25), None)
+        .noise_with_parameters("out", "VG", 100.0, 1.0e4, 5, &thermal_params)
+        .unwrap();
+    println!(
+        "BSIM4 OP resurrection: density={:e} thermal={:e} bit-identical-to-global={}",
+        resurrected.output_density[0],
+        thermal.output_density[0],
+        resurrected.output_density == reference.output_density
+    );
+    assert!(resurrected.output_density[0] > thermal.output_density[0]);
+    assert_eq!(resurrected.output_density, reference.output_density);
 }

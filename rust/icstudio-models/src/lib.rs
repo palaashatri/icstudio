@@ -244,6 +244,14 @@ pub struct Bsim4Subset {
     pub pb: f64,
     /// Junction length per terminal (m) defining each junction area.
     pub junction_length: f64,
+    /// Per-device flicker coefficient override (`KF`): `None` falls
+    /// back to the analysis-global KF independently of `flicker_af`;
+    /// `Some(0.0)` disables this device's flicker. There is no BSIM4
+    /// text parser in this slice: the fields are programmatic only.
+    pub flicker_kf: Option<f64>,
+    /// Per-device flicker exponent override (`AF`): `None` falls back
+    /// to the analysis-global AF independently of `flicker_kf`.
+    pub flicker_af: Option<f64>,
 }
 
 impl Default for Bsim4Subset {
@@ -270,6 +278,8 @@ impl Default for Bsim4Subset {
             cj: 0.0,
             pb: DEMO_PB,
             junction_length: DEMO_JUNCTION_LENGTH,
+            flicker_kf: None,
+            flicker_af: None,
         }
     }
 }
@@ -357,6 +367,20 @@ impl Bsim4Subset {
         }
         if self.pb <= 0.0 {
             return Err(invalid_error("BSIM4 subset PB must be positive"));
+        }
+        if let Some(kf) = self.flicker_kf
+            && (!kf.is_finite() || kf < 0.0)
+        {
+            return Err(invalid_error(format!(
+                "BSIM4 subset KF must be finite and non-negative, got {kf}"
+            )));
+        }
+        if let Some(af) = self.flicker_af
+            && !af.is_finite()
+        {
+            return Err(invalid_error(format!(
+                "BSIM4 subset AF must be finite, got {af}"
+            )));
         }
         Ok(())
     }
@@ -749,5 +773,41 @@ mod tests {
         let swapped = model.drain_current(1.4, 0.4, 0.3);
         close(reversed, -swapped, 1e-12, "drain/source swap");
         assert!(forward > 0.0);
+    }
+
+    #[test]
+    fn flicker_override_defaults_and_validation() {
+        let plain = Bsim4Subset::default();
+        assert_eq!(plain.flicker_kf, None);
+        assert_eq!(plain.flicker_af, None);
+        plain.validate().unwrap();
+        let off = Bsim4Subset {
+            flicker_kf: Some(0.0),
+            flicker_af: Some(-1.0),
+            ..plain
+        };
+        off.validate().unwrap();
+        let error = Bsim4Subset {
+            flicker_kf: Some(-1.0),
+            ..plain
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            error.0.contains("KF must be finite and non-negative"),
+            "{error}"
+        );
+        for bad in [
+            Bsim4Subset {
+                flicker_kf: Some(f64::NAN),
+                ..plain
+            },
+            Bsim4Subset {
+                flicker_af: Some(f64::INFINITY),
+                ..plain
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
     }
 }

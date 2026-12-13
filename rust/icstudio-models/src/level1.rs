@@ -329,6 +329,14 @@ pub struct MosfetModel {
     /// default) disables it. It does not scale the charge parameters
     /// (`cox`/overlaps/junctions), which are temperature-independent.
     pub ute: f64,
+    /// Per-device flicker coefficient override (`KF`): `None` falls
+    /// back to the analysis-global KF independently of `flicker_af`;
+    /// `Some(0.0)` disables this device's flicker. Level-1 flicker
+    /// `Cox` stays global (see `icstudio-spice` noise documentation).
+    pub flicker_kf: Option<f64>,
+    /// Per-device flicker exponent override (`AF`): `None` falls back
+    /// to the analysis-global AF independently of `flicker_kf`.
+    pub flicker_af: Option<f64>,
 }
 
 impl MosfetModel {
@@ -351,6 +359,8 @@ impl MosfetModel {
             junction_length: DEMO_JUNCTION_LENGTH,
             kt1: 0.0,
             ute: 0.0,
+            flicker_kf: None,
+            flicker_af: None,
         }
     }
 
@@ -371,6 +381,8 @@ impl MosfetModel {
             junction_length: DEMO_JUNCTION_LENGTH,
             kt1: 0.0,
             ute: 0.0,
+            flicker_kf: None,
+            flicker_af: None,
         }
     }
 
@@ -508,6 +520,10 @@ impl MosfetModel {
             && self.junction_length >= 0.0
             && self.kt1.is_finite()
             && self.ute.is_finite()
+            && self
+                .flicker_kf
+                .is_none_or(|value| value.is_finite() && value >= 0.0)
+            && self.flicker_af.is_none_or(|value| value.is_finite())
     }
 }
 
@@ -758,5 +774,50 @@ mod tests {
             ute_only.terminal_charges(1.4, 1.8, 0.0, 2.0e-6, 1.0e-6),
             "UTE must not change terminal charges"
         );
+    }
+
+    #[test]
+    fn flicker_override_defaults_and_validation() {
+        let plain = MosfetModel::nmos(0.4, 1.0e-3);
+        assert_eq!(plain.flicker_kf, None);
+        assert_eq!(plain.flicker_af, None);
+        assert!(plain.is_valid());
+        let off = MosfetModel {
+            flicker_kf: Some(0.0),
+            ..plain
+        };
+        assert!(off.is_valid(), "Some(0.0) disables device flicker");
+        let negative_af = MosfetModel {
+            flicker_af: Some(-1.0),
+            ..plain
+        };
+        assert!(
+            negative_af.is_valid(),
+            "negative AF is guarded per analysis"
+        );
+        for bad in [
+            MosfetModel {
+                flicker_kf: Some(-1.0),
+                ..plain
+            },
+            MosfetModel {
+                flicker_kf: Some(f64::NAN),
+                ..plain
+            },
+            MosfetModel {
+                flicker_kf: Some(f64::INFINITY),
+                ..plain
+            },
+            MosfetModel {
+                flicker_af: Some(f64::NAN),
+                ..plain
+            },
+            MosfetModel {
+                flicker_af: Some(f64::INFINITY),
+                ..plain
+            },
+        ] {
+            assert!(!bad.is_valid(), "{bad:?}");
+        }
     }
 }
