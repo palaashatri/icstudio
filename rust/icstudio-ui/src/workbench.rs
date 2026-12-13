@@ -370,11 +370,20 @@ impl SchematicExportFormat {
 ///   time table of unsigned time deltas whose cumulative sums are the
 ///   absolute change times.
 /// - Rejected whole, with a named error and never a silently dropped
-///   signal: `FST_BL_VCDATA_DYN_ALIAS` (5), the LZ4 hierarchy blocks
-///   (6, 7), the whole-file wrapper (254), unknown block types,
-///   fastlz/lz4 wave pack types, and real-, string-, or sparse-array
-///   variable types (zero-length variables are likewise outside the
-///   subset).
+///   signal: the LZ4 hierarchy blocks (6, 7), the whole-file wrapper
+///   (254), unknown block types, and fastlz/lz4 wave pack types
+///   (zero-length variables are likewise outside the subset).
+///   Real-valued variable types decode as reals.
+/// - String (`GEN_STRING`, 21) variables are skipped with persisted
+///   metadata — the one deliberate exception to "no dropped signal":
+///   their flattened names and type tags persist in
+///   `ResultSet::skipped`, the import succeeds over the kept signals,
+///   and the inspector Simulation readout names the skip
+///   (`inspector-waveform-skipped`). Sparse-array (`VCD_SPARRAY`, 19)
+///   variables decode with vector wire semantics matching GTKWave
+///   `fst2vcd`; type tag not preserved (unit is `logic`) -- NOT
+///   sparse-array semantics, and true sparse-array element/index
+///   semantics are not claimed and not decoded.
 /// - Caps: the same bounds as VCD import — at most 256 flattened signals
 ///   (`VCD_MAX_SIGNALS`) and 1,000,000 changes and signal-by-timestamp
 ///   samples (`VCD_MAX_SAMPLES`).
@@ -18641,6 +18650,13 @@ impl Workbench {
     /// `cannot read FST '<path>': ...` / `invalid FST '<path>': ...` —
     /// returned as `Err`, and the previous waveform view is left
     /// unchanged.
+    ///
+    /// On success with skipped variables (FST `GEN_STRING` strings),
+    /// the import still proceeds over the kept signals: the skipped
+    /// metadata persists with the result set (codec v2, so it survives
+    /// reload and re-save) and the inspector Simulation readout names
+    /// the skip beside the kept-signal count
+    /// (`inspector-waveform-skipped`; see [`WaveformImportFormat`]).
     pub fn open_fst(&mut self, path: &Path) -> Result<(), String> {
         match self.import_fst(path) {
             Ok(()) => {
@@ -55252,6 +55268,36 @@ fn summarize_waveform_signal(
     Ok(summary)
 }
 
+/// Confirmation-style warning text naming the signals skipped on import
+/// in `results` (`ResultSet::skipped`, currently FST `GEN_STRING`
+/// variables), or `None` when nothing was skipped. The text names the
+/// count and every skipped signal with its source type tag, e.g.
+/// `warning: 1 skipped signal: top.label (type 21)`, so an import skip
+/// is never silent. Rendered through the existing inspector Simulation
+/// readout (`inspector-waveform-skipped`, beside
+/// `inspector-waveform-signals`) and derived from the open result set
+/// at render time, so the warning survives reload from the persisted
+/// result store (codec v2) with no extra session state. Kept out of the
+/// inspector builder inline (like [`push_console_log_entry`]) so its
+/// frame stays out of the inspector's stack frame at the default stack.
+#[inline(never)]
+fn waveform_skipped_warning(results: &ResultSet) -> Option<String> {
+    if results.skipped().is_empty() {
+        return None;
+    }
+    let names = results
+        .skipped()
+        .iter()
+        .map(|skipped| format!("{} (type {})", skipped.name, skipped.var_type))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let count = results.skipped().len();
+    Some(format!(
+        "warning: {count} skipped signal{}: {names}",
+        if count == 1 { "" } else { "s" }
+    ))
+}
+
 /// Summary statistics of every stored signal of `results`, mirroring
 /// CLI `results stats` / MCP `waveform.stats` exactly (see
 /// [`Workbench::show_waveform_stats`] for the full contract): every
@@ -60705,6 +60751,12 @@ fn simulation_section(
                 "inspector-waveform-signals",
                 format!("signals: {}", view.signals().len()),
             ));
+        // Skipped-on-import variables (e.g. FST strings) are named beside
+        // the kept-signal count so the skip is never silent; derived from
+        // the open result set, so it survives reload with no extra state.
+        if let Some(warning) = waveform_skipped_warning(view.results()) {
+            simulation = simulation.child(info_row("inspector-waveform-skipped", warning));
+        }
         match view
             .selected()
             .and_then(|name| view.stats(name).map(|stats| (name, stats)))
@@ -66441,6 +66493,76 @@ mod tests {
             icstudio_results::read_fst(FST_FIXTURE).expect("parse fixture FST")
         );
         assert_eq!(stored.signals()["top.clk"].values, [0.0, 1.0]);
+    }
+
+    #[test]
+    fn open_fst_string_import_names_the_skip_and_persists_it() {
+        fn fst_fixture(name: &str) -> PathBuf {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../icstudio-results/tests/fixtures/fst")
+                .join(name)
+        }
+
+        // Real GTKWave fixture: `top.label` is a GEN_STRING variable, kept
+        // out of the signals with persisted skipped metadata; `top.flag`
+        // imports normally.
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        workbench
+            .open_fst(&fst_fixture("string.fst"))
+            .expect("import string FST");
+
+        assert_eq!(workbench.waveform_error, None);
+        let view = workbench.waveform.as_ref().expect("waveform view");
+        assert_eq!(view.signals(), ["top.flag"], "signals list has flag only");
+        assert_eq!(
+            view.results().skipped(),
+            &[icstudio_results::SkippedSignal {
+                name: "top.label".to_string(),
+                var_type: 21,
+            }]
+        );
+        let warning = waveform_skipped_warning(view.results()).expect("skip warning");
+        assert!(
+            warning.contains("top.label"),
+            "warning names the skipped signal: {warning}"
+        );
+        assert!(warning.contains('1'), "warning names the count: {warning}");
+        assert_eq!(
+            warning, "warning: 1 skipped signal: top.label (type 21)",
+            "exact warning text"
+        );
+
+        // The UI auto-persist on import carries the skipped metadata
+        // through the result store (codec v2), so a reload/re-save of the
+        // imported run does not drop it.
+        let stored =
+            icstudio_results::ResultStore::open(&root.path().join(".icstudio/results/fst-import"))
+                .expect("persisted string FST import");
+        assert_eq!(stored.skipped(), view.results().skipped());
+        assert_eq!(
+            stored.signals().keys().cloned().collect::<Vec<_>>(),
+            vec!["top.flag".to_string()]
+        );
+
+        // Sparse-array (19) decodes as a kept vector signal: no skip, no
+        // warning.
+        let sparrow_root = TempRoot::new();
+        let mut sparrow = Workbench::new(None, Some(sparrow_root.path().to_path_buf()));
+        sparrow
+            .open_fst(&fst_fixture("sparray.fst"))
+            .expect("import sparray FST");
+        let view = sparrow.waveform.as_ref().expect("waveform view");
+        assert_eq!(view.signals(), ["top.flag", "top.sparse"]);
+        let sparse = view.signal("top.sparse").expect("sparse signal");
+        assert_eq!(sparse.unit, "logic", "sparray tag not preserved");
+        assert_eq!(sparse.values, [1.0, 2.0]);
+        assert!(view.results().skipped().is_empty(), "sparray never skipped");
+        assert_eq!(
+            waveform_skipped_warning(view.results()),
+            None,
+            "no warning when nothing skipped"
+        );
     }
 
     #[test]

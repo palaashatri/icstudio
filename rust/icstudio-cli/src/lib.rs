@@ -22308,6 +22308,13 @@ fn optional_threshold(args: &mut Vec<String>) -> Result<Option<f64>, CliError> {
 /// at most [`MAX_RESULT_SIGNALS`] signals with statistics and at most
 /// [`MAX_RESULT_PREVIEW_POINTS`] preview points each. Non-finite values are
 /// rendered as JSON `null`.
+///
+/// When the result set carries skipped variables
+/// (`ResultSet::skipped`, e.g. FST `GEN_STRING` variables skipped on
+/// import), a `skippedSignals` member
+/// `[{"name":<flattened name>,"type":<source var_type>},...]` follows
+/// `signals` so a skip is named wherever the result is presented. The
+/// member is absent byte-identically when the skipped list is empty.
 fn bounded_result_json(results: &icstudio_results::ResultSet) -> String {
     let manifest = results.manifest();
     let signal_count = results.signals().len();
@@ -22330,14 +22337,37 @@ fn bounded_result_json(results: &icstudio_results::ResultSet) -> String {
             preview.join(",")
         ));
     }
+    let skipped = skipped_signals_member(results);
     format!(
-        "{{\"manifest\":{},\"summary\":\"{}\",\"signalCount\":{},\"truncated\":{},\"signals\":[{}]}}",
+        "{{\"manifest\":{},\"summary\":\"{}\",\"signalCount\":{},\"truncated\":{},\"signals\":[{}]{skipped}}}",
         result_manifest_json(manifest),
         escape(&icstudio_results::ResultStore::summary(results)),
         signal_count,
         signal_count > MAX_RESULT_SIGNALS,
         signals.join(",")
     )
+}
+
+/// `,"skippedSignals":[{"name":...,"type":<var_type>},...]` when the result
+/// set carries skipped variables, else empty (byte-identical absence).
+/// Member key is `type` (the source variable-type tag,
+/// `SkippedSignal::var_type`); entry order is the stored skipped order.
+fn skipped_signals_member(results: &icstudio_results::ResultSet) -> String {
+    if results.skipped().is_empty() {
+        return String::new();
+    }
+    let entries = results
+        .skipped()
+        .iter()
+        .map(|skipped| {
+            format!(
+                "{{\"name\":\"{}\",\"type\":{}}}",
+                escape(&skipped.name),
+                skipped.var_type
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(",\"skippedSignals\":[{}]", entries.join(","))
 }
 
 /// Bounded per-signal summary statistics for one stored run, as one JSON
@@ -22364,7 +22394,10 @@ fn bounded_result_json(results: &icstudio_results::ResultSet) -> String {
 /// JSON invalid, so every computed statistic is checked finite first:
 /// a non-finite result names the signal and the statistic rather than
 /// ever emitting `NaN` or infinity. `runId` is the stored manifest's
-/// run id, as in `results show`.
+/// run id, as in `results show`. A non-empty skipped list is named in a
+/// trailing `skippedSignals` member (absent byte-identically otherwise);
+/// skipped variables are not summarised, never gate this whole-command
+/// computation, and are never silently omitted from the presented line.
 fn bounded_result_stats_json(
     results: &icstudio_results::ResultSet,
     run: &str,
@@ -22420,8 +22453,9 @@ fn bounded_result_stats_json(
             )
         })
         .collect::<Vec<_>>();
+    let skipped = skipped_signals_member(results);
     Ok(format!(
-        "{{\"runId\":{},\"signals\":[{}]}}",
+        "{{\"runId\":{},\"signals\":[{}]{skipped}}}",
         json_string(&results.manifest().run_id),
         signals.join(",")
     ))
@@ -60684,6 +60718,134 @@ $enddefinitions $end
             icstudio_results::ResultStore::open(&destination).expect("reopen after refusal");
         assert_eq!(reopened, expected);
         assert_eq!(value_at(&reopened, "top.clk", 5.0), 1.0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn fst_fixture_path(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../icstudio-results/tests/fixtures/fst")
+            .join(name)
+    }
+
+    #[test]
+    fn results_fst_bounded_json_names_string_skips_and_sparray_decode() {
+        // Real GTKWave fixtures from the results crate: `string.fst` carries
+        // a GEN_STRING variable (type 21) plus a kept wire; `sparray.fst`
+        // carries a sparse-array variable (19) with vector-style changes;
+        // `supported.fst` carries only supported variables.
+        let read = |name: &str| {
+            let path = fst_fixture_path(name);
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            icstudio_results::read_fst(&bytes).expect("parse FST fixture")
+        };
+
+        let string = read("string.fst");
+        assert_eq!(
+            string.skipped(),
+            &[icstudio_results::SkippedSignal {
+                name: "top.label".to_string(),
+                var_type: 21,
+            }]
+        );
+        let json = bounded_result_json(&string);
+        assert!(
+            json.contains("\"skippedSignals\":[{\"name\":\"top.label\",\"type\":21}]"),
+            "skippedSignals exact: {json}"
+        );
+        assert!(
+            json.contains("\"name\":\"top.flag\""),
+            "kept flag signal present: {json}"
+        );
+        let stats = bounded_result_stats_json(&string, "fst-import").expect("stats");
+        assert!(
+            stats.contains("\"skippedSignals\":[{\"name\":\"top.label\",\"type\":21}]"),
+            "stats names the skip: {stats}"
+        );
+        assert!(
+            stats.contains("\"name\":\"top.flag\""),
+            "stats still summarises kept signals: {stats}"
+        );
+
+        let supported = read("supported.fst");
+        assert!(supported.skipped().is_empty());
+        let json = bounded_result_json(&supported);
+        assert!(
+            !json.contains("skippedSignals"),
+            "member absent byte-identically when nothing skipped: {json}"
+        );
+
+        // Sparse-array (19) decodes as a kept vector signal, never skipped.
+        let sparray = read("sparray.fst");
+        assert!(sparray.skipped().is_empty(), "sparray is never skipped");
+        let sparse = &sparray.signals()["top.sparse"];
+        assert_eq!(sparse.unit, "logic", "sparray tag not preserved");
+        assert_eq!(sparse.values, vec![1.0, 2.0]);
+        let json = bounded_result_json(&sparray);
+        assert!(
+            !json.contains("skippedSignals"),
+            "no member for sparray: {json}"
+        );
+        assert!(
+            json.contains("\"name\":\"top.sparse\""),
+            "sparse kept as vector signal: {json}"
+        );
+
+        // Import flow: the bounded JSON printed by `results import` carries
+        // the member, and the stored run reopens with the skipped metadata
+        // (codec v2) intact through `results show` and `results stats`.
+        let root = new_commands_project("resultsfstskips");
+        let path = root.to_string_lossy().to_string();
+        let input = fst_fixture_path("string.fst").to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "results", "import", "--path", &path, "--input", &input, "--format", "fst",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(
+            out.contains("\"skippedSignals\":[{\"name\":\"top.label\",\"type\":21}]"),
+            "import readout names the skip: {out}"
+        );
+        assert!(
+            out.contains("\"name\":\"top.flag\""),
+            "flag imported: {out}"
+        );
+        let shown = summary(&out);
+        assert_eq!(
+            shown.get("signalCount").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let skipped = shown
+            .get("skippedSignals")
+            .and_then(|value| value.as_array())
+            .expect("skippedSignals member");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(
+            skipped[0].get("name").and_then(|value| value.as_str()),
+            Some("top.label")
+        );
+        assert_eq!(
+            skipped[0].get("type").and_then(|value| value.as_i64()),
+            Some(21)
+        );
+
+        let destination = icstudio_spice::results_root(&root).join("fst-import");
+        let stored =
+            icstudio_results::ResultStore::open(&destination).expect("reopen imported run");
+        assert_eq!(stored, string, "stored run keeps signals and skips");
+        assert_eq!(stored.skipped(), string.skipped());
+
+        let (status, show_out, err) =
+            run_capture(&["results", "show", "--path", &path, "--run", "fst-import"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(show_out, out, "show agrees with import readout");
+
+        let (status, stats_out, err) =
+            run_capture(&["results", "stats", "--path", &path, "--run", "fst-import"]);
+        assert_eq!(status, 0, "{err}");
+        assert!(
+            stats_out.contains("\"skippedSignals\":[{\"name\":\"top.label\",\"type\":21}]"),
+            "stats readout names the skip: {stats_out}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

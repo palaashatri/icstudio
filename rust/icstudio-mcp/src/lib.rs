@@ -178,7 +178,7 @@ const TOOLS: &str = "{\"tools\":[\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"VCD path relative to the active project, e.g. waves/top.vcd ('..' and absolute paths are rejected)\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the result set under <activeProject>/.icstudio/results/<runId> and return persistedRun\"}},\"required\":[\"path\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
 {\"name\":\"waveform.import_fst\",\"title\":\"Import FST waveform\",\
-\"description\":\"Read a bounded FST file relative to the active project (absolute paths and '..' are rejected), parse it with the bounded FST reader (big-endian TLV blocks, zlib hierarchy/geometry, FST_BL_VCDATA/FST_BL_VCDATA_DYN_ALIAS2 value-change blocks; unsupported DYN_ALIAS/LZ4/wrapper/fastlz/lz4-pack and real/string/sparse-array variable types fail the whole read, timescale exponents are not applied so times stay in file units, values map like VCD with x/z and other IEEE-1164 letters as NaN, at most 256 signals and 1000000 changes/samples; not yet validated against real GTKWave files), and return the same bounded summary as a result read: at most 16 signals with at most 256 preview points each; persist stores the exact result set under <activeProject>/.icstudio/results/<runId> and returns persistedRun.\",\
+\"description\":\"Read a bounded FST file relative to the active project (absolute paths and '..' are rejected), parse it with the bounded FST reader (big-endian TLV blocks, zlib hierarchy/geometry, FST_BL_VCDATA/FST_BL_VCDATA_DYN_ALIAS2 value-change blocks; unsupported LZ4/wrapper/fastlz/lz4-pack inputs fail the whole read; string (GEN_STRING, 21) variables are skipped with persisted metadata (flattened name and type tag) named in the result's skippedSignals member; sparse-array (VCD_SPARRAY, 19) variables decode with vector wire semantics matching GTKWave fst2vcd (type tag not preserved, unit logic) -- NOT sparse-array semantics, and true sparse-array element/index semantics are not claimed and not decoded; timescale exponents are not applied so times stay in file units, values map like VCD with x/z and other IEEE-1164 letters as NaN, at most 256 signals and 1000000 changes/samples; not yet validated against real GTKWave files), and return the same bounded summary as a result read: at most 16 signals with at most 256 preview points each; persist stores the exact result set under <activeProject>/.icstudio/results/<runId> and returns persistedRun.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"FST path relative to the active project, e.g. waves/top.fst ('..' and absolute paths are rejected)\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the result set under <activeProject>/.icstudio/results/<runId> and return persistedRun\"}},\"required\":[\"path\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
 {\"name\":\"waveform.export_vcd\",\"title\":\"Export result run as VCD\",\
@@ -1057,6 +1057,26 @@ mod server_text_tests {
         );
         assert!(!INSTRUCTIONS.contains("not exposed"), "{INSTRUCTIONS}");
         assert!(!INSTRUCTIONS.contains("read-only"), "{INSTRUCTIONS}");
+    }
+
+    #[test]
+    fn waveform_import_fst_description_states_string_skip_and_sparray_vector_truth() {
+        assert!(
+            TOOLS.contains(
+                "string (GEN_STRING, 21) variables are skipped with persisted metadata (flattened name and type tag) named in the result's skippedSignals member"
+            ),
+            "string skip truth in waveform.import_fst description"
+        );
+        assert!(
+            TOOLS.contains(
+                "sparse-array (VCD_SPARRAY, 19) variables decode with vector wire semantics matching GTKWave fst2vcd (type tag not preserved, unit logic) -- NOT sparse-array semantics, and true sparse-array element/index semantics are not claimed and not decoded"
+            ),
+            "sparray bounded claim mirrored from core in waveform.import_fst description"
+        );
+        assert!(
+            !TOOLS.contains("real/string/sparse-array variable types fail the whole read"),
+            "stale whole-read failure claim removed"
+        );
     }
 
     #[test]

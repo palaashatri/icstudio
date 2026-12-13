@@ -6514,9 +6514,10 @@ impl McpServer {
     /// zlib). The header timescale exponent defines the time unit but is
     /// not applied: axis values stay in the file's timescale units,
     /// mirroring VCD. Unsupported inputs fail the whole read with a named
-    /// error rather than dropping a signal: `FST_BL_VCDATA_DYN_ALIAS`, the
-    /// LZ4 hierarchy blocks, the whole-file wrapper, unknown block types,
-    /// fastlz/lz4 wave packs, and real/string/sparse-array variable types.
+    /// error rather than dropping a signal: the LZ4 hierarchy blocks, the
+    /// whole-file wrapper, unknown block types, and fastlz/lz4 wave packs
+    /// (string variables are the documented skipped-with-metadata
+    /// exception below, and sparse-array variables decode as vectors).
     /// The same bounds as VCD apply (at most 256 flattened signals and at
     /// most 1,000,000 changes/samples); values map like VCD (`0`/`1`,
     /// `x`/`z` and the other IEEE-1164 letters to NaN, a vector as its
@@ -6524,6 +6525,18 @@ impl McpServer {
     /// variable is sampled over the union of bits-array begin times and
     /// all change times, holding its last value. This subset has not yet
     /// been validated against real GTKWave files.
+    ///
+    /// String/sparse-array truth (mirroring [`read_fst`]): string
+    /// (`GEN_STRING`, 21) variables are skipped with persisted metadata
+    /// (flattened name and type tag, in hierarchy encounter order) named
+    /// in the bounded result's `skippedSignals` member -- the one
+    /// deliberate exception to "no dropped signal", never a silent drop
+    /// and never a whole-read failure. Sparse-array (`VCD_SPARRAY`, 19)
+    /// variables decode with vector wire semantics matching GTKWave
+    /// `fst2vcd`; type tag not preserved (unit is `logic`) -- NOT
+    /// sparse-array semantics. True sparse-array element/index semantics
+    /// are not claimed and not decoded. Real-valued variable types decode
+    /// as reals (see [`read_fst`]).
     pub(crate) fn waveform_import_fst_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let path = match required_string(arguments, "path") {
             Ok(path) => path,

@@ -50,6 +50,14 @@ pub(crate) fn index_json(runs: &[String]) -> String {
 /// most [`MAX_RESULT_SIGNALS`] entries. Each signal carries `name`, `unit`,
 /// `samples`, `min`, `max`, `first`, `last` and `preview`. Non-finite values
 /// are rendered as JSON `null`.
+///
+/// When the result set carries skipped variables ([`ResultSet::skipped`],
+/// e.g. FST `GEN_STRING` variables skipped on import), a `skippedSignals`
+/// member `[{"name":<flattened name>,"type":<source var_type>},...]` is
+/// appended after `signals` (before any `persistedRun` in
+/// [`bounded_result_json_with_persisted`]) so a skip is named wherever the
+/// result is presented. The member is absent byte-identically when the
+/// skipped list is empty.
 pub(crate) fn bounded_result_json(results: &ResultSet) -> Result<String, ResultError> {
     bounded_result_json_with_persisted(results, None)
 }
@@ -91,8 +99,9 @@ pub(crate) fn bounded_result_json_with_persisted(
         Some(run) => format!(",\"persistedRun\":\"{}\"", escape(run)),
         None => String::new(),
     };
+    let skipped = skipped_signals_member(results);
     Ok(format!(
-        "{{\"manifest\":{},\"summary\":\"{}\",\"signalCount\":{},\"truncated\":{},\"signals\":[{}]{persisted}}}",
+        "{{\"manifest\":{},\"summary\":\"{}\",\"signalCount\":{},\"truncated\":{},\"signals\":[{}]{skipped}{persisted}}}",
         manifest_json(manifest),
         escape(&ResultStore::summary(results)),
         signal_count,
@@ -119,7 +128,10 @@ pub(crate) fn bounded_result_json_with_persisted(
 /// signal likewise, and a non-finite computed statistic (finite inputs
 /// can still overflow, for example the mean of two `f64::MAX` values)
 /// names the signal and the statistic. Numbers use the same
-/// [`json_number`] formatting as [`bounded_result_json`].
+/// [`json_number`] formatting as [`bounded_result_json`]. A non-empty
+/// skipped list is named in a trailing `skippedSignals` member (absent
+/// byte-identically otherwise); skipped variables are not summarised and
+/// do not gate this whole-call computation.
 pub(crate) fn bounded_result_stats_json(results: &ResultSet, run: &str) -> Result<String, String> {
     let mut computed: Vec<(String, icstudio_experiment::Summary)> = Vec::new();
     for signal in results.signals().values() {
@@ -172,11 +184,38 @@ pub(crate) fn bounded_result_stats_json(results: &ResultSet, run: &str) -> Resul
             )
         })
         .collect::<Vec<_>>();
+    // Skipped variables are not signals, so they never enter the stats list
+    // and never gate the whole-call computation; they are still named in a
+    // `skippedSignals` member (present iff non-empty) so presenting stats
+    // for a set with skips does not silently omit them.
+    let skipped = skipped_signals_member(results);
     Ok(format!(
-        "{{\"runId\":\"{}\",\"signals\":[{}]}}",
+        "{{\"runId\":\"{}\",\"signals\":[{}]{skipped}}}",
         escape(&results.manifest().run_id),
         signals.join(",")
     ))
+}
+
+/// `,"skippedSignals":[{"name":...,"type":<var_type>},...]` when the result
+/// set carries skipped variables, else empty (byte-identical absence).
+/// Member key is `type` (the source variable-type tag,
+/// [`SkippedSignal::var_type`](icstudio_results::SkippedSignal::var_type)).
+fn skipped_signals_member(results: &ResultSet) -> String {
+    if results.skipped().is_empty() {
+        return String::new();
+    }
+    let entries = results
+        .skipped()
+        .iter()
+        .map(|skipped| {
+            format!(
+                "{{\"name\":\"{}\",\"type\":{}}}",
+                escape(&skipped.name),
+                skipped.var_type
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(",\"skippedSignals\":[{}]", entries.join(","))
 }
 
 fn manifest_json(manifest: &RunManifest) -> String {
@@ -274,6 +313,88 @@ mod tests {
             [(1.0, 3.0), (2.0, 4.0)]
         );
         assert!(decimate(&[], &[], 256).is_empty());
+    }
+
+    fn fst_fixture(name: &str) -> ResultSet {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../icstudio-results/tests/fixtures/fst")
+            .join(name);
+        let bytes =
+            std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        icstudio_results::read_fst(&bytes).unwrap()
+    }
+
+    #[test]
+    fn bounded_json_names_string_skips_and_keeps_flag() {
+        let results = fst_fixture("string.fst");
+        assert_eq!(
+            results.skipped(),
+            &[icstudio_results::SkippedSignal {
+                name: "top.label".to_string(),
+                var_type: 21,
+            }]
+        );
+        let json = bounded_result_json(&results).unwrap();
+        assert!(
+            json.contains("\"skippedSignals\":[{\"name\":\"top.label\",\"type\":21}]"),
+            "skippedSignals present exactly: {json}"
+        );
+        assert!(
+            json.contains("\"name\":\"top.flag\""),
+            "kept flag signal present: {json}"
+        );
+        // With a persisted run the member still precedes `persistedRun`.
+        let persisted = bounded_result_json_with_persisted(&results, Some("fst-import")).unwrap();
+        assert!(
+            persisted.contains(
+                "\"skippedSignals\":[{\"name\":\"top.label\",\"type\":21}],\"persistedRun\":\"fst-import\""
+            ),
+            "skippedSignals precedes persistedRun: {persisted}"
+        );
+        // Stats names the skip too and is not gated by it.
+        let stats = bounded_result_stats_json(&results, "fst-import").unwrap();
+        assert!(
+            stats.contains("\"skippedSignals\":[{\"name\":\"top.label\",\"type\":21}]"),
+            "stats names the skip: {stats}"
+        );
+        assert!(
+            stats.contains("\"name\":\"top.flag\""),
+            "stats still summarises kept signals: {stats}"
+        );
+    }
+
+    #[test]
+    fn bounded_json_skipped_member_absent_for_supported_and_sparray() {
+        let supported = fst_fixture("supported.fst");
+        assert!(supported.skipped().is_empty());
+        let json = bounded_result_json(&supported).unwrap();
+        assert!(
+            !json.contains("skippedSignals"),
+            "no member when nothing skipped: {json}"
+        );
+        // Stats whole-call gate is unchanged: supported.fst's `top.bus`
+        // carries a NaN sample (the `10x1` value), so stats fails naming it.
+        let stats_err = bounded_result_stats_json(&supported, "fst-import").unwrap_err();
+        assert!(
+            stats_err.contains("signal 'top.bus' has a non-finite sample at index 4"),
+            "stats gate unchanged: {stats_err}"
+        );
+
+        // Sparse-array (19) decodes as a kept vector signal, never skipped.
+        let sparray = fst_fixture("sparray.fst");
+        assert!(sparray.skipped().is_empty(), "sparray is never skipped");
+        let sparse = &sparray.signals()["top.sparse"];
+        assert_eq!(sparse.unit, "logic", "sparray tag not preserved");
+        assert_eq!(sparse.values, vec![1.0, 2.0]);
+        let json = bounded_result_json(&sparray).unwrap();
+        assert!(
+            !json.contains("skippedSignals"),
+            "no member for sparray: {json}"
+        );
+        assert!(
+            json.contains("\"name\":\"top.sparse\""),
+            "sparse kept as vector signal: {json}"
+        );
     }
 
     #[test]
