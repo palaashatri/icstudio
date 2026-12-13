@@ -1987,9 +1987,10 @@ fn tran_step_default_text() -> String {
 /// periodic pulse LO sources the HB path rejects by name; the
 /// readout gains its trajectory segment only on that path). Parsed
 /// LAST in the handler (after sweep/source) and riding the request
-/// verbatim through both Simulate paths. Experiments remain
-/// HB-trajectory only: the field never renders under the PAC
-/// measure toggle and no experiment arm parses it.
+/// verbatim through both Simulate paths. The same field also
+/// renders under the experiment PAC measure toggle and is parsed
+/// last by the experiment arms there (`pacSteps` -- see
+/// [`parse_experiment_pss_choice_with_trajectory`]).
 ///
 /// The tenth chip, `Pxf`, is the bounded multi-probe periodic-AC
 /// analysis: like `Pac`, but driven in turn by each named input
@@ -2009,8 +2010,8 @@ fn tran_step_default_text() -> String {
 /// trajectory-steps field (see the `Pac` paragraph above) selects
 /// the trajectory here exactly as under `Pac` -- blank/0 HB, `n > 0`
 /// PSS shooting shared by every probe column, parsed LAST (after
-/// sweep/sources) -- and experiments remain HB-trajectory only
-/// (the field never renders under the PXF measure toggle).
+/// sweep/sources) -- and, on the experiment surface, under the
+/// PXF measure toggle (`pxfSteps`, the PAC arm's rule verbatim).
 ///
 /// The eleventh chip, `Pnoise`, is the bounded periodic-noise
 /// analysis (adjoint formulation, full cross-term mode): the output
@@ -2038,11 +2039,12 @@ fn tran_step_default_text() -> String {
 /// Like Op/PSS/HB/DC/AC/Noise/Pac/Pxf, `Pnoise` clears adaptive step
 /// control (see [`SimulationControls::set_analysis`]) and reuses the
 /// same `--param` override path. Experiments gain a PNoise
-/// measure toggle (HB-trajectory only, deferred PSS-trajectory
-/// experiments documented on the core; experiment reads carry
-/// the same flicker-inclusive defaults): experiment arms parse the
-/// shared period/harmonics fields plus the experiment-only
-/// `pnoiseFreq` field, never this chip's sweep/output fields.
+/// measure toggle (experiment reads carry the same
+/// flicker-inclusive defaults; the shared trajectory-steps field
+/// selects its trajectory there too, `pnoiseSteps`): experiment
+/// arms parse the shared period/harmonics fields plus the
+/// experiment-only `pnoiseFreq` field, never this chip's
+/// sweep/output fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SimulationAnalysisChoice {
     /// DC operating point (the default, exactly the pre-controls behaviour).
@@ -3703,19 +3705,24 @@ fn parse_experiment_pss_measure(
 /// `None` at every call site and the legacy operating-point path,
 /// byte-identically.
 /// The PAC measure group as the descriptor append carries it:
-/// `(period, harmonics, input_source, start, stop, points)` -- the
-/// [`ExperimentPssMeasure::Pac`] fields in descriptor order.
-type PacMeasureGroup = (f64, usize, String, f64, f64, usize);
+/// `(period, harmonics, input_source, start, stop, points,
+/// trajectory_steps)` -- the [`ExperimentPssMeasure::Pac`] fields in
+/// descriptor order (the trailing steps ride the shared
+/// trajectory-steps field; `0` is the HB trajectory and folds
+/// nothing into the descriptor).
+type PacMeasureGroup = (f64, usize, String, f64, f64, usize, usize);
 
 /// The PXF measure group as the descriptor append carries it:
-/// `(period, harmonics, input_sources, start, stop, points)` -- the
-/// [`ExperimentPssMeasure::Pxf`] fields in descriptor order.
-type PxfMeasureGroup = (f64, usize, Vec<String>, f64, f64, usize);
+/// `(period, harmonics, input_sources, start, stop, points,
+/// trajectory_steps)` -- the [`ExperimentPssMeasure::Pxf`] fields in
+/// descriptor order (steps last, the PAC group's rule verbatim).
+type PxfMeasureGroup = (f64, usize, Vec<String>, f64, f64, usize, usize);
 
 /// The PNoise measure group as the descriptor append carries it:
-/// `(period, harmonics, freq)` -- the
-/// [`ExperimentPssMeasure::Pnoise`] fields in descriptor order.
-type PnoiseMeasureGroup = (f64, usize, f64);
+/// `(period, harmonics, freq, trajectory_steps)` -- the
+/// [`ExperimentPssMeasure::Pnoise`] fields in descriptor order
+/// (steps last, the PAC group's rule verbatim).
+type PnoiseMeasureGroup = (f64, usize, f64, usize);
 
 #[derive(Debug, Clone, PartialEq)]
 enum ExperimentPssMeasure {
@@ -3839,7 +3846,7 @@ enum ExperimentPssMeasure {
     /// point count). The run is the multi-point
     /// [`icstudio_spice::Analysis::Pac`] sweep over
     /// `start..=stop` at `points` log-spaced frequencies about the
-    /// HB steady state at `period` (the `Analysis::Pac` arm of
+    /// steady state at `period` (the `Analysis::Pac` arm of
     /// [`Self::analysis`]; the measure stage resolves the typed
     /// `input_source` to its bound element name per evaluation, the
     /// DC-source precedent, leaving the empty name empty for the
@@ -3849,11 +3856,13 @@ enum ExperimentPssMeasure {
     /// and the sideband frequencies): they are not pre-checked by
     /// the PAC measure parser and surface at run time as named
     /// errors through each arm's usual failure routing (see
-    /// [`parse_experiment_pac_measure`]). Experiments remain
-    /// HB-trajectory only: there is no trajectory-steps toggle or
-    /// field on any experiment arm in this slice (the shared
-    /// trajectory-steps field belongs to the Simulate PAC/PXF chips
-    /// alone), so this mode always runs `trajectory_steps: 0`.
+    /// [`parse_experiment_pac_measure`]). The trajectory is selected
+    /// by the shared trajectory-steps field (parsed last in the PAC
+    /// branch -- see [`parse_experiment_pss_choice_with_trajectory`]):
+    /// `0` is the HB trajectory (the legacy behaviour, folded
+    /// nowhere), `n > 0` is the PSS shooting trajectory folded as
+    /// the trailing `pacSteps` descriptor/store member only when
+    /// positive on the descriptor.
     Pac {
         /// LO period in seconds (finite positive; `pacPeriod`).
         period: f64,
@@ -3871,6 +3880,9 @@ enum ExperimentPssMeasure {
         stop: f64,
         /// Input-frequency point count (1..=64; `pacPoints`).
         points: usize,
+        /// PSS trajectory steps per LO period (`pacSteps`; `0` =
+        /// HB trajectory, the legacy selection).
+        trajectory_steps: usize,
     },
     /// Periodic transfer-function (PXF) analysis: the FIRST probe's
     /// `k = 0` sideband magnitude at the measure node at the first
@@ -3907,10 +3919,11 @@ enum ExperimentPssMeasure {
     /// routing (see [`parse_experiment_pxf_measure`]); on the save
     /// path the store validator mirrors the pure-value rules
     /// (duplicates/count/DC-crossing included) and refuses the save
-    /// by name before anything is stored. Experiments remain
-    /// HB-trajectory only, exactly like the PAC mode above: no
-    /// trajectory-steps field or toggle on any experiment arm, so
-    /// this mode always runs `trajectory_steps: 0`.
+    /// by name before anything is stored. The trajectory is
+    /// selected by the shared trajectory-steps field exactly as in
+    /// the PAC mode above (`pxfSteps`, last in the PXF branch):
+    /// `0` is the HB trajectory, `n > 0` the PSS shooting
+    /// trajectory.
     Pxf {
         /// LO period in seconds (finite positive; `pxfPeriod`).
         period: f64,
@@ -3930,6 +3943,9 @@ enum ExperimentPssMeasure {
         /// Input-frequency point count per probe (positive integer;
         /// the core cap 64 applies at run time; `pxfPoints`).
         points: usize,
+        /// PSS trajectory steps per LO period (`pxfSteps`; `0` =
+        /// HB trajectory, the legacy selection).
+        trajectory_steps: usize,
     },
     /// Periodic noise (PNoise): the output-referred periodic noise
     /// density at the measure node at the typed frequency, in
@@ -3959,11 +3975,10 @@ enum ExperimentPssMeasure {
     /// failure routing (see [`parse_experiment_pnoise_measure`]); on
     /// the save path the store validator mirrors the pure-value rules
     /// (DC-crossing included) and refuses the save by name before
-    /// anything is stored. Experiments remain HB-trajectory only,
-    /// exactly like the PAC/PXF modes above: no trajectory-steps
-    /// field or toggle on any experiment arm (the deferred
-    /// PSS-trajectory experiments are documented on the core
-    /// analysis), so this mode always runs `trajectory_steps: 0`.
+    /// anything is stored. The trajectory is selected by the shared
+    /// trajectory-steps field exactly as in the PAC/PXF modes above
+    /// (`pnoiseSteps`, last in the PNoise branch): `0` is the HB
+    /// trajectory, `n > 0` the PSS shooting trajectory.
     Pnoise {
         /// LO period in seconds (finite positive; `pnoisePeriod`).
         period: f64,
@@ -3972,6 +3987,9 @@ enum ExperimentPssMeasure {
         /// Output frequency in hertz (finite positive; `pnoiseFreq`
         /// -- the single frequency the density is read at).
         freq: f64,
+        /// PSS trajectory steps per LO period (`pnoiseSteps`; `0` =
+        /// HB trajectory, the legacy selection).
+        trajectory_steps: usize,
     },
 }
 
@@ -4104,7 +4122,7 @@ impl ExperimentPssMeasure {
     }
 
     /// The PAC `(period, harmonics, input_source, start, stop,
-    /// points)` group, or `None` under any
+    /// points, trajectory_steps)` group, or `None` under any
     /// PSS/HB/DC/tran/AC/noise mode (whose descriptor/store keys are
     /// its pair/quad/frequency). The `input_source` half is the
     /// caller-typed (trimmed) name exactly as the descriptor/store
@@ -4118,6 +4136,7 @@ impl ExperimentPssMeasure {
                 start,
                 stop,
                 points,
+                trajectory_steps,
             } => Some((
                 *period,
                 *harmonics,
@@ -4125,6 +4144,7 @@ impl ExperimentPssMeasure {
                 *start,
                 *stop,
                 *points,
+                *trajectory_steps,
             )),
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Autonomous { .. }
@@ -4139,7 +4159,7 @@ impl ExperimentPssMeasure {
     }
 
     /// The PXF `(period, harmonics, input_sources, start, stop,
-    /// points)` group, or `None` under any
+    /// points, trajectory_steps)` group, or `None` under any
     /// PSS/HB/DC/tran/AC/noise/PAC mode (whose descriptor/store keys
     /// are its pair/quad/frequency/group). The `input_sources` half
     /// is the caller-typed (trimmed) names exactly as the
@@ -4155,6 +4175,7 @@ impl ExperimentPssMeasure {
                 start,
                 stop,
                 points,
+                trajectory_steps,
             } => Some((
                 *period,
                 *harmonics,
@@ -4162,6 +4183,7 @@ impl ExperimentPssMeasure {
                 *start,
                 *stop,
                 *points,
+                *trajectory_steps,
             )),
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Autonomous { .. }
@@ -4175,16 +4197,18 @@ impl ExperimentPssMeasure {
         }
     }
 
-    /// The PNoise `(period, harmonics, freq)` group, or `None` under
-    /// any PSS/HB/DC/tran/AC/noise/PAC/PXF mode (whose
-    /// descriptor/store keys are its pair/quad/frequency/group).
+    /// The PNoise `(period, harmonics, freq, trajectory_steps)`
+    /// group, or `None` under any PSS/HB/DC/tran/AC/noise/PAC/PXF
+    /// mode (whose descriptor/store keys are its
+    /// pair/quad/frequency/group).
     fn pnoise_group(&self) -> Option<PnoiseMeasureGroup> {
         match self {
             ExperimentPssMeasure::Pnoise {
                 period,
                 harmonics,
                 freq,
-            } => Some((*period, *harmonics, *freq)),
+                trajectory_steps,
+            } => Some((*period, *harmonics, *freq, *trajectory_steps)),
             ExperimentPssMeasure::Driven { .. }
             | ExperimentPssMeasure::Autonomous { .. }
             | ExperimentPssMeasure::Hb { .. }
@@ -4261,6 +4285,7 @@ impl ExperimentPssMeasure {
                 start,
                 stop,
                 points,
+                trajectory_steps,
             } => icstudio_spice::Analysis::Pac {
                 period: *period,
                 harmonics: *harmonics,
@@ -4268,11 +4293,10 @@ impl ExperimentPssMeasure {
                 start_frequency: *start,
                 stop_frequency: *stop,
                 points: *points,
-                // Experiments remain HB-trajectory only (no PSS
-                // trajectory toggle in this slice -- see the variant
-                // docs): the shared trajectory-steps field is a
-                // Simulate-chip field, never parsed here.
-                trajectory_steps: 0,
+                // The shared trajectory-steps selection parsed for
+                // this mode (`0` = HB trajectory, the legacy run):
+                // see the variant docs.
+                trajectory_steps: *trajectory_steps,
             },
             // Each typed probe passes verbatim here; the measure
             // stage resolves every name to its bound element name
@@ -4285,6 +4309,7 @@ impl ExperimentPssMeasure {
                 start,
                 stop,
                 points,
+                trajectory_steps,
             } => icstudio_spice::Analysis::Pxf {
                 period: *period,
                 harmonics: *harmonics,
@@ -4292,8 +4317,9 @@ impl ExperimentPssMeasure {
                 start_frequency: *start,
                 stop_frequency: *stop,
                 points: *points,
-                // HB-trajectory only, exactly like the PAC arm above.
-                trajectory_steps: 0,
+                // The shared trajectory-steps selection, exactly
+                // like the PAC arm above.
+                trajectory_steps: *trajectory_steps,
             },
             // The empty output node (`""`): the core `resolve` step
             // fills it (first non-ground node). The measure stage
@@ -4305,6 +4331,7 @@ impl ExperimentPssMeasure {
                 period,
                 harmonics,
                 freq,
+                trajectory_steps,
             } => icstudio_spice::Analysis::Pnoise {
                 period: *period,
                 harmonics: *harmonics,
@@ -4312,9 +4339,9 @@ impl ExperimentPssMeasure {
                 start_frequency: *freq,
                 stop_frequency: *freq,
                 points: 1,
-                // HB-trajectory only, exactly like the PAC/PXF arms
-                // above (deferred PSS-trajectory experiments).
-                trajectory_steps: 0,
+                // The shared trajectory-steps selection, exactly
+                // like the PAC/PXF arms above.
+                trajectory_steps: *trajectory_steps,
             },
         }
     }
@@ -4894,6 +4921,7 @@ fn parse_experiment_noise_measure(noise_on: bool, freq_text: &str) -> Result<Opt
 /// source is the caller's typed name (or empty), not yet the bound
 /// element name: the measure helper resolves it per evaluation
 /// (see [`measure_op_with_overrides_persisted`]).
+#[allow(dead_code)] // legacy entry kept delegating to the trajectory variant (see docs)
 fn parse_experiment_pac_measure(
     pac_on: bool,
     period_text: &str,
@@ -4902,6 +4930,43 @@ fn parse_experiment_pac_measure(
     stop_text: &str,
     points_text: &str,
     input_text: &str,
+) -> Result<Option<PacMeasureGroup>, String> {
+    parse_experiment_pac_measure_with_trajectory(
+        pac_on,
+        period_text,
+        harmonics_text,
+        start_text,
+        stop_text,
+        points_text,
+        input_text,
+        "",
+    )
+}
+
+/// [`parse_experiment_pac_measure`] with the shared trajectory-steps
+/// field text: the steps parse LAST in the PAC branch (after the
+/// sweep and the points cap -- the Simulate PAC chip's parse
+/// position), through [`parse_simulate_trajectory_steps`] verbatim
+/// at the parsed harmonics (blank/`0` is the HB trajectory; a
+/// positive count pre-checks BOTH pure bounds by name -- the floor
+/// `4*harmonics + 1` and the `20_000` cap -- mirroring the chip
+/// parser and the landed store validator's
+/// `experiment_validate_trajectory_steps` split: cap refusal
+/// wording there, floor refusal wording here, both bounds mirrored
+/// in both places; the graded work cap and DC-crossing stay
+/// core-at-run). Toggle off parses no field at all, this one
+/// included. The legacy entry above delegates with a blank steps
+/// text, so its landed callers and tests keep the HB selection.
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pac_measure_with_trajectory(
+    pac_on: bool,
+    period_text: &str,
+    harmonics_text: &str,
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+    input_text: &str,
+    trajectory_steps_text: &str,
 ) -> Result<Option<PacMeasureGroup>, String> {
     if !pac_on {
         return Ok(None);
@@ -4916,7 +4981,18 @@ fn parse_experiment_pac_measure(
             points_text.trim()
         ));
     }
-    Ok(Some((period, harmonics, input_source, start, stop, points)))
+    // Trajectory steps parse LAST (after the points cap).
+    let trajectory_steps =
+        parse_simulate_trajectory_steps("PAC", trajectory_steps_text, harmonics)?;
+    Ok(Some((
+        period,
+        harmonics,
+        input_source,
+        start,
+        stop,
+        points,
+        trajectory_steps,
+    )))
 }
 
 /// Parses the shared Simulate PXF fields for one experiment-arm run,
@@ -4960,6 +5036,7 @@ fn parse_experiment_pac_measure(
 /// sources are the caller's typed names, not yet the bound
 /// element names: the measure helper resolves each one per
 /// evaluation (see [`measure_op_with_overrides_persisted`]).
+#[allow(dead_code)] // legacy entry kept delegating to the trajectory variant (see docs)
 fn parse_experiment_pxf_measure(
     pxf_on: bool,
     period_text: &str,
@@ -4969,6 +5046,39 @@ fn parse_experiment_pxf_measure(
     points_text: &str,
     inputs_text: &str,
 ) -> Result<Option<PxfMeasureGroup>, String> {
+    parse_experiment_pxf_measure_with_trajectory(
+        pxf_on,
+        period_text,
+        harmonics_text,
+        start_text,
+        stop_text,
+        points_text,
+        inputs_text,
+        "",
+    )
+}
+
+/// [`parse_experiment_pxf_measure`] with the shared
+/// trajectory-steps field text: the steps parse LAST in the PXF
+/// branch (after the sweep and the probe sources -- the Simulate
+/// PXF chip's parse position), through
+/// [`parse_simulate_trajectory_steps`] verbatim at the parsed
+/// harmonics (the PAC arm's bounds and wording split verbatim:
+/// both pure bounds pre-checked by name, the graded TOTAL work cap
+/// and DC-crossing core-at-run). Toggle off parses no field at
+/// all, this one included. The legacy entry above delegates with a
+/// blank steps text.
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pxf_measure_with_trajectory(
+    pxf_on: bool,
+    period_text: &str,
+    harmonics_text: &str,
+    start_text: &str,
+    stop_text: &str,
+    points_text: &str,
+    inputs_text: &str,
+    trajectory_steps_text: &str,
+) -> Result<Option<PxfMeasureGroup>, String> {
     if !pxf_on {
         return Ok(None);
     }
@@ -4976,6 +5086,9 @@ fn parse_experiment_pxf_measure(
     let harmonics = parse_simulate_hb_harmonics(harmonics_text)?;
     let (start, stop, points, input_sources) =
         parse_simulate_pxf_sweep(start_text, stop_text, points_text, inputs_text)?;
+    // Trajectory steps parse LAST (after the sweep and sources).
+    let trajectory_steps =
+        parse_simulate_trajectory_steps("PXF", trajectory_steps_text, harmonics)?;
     Ok(Some((
         period,
         harmonics,
@@ -4983,6 +5096,7 @@ fn parse_experiment_pxf_measure(
         start,
         stop,
         points,
+        trajectory_steps,
     )))
 }
 
@@ -5023,11 +5137,37 @@ fn parse_experiment_pxf_measure(
 /// temperature/supply/structural, at the PSS-choice parse site
 /// below), simulates and stores nothing, records no history line,
 /// and keeps the previous readout of that arm.
+#[allow(dead_code)] // legacy entry kept delegating to the trajectory variant (see docs)
 fn parse_experiment_pnoise_measure(
     pnoise_on: bool,
     period_text: &str,
     harmonics_text: &str,
     freq_text: &str,
+) -> Result<Option<PnoiseMeasureGroup>, String> {
+    parse_experiment_pnoise_measure_with_trajectory(
+        pnoise_on,
+        period_text,
+        harmonics_text,
+        freq_text,
+        "",
+    )
+}
+
+/// [`parse_experiment_pnoise_measure`] with the shared
+/// trajectory-steps field text: the steps parse LAST in the
+/// PNoise branch (after the freq -- the Simulate PNoise chip's
+/// parse position), through [`parse_simulate_trajectory_steps`]
+/// verbatim at the parsed harmonics (the PAC arm's bounds and
+/// wording split verbatim: both pure bounds pre-checked by name,
+/// the graded work cap and DC-crossing core-at-run). Toggle off
+/// parses no field at all, this one included. The legacy entry
+/// above delegates with a blank steps text.
+fn parse_experiment_pnoise_measure_with_trajectory(
+    pnoise_on: bool,
+    period_text: &str,
+    harmonics_text: &str,
+    freq_text: &str,
+    trajectory_steps_text: &str,
 ) -> Result<Option<PnoiseMeasureGroup>, String> {
     if !pnoise_on {
         return Ok(None);
@@ -5035,7 +5175,10 @@ fn parse_experiment_pnoise_measure(
     let period = parse_simulate_pss_period(period_text)?;
     let harmonics = parse_simulate_hb_harmonics(harmonics_text)?;
     let freq = parse_simulate_pnoise_freq(freq_text)?;
-    Ok(Some((period, harmonics, freq)))
+    // Trajectory steps parse LAST (after the freq).
+    let trajectory_steps =
+        parse_simulate_trajectory_steps("PNoise", trajectory_steps_text, harmonics)?;
+    Ok(Some((period, harmonics, freq, trajectory_steps)))
 }
 
 /// Parses one AC sweep bound field of the Simulate AC chip
@@ -6042,6 +6185,95 @@ fn parse_experiment_pss_choice_with_pnoise(
     pxf_input_sources_text: &str,
     pnoise_freq_text: &str,
 ) -> Result<Option<ExperimentPssMeasure>, String> {
+    parse_experiment_pss_choice_with_trajectory(
+        driven_on,
+        auto_on,
+        hb_on,
+        dc_on,
+        tran_on,
+        ac_on,
+        noise_on,
+        pac_on,
+        pxf_on,
+        pnoise_on,
+        period_text,
+        time_step_text,
+        hb_harmonics_text,
+        dc_source_text,
+        dc_start_text,
+        dc_stop_text,
+        dc_step_text,
+        tran_stop_text,
+        tran_step_text,
+        ac_freq_text,
+        noise_freq_text,
+        pac_start_text,
+        pac_stop_text,
+        pac_points_text,
+        pac_input_source_text,
+        pxf_input_sources_text,
+        pnoise_freq_text,
+        "",
+    )
+}
+
+/// Parses the shared Simulate fields for one experiment-arm run
+/// under ANY of the ten mutually exclusive measure toggles, with
+/// the shared trajectory-steps field (`trajectory_steps_text`,
+/// the Simulate PAC/PXF/PNoise chips' field, reused verbatim -- no
+/// new form field): the ten-mode body of
+/// [`parse_experiment_pss_choice_with_pnoise`] (which now delegates
+/// here with a blank steps text, keeping its landed callers and
+/// tests on the HB selection), extended so the steps parse LAST
+/// within the PAC, PXF, and PNoise branches respectively
+/// (`pacSteps` inside PAC, `pxfSteps` inside PXF, `pnoiseSteps`
+/// inside PNoise -- steps are WITHIN those modes, not a separate
+/// mode: the precedence chain is unchanged, autonomous > HB >
+/// driven > DC > tran > AC > noise > PAC > PXF > PNoise, and the
+/// steps text is parsed only when the branch that wins its mode
+/// toggle is on -- a higher-precedence mode winning, or every
+/// toggle off, never parses it, exactly like every other
+/// mode-field text). The steps parse is
+/// [`parse_simulate_trajectory_steps`] verbatim per branch (blank
+/// -> `0`, the HB trajectory; both pure bounds pre-checked by
+/// name at the branch's parsed harmonics, mirroring the landed
+/// store validator's `experiment_validate_trajectory_steps`:
+/// the `0..=20000` cap and the `4*H + 1` floor; the graded work
+/// cap stays core-at-run in every branch).
+/// [`parse_experiment_pss_choice_with_pxf`] /
+/// [`parse_experiment_pss_choice_with_pac`] keep delegating through
+/// the legacy ten-mode entry with a blank steps text.
+#[allow(clippy::too_many_arguments)]
+fn parse_experiment_pss_choice_with_trajectory(
+    driven_on: bool,
+    auto_on: bool,
+    hb_on: bool,
+    dc_on: bool,
+    tran_on: bool,
+    ac_on: bool,
+    noise_on: bool,
+    pac_on: bool,
+    pxf_on: bool,
+    pnoise_on: bool,
+    period_text: &str,
+    time_step_text: &str,
+    hb_harmonics_text: &str,
+    dc_source_text: &str,
+    dc_start_text: &str,
+    dc_stop_text: &str,
+    dc_step_text: &str,
+    tran_stop_text: &str,
+    tran_step_text: &str,
+    ac_freq_text: &str,
+    noise_freq_text: &str,
+    pac_start_text: &str,
+    pac_stop_text: &str,
+    pac_points_text: &str,
+    pac_input_source_text: &str,
+    pxf_input_sources_text: &str,
+    pnoise_freq_text: &str,
+    trajectory_steps_text: &str,
+) -> Result<Option<ExperimentPssMeasure>, String> {
     if let Some(measure) = parse_experiment_pss_choice_with_ac(
         driven_on,
         auto_on,
@@ -6065,7 +6297,7 @@ fn parse_experiment_pss_choice_with_pnoise(
     if let Some(freq) = parse_experiment_noise_measure(noise_on, noise_freq_text)? {
         return Ok(Some(ExperimentPssMeasure::Noise { freq }));
     }
-    if let Some(pac) = parse_experiment_pac_measure(
+    if let Some(pac) = parse_experiment_pac_measure_with_trajectory(
         pac_on,
         period_text,
         hb_harmonics_text,
@@ -6073,8 +6305,9 @@ fn parse_experiment_pss_choice_with_pnoise(
         pac_stop_text,
         pac_points_text,
         pac_input_source_text,
+        trajectory_steps_text,
     )? {
-        let (period, harmonics, input_source, start, stop, points) = pac;
+        let (period, harmonics, input_source, start, stop, points, trajectory_steps) = pac;
         return Ok(Some(ExperimentPssMeasure::Pac {
             period,
             harmonics,
@@ -6082,9 +6315,10 @@ fn parse_experiment_pss_choice_with_pnoise(
             start,
             stop,
             points,
+            trajectory_steps,
         }));
     }
-    if let Some(pxf) = parse_experiment_pxf_measure(
+    if let Some(pxf) = parse_experiment_pxf_measure_with_trajectory(
         pxf_on,
         period_text,
         hb_harmonics_text,
@@ -6092,8 +6326,9 @@ fn parse_experiment_pss_choice_with_pnoise(
         pac_stop_text,
         pac_points_text,
         pxf_input_sources_text,
+        trajectory_steps_text,
     )? {
-        let (period, harmonics, input_sources, start, stop, points) = pxf;
+        let (period, harmonics, input_sources, start, stop, points, trajectory_steps) = pxf;
         return Ok(Some(ExperimentPssMeasure::Pxf {
             period,
             harmonics,
@@ -6101,19 +6336,24 @@ fn parse_experiment_pss_choice_with_pnoise(
             start,
             stop,
             points,
+            trajectory_steps,
         }));
     }
-    Ok(parse_experiment_pnoise_measure(
+    Ok(parse_experiment_pnoise_measure_with_trajectory(
         pnoise_on,
         period_text,
         hb_harmonics_text,
         pnoise_freq_text,
+        trajectory_steps_text,
     )?
-    .map(|(period, harmonics, freq)| ExperimentPssMeasure::Pnoise {
-        period,
-        harmonics,
-        freq,
-    }))
+    .map(
+        |(period, harmonics, freq, trajectory_steps)| ExperimentPssMeasure::Pnoise {
+            period,
+            harmonics,
+            freq,
+            trajectory_steps,
+        },
+    ))
 }
 
 /// Appends the presence-keyed `"pssPeriod"`/`"pssTimeStep"` members
@@ -6400,7 +6640,7 @@ fn append_noise_to_descriptor(legacy: String, noise: Option<f64>) -> String {
 fn append_pac_to_descriptor(legacy: String, pac: Option<PacMeasureGroup>) -> String {
     match pac {
         None => legacy,
-        Some((period, harmonics, input_source, start, stop, points)) => {
+        Some((period, harmonics, input_source, start, stop, points, trajectory_steps)) => {
             // The shared builders always end with the closing brace of
             // their one compact object; append the PAC members after
             // the last member (the noiseFreq when present), before
@@ -6414,9 +6654,19 @@ fn append_pac_to_descriptor(legacy: String, pac: Option<PacMeasureGroup>) -> Str
                     experiment_json_string(&input_source)
                 )
             };
+            // The steps member rides the mode fragment LAST, after
+            // `pacPoints`, only when positive (the landed
+            // descriptor/store decision the task mirrors: absent/`0`
+            // is byte-identical to the legacy HB descriptor and its
+            // `inputHash`).
+            let steps = if trajectory_steps > 0 {
+                format!(",\"pacSteps\":{trajectory_steps}")
+            } else {
+                String::new()
+            };
             format!(
                 "{body},\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{input},\
-                 \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}}}",
+                 \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{steps}}}",
                 experiment_history_number(period),
                 experiment_history_number(start),
                 experiment_history_number(stop)
@@ -6454,7 +6704,7 @@ fn append_pac_to_descriptor(legacy: String, pac: Option<PacMeasureGroup>) -> Str
 fn append_pxf_to_descriptor(legacy: String, pxf: Option<PxfMeasureGroup>) -> String {
     match pxf {
         None => legacy,
-        Some((period, harmonics, input_sources, start, stop, points)) => {
+        Some((period, harmonics, input_sources, start, stop, points, trajectory_steps)) => {
             // The shared builders always end with the closing brace of
             // their one compact object; append the PXF members after
             // the last member (the pac group when present), before
@@ -6465,10 +6715,18 @@ fn append_pxf_to_descriptor(legacy: String, pxf: Option<PxfMeasureGroup>) -> Str
                 .map(|source| experiment_json_string(source))
                 .collect::<Vec<_>>()
                 .join(",");
+            // The steps member rides the mode fragment LAST, after
+            // `pxfPoints`, only when positive (the PAC arm's rule
+            // verbatim: absent/`0` is byte-identical legacy).
+            let steps = if trajectory_steps > 0 {
+                format!(",\"pxfSteps\":{trajectory_steps}")
+            } else {
+                String::new()
+            };
             format!(
                 "{body},\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                  \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                 \"pxfStopFrequency\":{},\"pxfPoints\":{points}}}",
+                 \"pxfStopFrequency\":{},\"pxfPoints\":{points}{steps}}}",
                 experiment_history_number(period),
                 experiment_history_number(start),
                 experiment_history_number(stop)
@@ -6501,15 +6759,23 @@ fn append_pxf_to_descriptor(legacy: String, pxf: Option<PxfMeasureGroup>) -> Str
 fn append_pnoise_to_descriptor(legacy: String, pnoise: Option<PnoiseMeasureGroup>) -> String {
     match pnoise {
         None => legacy,
-        Some((period, harmonics, freq)) => {
+        Some((period, harmonics, freq, trajectory_steps)) => {
             // The shared builders always end with the closing brace of
             // their one compact object; append the PNoise members after
             // the last member (the pxf group when present), before
             // that brace.
             let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+            // The steps member rides the mode fragment LAST, after
+            // `pnoiseFreq`, only when positive (the PAC arm's rule
+            // verbatim: absent/`0` is byte-identical legacy).
+            let steps = if trajectory_steps > 0 {
+                format!(",\"pnoiseSteps\":{trajectory_steps}")
+            } else {
+                String::new()
+            };
             format!(
                 "{body},\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                 \"pnoiseFreq\":{}}}",
+                 \"pnoiseFreq\":{}{steps}}}",
                 experiment_history_number(period),
                 experiment_history_number(freq)
             )
@@ -10322,6 +10588,7 @@ fn measure_op_with_overrides_persisted(
             start,
             stop,
             points,
+            trajectory_steps,
         }) => {
             // The caller-typed input source (a schematic instance
             // name, or the bound name directly) resolves to the bound
@@ -10346,10 +10613,10 @@ fn measure_op_with_overrides_persisted(
                 start_frequency: *start,
                 stop_frequency: *stop,
                 points: *points,
-                // Experiments remain HB-trajectory only (the shared
-                // trajectory-steps field is never parsed on this
-                // path -- see `ExperimentPssMeasure::analysis`).
-                trajectory_steps: 0,
+                // The shared trajectory-steps selection parsed for
+                // this mode (`0` = HB trajectory, the legacy run --
+                // see `ExperimentPssMeasure::analysis`).
+                trajectory_steps: *trajectory_steps,
             }
         }
         Some(ExperimentPssMeasure::Pxf {
@@ -10359,6 +10626,7 @@ fn measure_op_with_overrides_persisted(
             start,
             stop,
             points,
+            trajectory_steps,
         }) => {
             // Each caller-typed input source (a schematic instance
             // name, or the bound name directly) resolves to the
@@ -10388,14 +10656,16 @@ fn measure_op_with_overrides_persisted(
                 start_frequency: *start,
                 stop_frequency: *stop,
                 points: *points,
-                // HB-trajectory only, exactly like the PAC arm above.
-                trajectory_steps: 0,
+                // The shared trajectory-steps selection, exactly
+                // like the PAC arm above.
+                trajectory_steps: *trajectory_steps,
             }
         }
         Some(ExperimentPssMeasure::Pnoise {
             period,
             harmonics,
             freq,
+            trajectory_steps,
         }) => {
             // The measure node becomes the run's output node (the
             // only node with a defined density -- the core computes
@@ -10411,9 +10681,9 @@ fn measure_op_with_overrides_persisted(
                 start_frequency: *freq,
                 stop_frequency: *freq,
                 points: 1,
-                // HB-trajectory only, exactly like the PAC/PXF arms
-                // above (deferred PSS-trajectory experiments).
-                trajectory_steps: 0,
+                // The shared trajectory-steps selection, exactly
+                // like the PAC/PXF arms above.
+                trajectory_steps: *trajectory_steps,
             }
         }
         Some(mode) => mode.analysis(),
@@ -14029,22 +14299,23 @@ struct SchematicForm {
     /// Run-only shared PAC/PXF/PNoise trajectory steps
     /// (`inspector-simulate-trajectory-steps-input`, label
     /// "trajectory steps"): ONE field shared by the Simulate `Pac`,
-    /// `Pxf`, and `Pnoise` chips (the shared AC sweep fields'
-    /// precedent -- rendered on its own micro-row under any of those
-    /// chips, see `trajectory_fields_row`), parsed by the Simulate
-    /// button only under those chips, LAST in each chip's parse order (after
-    /// the sweep and the input source(s), see
-    /// [`parse_simulate_trajectory_steps`]). Blank or `0` selects
-    /// the HB trajectory (the historical default, byte-identical
-    /// legacy runs); `n > 0` selects the PSS shooting trajectory
-    /// with `n` steps per period. Unlike the PAC/PXF source fields
-    /// above it is SIMULATE-CHIP ONLY: it does not render under the
-    /// experiment PAC/PXF measure toggles and no experiment arm
-    /// ever parses it -- experiments remain HB-trajectory only in
-    /// this slice (no trajectory toggle), so every experiment
-    /// PAC/PXF measure runs `trajectory_steps: 0`. Prefilled blank:
-    /// never applied to the schematic, never stored in a
-    /// saved-experiment spec.
+    /// `Pxf`, and `Pnoise` chips and the experiment PAC/PXF/PNoise
+    /// measure toggles (the shared AC sweep fields'
+    /// chip||toggle precedent -- rendered on its own micro-row
+    /// under any of those chips or toggles, see
+    /// `trajectory_fields_row`), parsed by the Simulate button
+    /// under those chips and by every experiment runner/save
+    /// builder under the corresponding toggle, LAST in each
+    /// branch's parse order (after the sweep and the input
+    /// source(s), see [`parse_simulate_trajectory_steps`]). Blank
+    /// or `0` selects the HB trajectory (the historical default,
+    /// byte-identical legacy runs); `n > 0` selects the PSS
+    /// shooting trajectory with `n` steps per period. On the
+    /// experiment surface the parsed count rides the mode's
+    /// `pacSteps`/`pxfSteps`/`pnoiseSteps` keys (stored only from
+    /// a non-blank field text -- see
+    /// [`ExperimentSaveTexts::simulate_trajectory_steps`]).
+    /// Prefilled blank: never applied to the schematic.
     simulate_trajectory_steps: Entity<InputState>,
     /// Run-only PNoise output node
     /// (`inspector-simulate-pnoise-output-node-input`): rendered
@@ -25120,6 +25391,7 @@ impl Workbench {
             pac_input_source_text,
             pxf_input_sources_text,
             pnoise_freq_text,
+            trajectory_steps_text,
             pnoise_measure,
             persist,
             model_package,
@@ -25167,6 +25439,7 @@ impl Workbench {
                 form.simulate_pac_input_source.read(cx).value().to_string(),
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 form.simulate_pnoise_freq.read(cx).value().to_string(),
+                form.simulate_trajectory_steps.read(cx).value().to_string(),
                 form.experiment_pnoise_measure,
                 canvas.simulation_corners_persist,
                 canvas.simulation_controls.model_package,
@@ -25284,7 +25557,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pnoise(
+        let pss = match parse_experiment_pss_choice_with_trajectory(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -25312,6 +25585,7 @@ impl Workbench {
             &pac_input_source_text,
             &pxf_input_sources_text,
             &pnoise_freq_text,
+            &trajectory_steps_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -25638,6 +25912,7 @@ impl Workbench {
             pac_input_source_text,
             pxf_input_sources_text,
             pnoise_freq_text,
+            trajectory_steps_text,
             pnoise_measure,
             persist,
             model_package,
@@ -25688,6 +25963,7 @@ impl Workbench {
                 form.simulate_pac_input_source.read(cx).value().to_string(),
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 form.simulate_pnoise_freq.read(cx).value().to_string(),
+                form.simulate_trajectory_steps.read(cx).value().to_string(),
                 form.experiment_pnoise_measure,
                 canvas.simulation_monte_carlo_persist,
                 canvas.simulation_controls.model_package,
@@ -25840,7 +26116,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pnoise(
+        let pss = match parse_experiment_pss_choice_with_trajectory(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -25868,6 +26144,7 @@ impl Workbench {
             &pac_input_source_text,
             &pxf_input_sources_text,
             &pnoise_freq_text,
+            &trajectory_steps_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -26202,6 +26479,7 @@ impl Workbench {
             pac_input_source_text,
             pxf_input_sources_text,
             pnoise_freq_text,
+            trajectory_steps_text,
             pnoise_measure,
             persist,
             model_package,
@@ -26254,6 +26532,7 @@ impl Workbench {
                 form.simulate_pac_input_source.read(cx).value().to_string(),
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 form.simulate_pnoise_freq.read(cx).value().to_string(),
+                form.simulate_trajectory_steps.read(cx).value().to_string(),
                 form.experiment_pnoise_measure,
                 canvas.simulation_yield_persist,
                 canvas.simulation_controls.model_package,
@@ -26385,7 +26664,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pnoise(
+        let pss = match parse_experiment_pss_choice_with_trajectory(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -26413,6 +26692,7 @@ impl Workbench {
             &pac_input_source_text,
             &pxf_input_sources_text,
             &pnoise_freq_text,
+            &trajectory_steps_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -26751,6 +27031,7 @@ impl Workbench {
             pac_input_source_text,
             pxf_input_sources_text,
             pnoise_freq_text,
+            trajectory_steps_text,
             pnoise_measure,
             persist,
             model_package,
@@ -26802,6 +27083,7 @@ impl Workbench {
                 form.simulate_pac_input_source.read(cx).value().to_string(),
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 form.simulate_pnoise_freq.read(cx).value().to_string(),
+                form.simulate_trajectory_steps.read(cx).value().to_string(),
                 form.experiment_pnoise_measure,
                 canvas.simulation_optimize_persist,
                 canvas.simulation_controls.model_package,
@@ -26942,7 +27224,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pnoise(
+        let pss = match parse_experiment_pss_choice_with_trajectory(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -26970,6 +27252,7 @@ impl Workbench {
             &pac_input_source_text,
             &pxf_input_sources_text,
             &pnoise_freq_text,
+            &trajectory_steps_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -27301,6 +27584,7 @@ impl Workbench {
             pac_input_source_text,
             pxf_input_sources_text,
             pnoise_freq_text,
+            trajectory_steps_text,
             pnoise_measure,
             persist,
             model_package,
@@ -27350,6 +27634,7 @@ impl Workbench {
                 form.simulate_pac_input_source.read(cx).value().to_string(),
                 form.simulate_pxf_input_sources.read(cx).value().to_string(),
                 form.simulate_pnoise_freq.read(cx).value().to_string(),
+                form.simulate_trajectory_steps.read(cx).value().to_string(),
                 form.experiment_pnoise_measure,
                 canvas.simulation_sensitivity_persist,
                 canvas.simulation_controls.model_package,
@@ -27496,7 +27781,7 @@ impl Workbench {
         // toggle on with a blank or invalid shared field is the
         // shared parser's named error in the same slot, keeping the
         // previous readout and recording no history line.
-        let pss = match parse_experiment_pss_choice_with_pnoise(
+        let pss = match parse_experiment_pss_choice_with_trajectory(
             pss_measure,
             pss_auto_measure,
             hb_measure,
@@ -27524,6 +27809,7 @@ impl Workbench {
             &pac_input_source_text,
             &pxf_input_sources_text,
             &pnoise_freq_text,
+            &trajectory_steps_text,
         ) {
             Ok(pss) => pss,
             Err(error) => {
@@ -28418,6 +28704,10 @@ impl Workbench {
         );
         let simulate_pnoise_freq =
             experiment_load_text(pending_fields, SimulationPanelField::SimulatePnoiseFreq);
+        let simulate_trajectory_steps = experiment_load_text(
+            pending_fields,
+            SimulationPanelField::SimulateTrajectorySteps,
+        );
         // The queued load's PSS measure restoration (see
         // `LoadedExperimentProvenance::pss_measure`): `Some(true)`
         // when the spec carried the paired keys, `None` when it did
@@ -28762,11 +29052,18 @@ impl Workbench {
             }),
             // The shared trajectory-steps field likewise starts
             // blank: blank passes `0`, the HB trajectory selection
-            // (the legacy behaviour; see the form-field docs). No
-            // queued saved-experiment load ever seeds it --
-            // experiments are HB-trajectory only, so the field is
-            // Simulate-chip form state alone.
-            simulate_trajectory_steps: cx.new(|cx| InputState::new(window, cx)),
+            // (the legacy behaviour; see the form-field docs). A
+            // queued saved-experiment load naming a mode's steps
+            // key (`pacSteps`/`pxfSteps`/`pnoiseSteps`) seeds it
+            // with the exact stored text (and turns that mode's
+            // toggle on, below), exactly as the immediate
+            // `apply_experiment_panel_load` path fills it with
+            // `set_value` on an existing form; an absent steps key
+            // leaves the blank untouched.
+            simulate_trajectory_steps: cx.new(|cx| match simulate_trajectory_steps {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             // The PNoise output-node field likewise starts blank:
             // its blank semantics are the landed core `resolve`
             // contract (see the form-field docs). No queued
@@ -37256,6 +37553,7 @@ impl Workbench {
                 .to_string(),
             experiment_pxf_measure: form.experiment_pxf_measure,
             simulate_pnoise_freq: form.simulate_pnoise_freq.read(cx).value().to_string(),
+            simulate_trajectory_steps: form.simulate_trajectory_steps.read(cx).value().to_string(),
             experiment_pnoise_measure: form.experiment_pnoise_measure,
             simulate_model_package: canvas.simulation_controls.model_package,
             simulate_structural_package: canvas.simulation_controls.structural_package,
@@ -41704,6 +42002,14 @@ enum SimulationPanelField {
     /// sets the PNoise group; every kind -- the period/harmonics
     /// halves ride `SimulatePssPeriod`/`SimulateHbHarmonics`).
     SimulatePnoiseFreq,
+    /// Shared trajectory-steps field (loaded only when the spec
+    /// sets a positive-or-zero `pacSteps`/`pxfSteps`/`pnoiseSteps`
+    /// key within its mode group; every kind -- the shared
+    /// Simulate-chip field's provenance, exactly like the shared
+    /// period/harmonics fields; an absent steps key leaves the
+    /// field untouched, so legacy saved specs keep whatever text
+    /// the field already held).
+    SimulateTrajectorySteps,
     /// Shared structural registry directory (loaded only when the
     /// spec sets the `devicePackage`+`pdkRegistry` pair; every
     /// kind).
@@ -41762,6 +42068,7 @@ impl SimulationPanelField {
                 form.simulate_pxf_input_sources.clone()
             }
             SimulationPanelField::SimulatePnoiseFreq => form.simulate_pnoise_freq.clone(),
+            SimulationPanelField::SimulateTrajectorySteps => form.simulate_trajectory_steps.clone(),
             SimulationPanelField::StructuralRegistry => form.structural_registry.clone(),
             SimulationPanelField::StructuralPack => form.structural_pack.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
@@ -42106,6 +42413,53 @@ fn experiment_push_structural_load(
 /// period text rides the shared `SimulatePssPeriod` field push
 /// verbatim; the harmonics text is pushed to `SimulateHbHarmonics`
 /// as the canonical integer (the seed/samples integer-load rule).
+/// Validates one optional per-mode trajectory-steps value on the
+/// defensive load path, mirroring the landed project store
+/// validator's `experiment_validate_trajectory_steps` exactly
+/// (bare reason; the caller wraps it in [`experiment_load_error`]):
+/// an unsigned integer through [`experiment_integer_value`]
+/// (`'<label>' must be an unsigned 64-bit integer`), an integral
+/// value over the cap refused as `'<label>' must be between 0 and
+/// 20000, found '<text>'` (checked FIRST), and a positive count
+/// below the floor refused as `'<label>' must be 0 or at least
+/// <minimum> (4*<harmonics label> + 1), found '<text>'`. Returns
+/// the canonical count (`0` included -- an explicit stored `0`
+/// rides the field as `"0"`, the explicit-zero round-trip).
+/// Callers invoke it LAST within their mode group (after that
+/// mode's progression/DC-crossing checks), exactly as the
+/// validator does, and only after the mode harmonics passed
+/// `1..=10`.
+fn experiment_load_trajectory_steps(
+    steps: &JsonValue,
+    label: &str,
+    harmonics_label: &str,
+    harmonics: u64,
+) -> Result<u64, String> {
+    let steps_value = experiment_integer_value(steps, label)?;
+    // `experiment_integer_value` already proved the value is a
+    // JSON number, so its stored text is available for the named
+    // range/floor refusals (the harmonics/points precedent).
+    let found = match steps {
+        JsonValue::Number(raw) => raw.as_str(),
+        _ => return Err(format!("'{label}' must be an unsigned 64-bit integer")),
+    };
+    if steps_value > 20_000 {
+        return Err(format!(
+            "'{label}' must be between 0 and 20000, found '{found}'"
+        ));
+    }
+    if steps_value > 0 {
+        let minimum = 4 * harmonics + 1;
+        if steps_value < minimum {
+            return Err(format!(
+                "'{label}' must be 0 or at least {minimum} \
+                 (4*{harmonics_label} + 1), found '{found}'"
+            ));
+        }
+    }
+    Ok(steps_value)
+}
+
 fn experiment_push_pss_load(
     stored: &StoredExperiment,
     load: &mut Vec<(SimulationPanelField, String)>,
@@ -42611,6 +42965,7 @@ fn experiment_push_pss_load(
         "pacStopFrequency",
         "pacPoints",
         "pacInputSource",
+        "pacSteps",
     ];
     let pac_present = pac_keys.iter().any(|key| stored.spec.get(key).is_some());
     if pac_present {
@@ -42752,6 +43107,18 @@ fn experiment_push_pss_load(
                 ),
             ));
         }
+        // The optional `pacSteps` key, LAST within the PAC group
+        // (after the progression bound -- the landed validator's
+        // `experiment_validate_optional_pac_keys` order): the
+        // unsigned-integer/cap/floor refusals of
+        // [`experiment_load_trajectory_steps`], wrapped here.
+        let pac_steps_value = match stored.spec.get("pacSteps") {
+            Some(raw) => Some(
+                experiment_load_trajectory_steps(raw, "pacSteps", "pacHarmonics", harmonics_value)
+                    .map_err(|reason| experiment_load_error(stored, reason))?,
+            ),
+            None => None,
+        };
         load.push((
             SimulationPanelField::SimulatePssPeriod,
             period_text.to_string(),
@@ -42772,6 +43139,16 @@ fn experiment_push_pss_load(
             SimulationPanelField::SimulateAcPoints,
             points_value.to_string(),
         ));
+        // The steps text rides the shared trajectory-steps field
+        // (canonical integer -- even an explicit stored `0`, whose
+        // round-trip the save side preserves verbatim); an absent
+        // key pushes nothing, leaving the field untouched.
+        if let Some(steps_value) = pac_steps_value {
+            load.push((
+                SimulationPanelField::SimulateTrajectorySteps,
+                steps_value.to_string(),
+            ));
+        }
     }
     // The PXF group, checked after the PAC group exactly as the
     // store validator calls `experiment_validate_optional_pxf_keys`
@@ -42814,7 +43191,11 @@ fn experiment_push_pss_load(
         "pxfStopFrequency",
         "pxfPoints",
     ];
-    let pxf_present = pxf_keys.iter().any(|key| stored.spec.get(key).is_some());
+    // `pxfSteps` counts as PXF presence exactly like a required
+    // key (the landed validator's keys list); it joins no required
+    // group below.
+    let pxf_present = pxf_keys.iter().any(|key| stored.spec.get(key).is_some())
+        || stored.spec.get("pxfSteps").is_some();
     if pxf_present {
         if driven_present {
             return Err(experiment_pxf_both_pairs_error(stored, "driven"));
@@ -42844,6 +43225,7 @@ fn experiment_push_pss_load(
             "pacStopFrequency",
             "pacPoints",
             "pacInputSource",
+            "pacSteps",
         ]
         .iter()
         .any(|key| stored.spec.get(key).is_some())
@@ -42854,6 +43236,7 @@ fn experiment_push_pss_load(
             let first_present = pxf_keys
                 .iter()
                 .copied()
+                .chain(std::iter::once("pxfSteps"))
                 .find(|key| stored.spec.get(key).is_some())
                 .expect("some PXF key present");
             let first_missing = pxf_keys
@@ -43042,6 +43425,17 @@ fn experiment_push_pss_load(
                 }
             }
         }
+        // The optional `pxfSteps` key, LAST within the PXF group
+        // (after the DC-crossing rejection -- the landed
+        // validator's `experiment_validate_optional_pxf_keys`
+        // order).
+        let pxf_steps_value = match stored.spec.get("pxfSteps") {
+            Some(raw) => Some(
+                experiment_load_trajectory_steps(raw, "pxfSteps", "pxfHarmonics", harmonics_value)
+                    .map_err(|reason| experiment_load_error(stored, reason))?,
+            ),
+            None => None,
+        };
         load.push((
             SimulationPanelField::SimulatePssPeriod,
             period_text.to_string(),
@@ -43063,6 +43457,12 @@ fn experiment_push_pss_load(
             SimulationPanelField::SimulateAcPoints,
             points_value.to_string(),
         ));
+        if let Some(steps_value) = pxf_steps_value {
+            load.push((
+                SimulationPanelField::SimulateTrajectorySteps,
+                steps_value.to_string(),
+            ));
+        }
     }
     // The PNoise group, checked after the PXF group exactly as the
     // store validator calls `experiment_validate_optional_pnoise_keys`
@@ -43093,7 +43493,11 @@ fn experiment_push_pss_load(
     // canonical integer like the HB pair's; the run-time PNoise
     // parsers trim and re-validate).
     let pnoise_keys = ["pnoisePeriod", "pnoiseHarmonics", "pnoiseFreq"];
-    let pnoise_present = pnoise_keys.iter().any(|key| stored.spec.get(key).is_some());
+    // `pnoiseSteps` counts as PNoise presence exactly like a
+    // required key (the landed validator's keys list); it joins no
+    // required group below.
+    let pnoise_present = pnoise_keys.iter().any(|key| stored.spec.get(key).is_some())
+        || stored.spec.get("pnoiseSteps").is_some();
     if pnoise_present {
         if driven_present {
             return Err(experiment_pnoise_both_pairs_error(stored, "driven"));
@@ -43123,6 +43527,7 @@ fn experiment_push_pss_load(
             "pacStopFrequency",
             "pacPoints",
             "pacInputSource",
+            "pacSteps",
         ]
         .iter()
         .any(|key| stored.spec.get(key).is_some())
@@ -43136,6 +43541,7 @@ fn experiment_push_pss_load(
             "pxfStartFrequency",
             "pxfStopFrequency",
             "pxfPoints",
+            "pxfSteps",
         ]
         .iter()
         .any(|key| stored.spec.get(key).is_some())
@@ -43146,6 +43552,7 @@ fn experiment_push_pss_load(
             let first_present = pnoise_keys
                 .iter()
                 .copied()
+                .chain(std::iter::once("pnoiseSteps"))
                 .find(|key| stored.spec.get(key).is_some())
                 .expect("some PNoise key present");
             let first_missing = pnoise_keys
@@ -43239,6 +43646,21 @@ fn experiment_push_pss_load(
                 ));
             }
         }
+        // The optional `pnoiseSteps` key, LAST within the PNoise
+        // group (after the DC-crossing rejection -- the PXF arm's
+        // landed order verbatim).
+        let pnoise_steps_value = match stored.spec.get("pnoiseSteps") {
+            Some(raw) => Some(
+                experiment_load_trajectory_steps(
+                    raw,
+                    "pnoiseSteps",
+                    "pnoiseHarmonics",
+                    harmonics_value,
+                )
+                .map_err(|reason| experiment_load_error(stored, reason))?,
+            ),
+            None => None,
+        };
         load.push((
             SimulationPanelField::SimulatePssPeriod,
             period_text.to_string(),
@@ -43251,6 +43673,12 @@ fn experiment_push_pss_load(
             SimulationPanelField::SimulatePnoiseFreq,
             freq_text.to_string(),
         ));
+        if let Some(steps_value) = pnoise_steps_value {
+            load.push((
+                SimulationPanelField::SimulateTrajectorySteps,
+                steps_value.to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -43458,33 +43886,40 @@ fn experiment_noise_both_pairs_error(stored: &StoredExperiment, mode: &str) -> S
 /// the defensive readers name it identically (through the store,
 /// `open` may refuse first).
 fn experiment_pac_both_pairs_error(stored: &StoredExperiment, mode: &str) -> String {
-    const PAC_KEYS: &str = "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
-                             pacPoints/pacInputSource";
+    // The landed validator's spelling rule: the legacy key list,
+    // gaining `/pacSteps` only when the spec carries that key.
+    let pac_keys = if stored.spec.get("pacSteps").is_some() {
+        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+         pacPoints/pacInputSource/pacSteps"
+    } else {
+        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+         pacPoints/pacInputSource"
+    };
     let (lead, pairs) = match mode {
         "autonomous" => (
             "'pssAutoPeriod'/'pacPeriod'",
-            format!("pssAutoPeriod/pssAutoTimeStep and {PAC_KEYS}"),
+            format!("pssAutoPeriod/pssAutoTimeStep and {pac_keys}"),
         ),
         "hb" => (
             "'hbPeriod'/'pacPeriod'",
-            format!("hbPeriod/hbHarmonics and {PAC_KEYS}"),
+            format!("hbPeriod/hbHarmonics and {pac_keys}"),
         ),
         "dc" => (
             "'dcSource'/'pacPeriod'",
-            format!("dcSource/dcStart/dcStop/dcStep and {PAC_KEYS}"),
+            format!("dcSource/dcStart/dcStop/dcStep and {pac_keys}"),
         ),
         "tran" => (
             "'tranStop'/'pacPeriod'",
-            format!("tranStop/tranStep and {PAC_KEYS}"),
+            format!("tranStop/tranStep and {pac_keys}"),
         ),
-        "ac" => ("'acFreq'/'pacPeriod'", format!("acFreq and {PAC_KEYS}")),
+        "ac" => ("'acFreq'/'pacPeriod'", format!("acFreq and {pac_keys}")),
         "noise" => (
             "'noiseFreq'/'pacPeriod'",
-            format!("noiseFreq and {PAC_KEYS}"),
+            format!("noiseFreq and {pac_keys}"),
         ),
         _ => (
             "'pssPeriod'/'pacPeriod'",
-            format!("pssPeriod/pssTimeStep and {PAC_KEYS}"),
+            format!("pssPeriod/pssTimeStep and {pac_keys}"),
         ),
     };
     experiment_load_error(
@@ -43510,40 +43945,52 @@ fn experiment_pac_both_pairs_error(stored: &StoredExperiment, mode: &str) -> Str
 /// the defensive readers name it identically (through the store,
 /// `open` may refuse first).
 fn experiment_pxf_both_pairs_error(stored: &StoredExperiment, mode: &str) -> String {
-    const PXF_KEYS: &str = "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
-                             pxfStopFrequency/pxfPoints";
+    // The landed validator's spelling rule for both groups: the
+    // legacy lists, each gaining its `/…Steps` suffix only when
+    // the spec carries that steps key.
+    let pxf_keys = if stored.spec.get("pxfSteps").is_some() {
+        "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+         pxfStopFrequency/pxfPoints/pxfSteps"
+    } else {
+        "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+         pxfStopFrequency/pxfPoints"
+    };
+    let pac_keys = if stored.spec.get("pacSteps").is_some() {
+        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+         pacPoints/pacInputSource/pacSteps"
+    } else {
+        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+         pacPoints/pacInputSource"
+    };
     let (lead, pairs) = match mode {
         "autonomous" => (
             "'pssAutoPeriod'/'pxfPeriod'",
-            format!("pssAutoPeriod/pssAutoTimeStep and {PXF_KEYS}"),
+            format!("pssAutoPeriod/pssAutoTimeStep and {pxf_keys}"),
         ),
         "hb" => (
             "'hbPeriod'/'pxfPeriod'",
-            format!("hbPeriod/hbHarmonics and {PXF_KEYS}"),
+            format!("hbPeriod/hbHarmonics and {pxf_keys}"),
         ),
         "dc" => (
             "'dcSource'/'pxfPeriod'",
-            format!("dcSource/dcStart/dcStop/dcStep and {PXF_KEYS}"),
+            format!("dcSource/dcStart/dcStop/dcStep and {pxf_keys}"),
         ),
         "tran" => (
             "'tranStop'/'pxfPeriod'",
-            format!("tranStop/tranStep and {PXF_KEYS}"),
+            format!("tranStop/tranStep and {pxf_keys}"),
         ),
-        "ac" => ("'acFreq'/'pxfPeriod'", format!("acFreq and {PXF_KEYS}")),
+        "ac" => ("'acFreq'/'pxfPeriod'", format!("acFreq and {pxf_keys}")),
         "noise" => (
             "'noiseFreq'/'pxfPeriod'",
-            format!("noiseFreq and {PXF_KEYS}"),
+            format!("noiseFreq and {pxf_keys}"),
         ),
         "pac" => (
             "'pacPeriod'/'pxfPeriod'",
-            format!(
-                "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
-                 pacPoints/pacInputSource and {PXF_KEYS}"
-            ),
+            format!("{pac_keys} and {pxf_keys}"),
         ),
         _ => (
             "'pssPeriod'/'pxfPeriod'",
-            format!("pssPeriod/pssTimeStep and {PXF_KEYS}"),
+            format!("pssPeriod/pssTimeStep and {pxf_keys}"),
         ),
     };
     experiment_load_error(
@@ -43569,49 +44016,64 @@ fn experiment_pxf_both_pairs_error(stored: &StoredExperiment, mode: &str) -> Str
 /// the defensive readers name it identically (through the store,
 /// `open` may refuse first).
 fn experiment_pnoise_both_pairs_error(stored: &StoredExperiment, mode: &str) -> String {
-    const PNOISE_KEYS: &str = "pnoisePeriod/pnoiseHarmonics/pnoiseFreq";
+    // The landed validator's spelling rule for all three groups:
+    // the legacy lists, each gaining its `/…Steps` suffix only
+    // when the spec carries that steps key.
+    let pnoise_keys = if stored.spec.get("pnoiseSteps").is_some() {
+        "pnoisePeriod/pnoiseHarmonics/pnoiseFreq/pnoiseSteps"
+    } else {
+        "pnoisePeriod/pnoiseHarmonics/pnoiseFreq"
+    };
+    let pac_keys = if stored.spec.get("pacSteps").is_some() {
+        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+         pacPoints/pacInputSource/pacSteps"
+    } else {
+        "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
+         pacPoints/pacInputSource"
+    };
+    let pxf_keys = if stored.spec.get("pxfSteps").is_some() {
+        "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+         pxfStopFrequency/pxfPoints/pxfSteps"
+    } else {
+        "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
+         pxfStopFrequency/pxfPoints"
+    };
     let (lead, pairs) = match mode {
         "autonomous" => (
             "'pssAutoPeriod'/'pnoisePeriod'",
-            format!("pssAutoPeriod/pssAutoTimeStep and {PNOISE_KEYS}"),
+            format!("pssAutoPeriod/pssAutoTimeStep and {pnoise_keys}"),
         ),
         "hb" => (
             "'hbPeriod'/'pnoisePeriod'",
-            format!("hbPeriod/hbHarmonics and {PNOISE_KEYS}"),
+            format!("hbPeriod/hbHarmonics and {pnoise_keys}"),
         ),
         "dc" => (
             "'dcSource'/'pnoisePeriod'",
-            format!("dcSource/dcStart/dcStop/dcStep and {PNOISE_KEYS}"),
+            format!("dcSource/dcStart/dcStop/dcStep and {pnoise_keys}"),
         ),
         "tran" => (
             "'tranStop'/'pnoisePeriod'",
-            format!("tranStop/tranStep and {PNOISE_KEYS}"),
+            format!("tranStop/tranStep and {pnoise_keys}"),
         ),
         "ac" => (
             "'acFreq'/'pnoisePeriod'",
-            format!("acFreq and {PNOISE_KEYS}"),
+            format!("acFreq and {pnoise_keys}"),
         ),
         "noise" => (
             "'noiseFreq'/'pnoisePeriod'",
-            format!("noiseFreq and {PNOISE_KEYS}"),
+            format!("noiseFreq and {pnoise_keys}"),
         ),
         "pac" => (
             "'pacPeriod'/'pnoisePeriod'",
-            format!(
-                "pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/\
-                 pacPoints/pacInputSource and {PNOISE_KEYS}"
-            ),
+            format!("{pac_keys} and {pnoise_keys}"),
         ),
         "pxf" => (
             "'pxfPeriod'/'pnoisePeriod'",
-            format!(
-                "pxfPeriod/pxfHarmonics/pxfInputSources/pxfStartFrequency/\
-                 pxfStopFrequency/pxfPoints and {PNOISE_KEYS}"
-            ),
+            format!("{pxf_keys} and {pnoise_keys}"),
         ),
         _ => (
             "'pssPeriod'/'pnoisePeriod'",
-            format!("pssPeriod/pssTimeStep and {PNOISE_KEYS}"),
+            format!("pssPeriod/pssTimeStep and {pnoise_keys}"),
         ),
     };
     experiment_load_error(
@@ -43799,6 +44261,17 @@ struct ExperimentSaveTexts {
     /// PNoise chip's sweep/output fields are never read here);
     /// toggle off never parses it.
     simulate_pnoise_freq: String,
+    /// Shared trajectory-steps field text (the Simulate
+    /// PAC/PXF/PNoise chips' field, reused verbatim by the
+    /// experiment PAC/PXF/PNoise modes): stored as
+    /// `"pacSteps"`/`"pxfSteps"`/`"pnoiseSteps"` only under the
+    /// respective mode toggle and only when this text is non-blank
+    /// (blank = absent key = HB trajectory; an explicit `"0"`
+    /// stores `0` verbatim); parsed last within the mode branch by
+    /// [`parse_experiment_pss_choice_with_trajectory`] at save
+    /// time. Toggle off (or a higher-precedence mode winning)
+    /// never parses it here.
+    simulate_trajectory_steps: String,
     /// PNoise measure toggle state at save time (the form's
     /// `experiment_pnoise_measure`, set by the "PNoise measure"
     /// chip): a save of any kind stores the PNoise group
@@ -44148,7 +44621,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
     // (the harmonics field included) and store no keys, even over
     // garbage field texts.
     let pss_choice = || -> Result<Option<ExperimentPssMeasure>, String> {
-        parse_experiment_pss_choice_with_pnoise(
+        parse_experiment_pss_choice_with_trajectory(
             texts.experiment_pss_measure,
             texts.experiment_pss_auto_measure,
             texts.experiment_hb_measure,
@@ -44176,6 +44649,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             &texts.simulate_pac_input_source,
             &texts.simulate_pxf_input_sources,
             &texts.simulate_pnoise_freq,
+            &texts.simulate_trajectory_steps,
         )
     };
     let text = match kind {
@@ -44302,6 +44776,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     start,
                     stop,
                     points,
+                    trajectory_steps,
                 }) => {
                     // `pacInputSource` only when typed non-empty
                     // (the blank-field/core-default decision; see
@@ -44314,9 +44789,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                             experiment_json_string(&input_source)
                         )
                     };
+                    // `pacSteps` only when the shared steps field
+                    // text is non-blank at save time (blank = absent
+                    // key = HB; explicit `0` stores `0` verbatim --
+                    // the landed validator accepts both).
+                    let pac_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pacSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
-                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -44329,16 +44813,24 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     start,
                     stop,
                     points,
+                    trajectory_steps,
                 }) => {
                     let sources = input_sources
                         .iter()
                         .map(|source| experiment_json_string(source))
                         .collect::<Vec<_>>()
                         .join(",");
+                    // `pxfSteps` only when the shared steps field
+                    // text is non-blank (the PAC arm's rule verbatim).
+                    let pxf_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pxfSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                          \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}",
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -44348,10 +44840,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     period,
                     harmonics,
                     freq,
+                    trajectory_steps,
                 }) => {
+                    // `pnoiseSteps` only when the shared steps field
+                    // text is non-blank (the PAC arm's rule verbatim).
+                    let pnoise_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pnoiseSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                         \"pnoiseFreq\":{}",
+                         \"pnoiseFreq\":{}{pnoise_steps}",
                         experiment_json_number(period),
                         experiment_json_number(freq)
                     ));
@@ -44484,6 +44984,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     start,
                     stop,
                     points,
+                    trajectory_steps,
                 }) => {
                     // `pacInputSource` only when typed non-empty
                     // (the blank-field/core-default decision; see
@@ -44496,9 +44997,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                             experiment_json_string(&input_source)
                         )
                     };
+                    // `pacSteps` only when the shared steps field
+                    // text is non-blank at save time (blank = absent
+                    // key = HB; explicit `0` stores `0` verbatim --
+                    // the landed validator accepts both).
+                    let pac_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pacSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
-                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -44511,16 +45021,24 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     start,
                     stop,
                     points,
+                    trajectory_steps,
                 }) => {
                     let sources = input_sources
                         .iter()
                         .map(|source| experiment_json_string(source))
                         .collect::<Vec<_>>()
                         .join(",");
+                    // `pxfSteps` only when the shared steps field
+                    // text is non-blank (the PAC arm's rule verbatim).
+                    let pxf_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pxfSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                          \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}",
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -44530,10 +45048,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     period,
                     harmonics,
                     freq,
+                    trajectory_steps,
                 }) => {
+                    // `pnoiseSteps` only when the shared steps field
+                    // text is non-blank (the PAC arm's rule verbatim).
+                    let pnoise_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pnoiseSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                         \"pnoiseFreq\":{}",
+                         \"pnoiseFreq\":{}{pnoise_steps}",
                         experiment_json_number(period),
                         experiment_json_number(freq)
                     ));
@@ -44670,6 +45196,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     start,
                     stop,
                     points,
+                    trajectory_steps,
                 }) => {
                     // `pacInputSource` only when typed non-empty
                     // (the blank-field/core-default decision; see
@@ -44682,9 +45209,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                             experiment_json_string(&input_source)
                         )
                     };
+                    // `pacSteps` only when the shared steps field
+                    // text is non-blank at save time (blank = absent
+                    // key = HB; explicit `0` stores `0` verbatim --
+                    // the landed validator accepts both).
+                    let pac_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pacSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
-                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -44697,16 +45233,24 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     start,
                     stop,
                     points,
+                    trajectory_steps,
                 }) => {
                     let sources = input_sources
                         .iter()
                         .map(|source| experiment_json_string(source))
                         .collect::<Vec<_>>()
                         .join(",");
+                    // `pxfSteps` only when the shared steps field
+                    // text is non-blank (the PAC arm's rule verbatim).
+                    let pxf_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pxfSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                          \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}",
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -44716,10 +45260,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     period,
                     harmonics,
                     freq,
+                    trajectory_steps,
                 }) => {
+                    // `pnoiseSteps` only when the shared steps field
+                    // text is non-blank (the PAC arm's rule verbatim).
+                    let pnoise_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pnoiseSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                         \"pnoiseFreq\":{}",
+                         \"pnoiseFreq\":{}{pnoise_steps}",
                         experiment_json_number(period),
                         experiment_json_number(freq)
                     ));
@@ -44890,6 +45442,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     start,
                     stop,
                     points,
+                    trajectory_steps,
                 }) => {
                     // `pacInputSource` only when typed non-empty
                     // (the blank-field/core-default decision; see
@@ -44902,9 +45455,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                             experiment_json_string(&input_source)
                         )
                     };
+                    // `pacSteps` only when the shared steps field
+                    // text is non-blank at save time (blank = absent
+                    // key = HB; explicit `0` stores `0` verbatim --
+                    // the landed validator accepts both).
+                    let pac_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pacSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
-                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -44917,16 +45479,24 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     start,
                     stop,
                     points,
+                    trajectory_steps,
                 }) => {
                     let sources = input_sources
                         .iter()
                         .map(|source| experiment_json_string(source))
                         .collect::<Vec<_>>()
                         .join(",");
+                    // `pxfSteps` only when the shared steps field
+                    // text is non-blank (the PAC arm's rule verbatim).
+                    let pxf_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pxfSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                          \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}",
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -44936,10 +45506,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     period,
                     harmonics,
                     freq,
+                    trajectory_steps,
                 }) => {
+                    // `pnoiseSteps` only when the shared steps field
+                    // text is non-blank (the PAC arm's rule verbatim).
+                    let pnoise_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pnoiseSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                         \"pnoiseFreq\":{}",
+                         \"pnoiseFreq\":{}{pnoise_steps}",
                         experiment_json_number(period),
                         experiment_json_number(freq)
                     ));
@@ -45086,6 +45664,7 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     start,
                     stop,
                     points,
+                    trajectory_steps,
                 }) => {
                     // `pacInputSource` only when typed non-empty
                     // (the blank-field/core-default decision; see
@@ -45098,9 +45677,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                             experiment_json_string(&input_source)
                         )
                     };
+                    // `pacSteps` only when the shared steps field
+                    // text is non-blank at save time (blank = absent
+                    // key = HB; explicit `0` stores `0` verbatim --
+                    // the landed validator accepts both).
+                    let pac_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pacSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pacPeriod\":{},\"pacHarmonics\":{harmonics}{pac_input},\
-                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}",
+                         \"pacStartFrequency\":{},\"pacStopFrequency\":{},\"pacPoints\":{points}{pac_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -45113,16 +45701,24 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     start,
                     stop,
                     points,
+                    trajectory_steps,
                 }) => {
                     let sources = input_sources
                         .iter()
                         .map(|source| experiment_json_string(source))
                         .collect::<Vec<_>>()
                         .join(",");
+                    // `pxfSteps` only when the shared steps field
+                    // text is non-blank (the PAC arm's rule verbatim).
+                    let pxf_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pxfSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pxfPeriod\":{},\"pxfHarmonics\":{harmonics},\
                          \"pxfInputSources\":[{sources}],\"pxfStartFrequency\":{},\
-                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}",
+                         \"pxfStopFrequency\":{},\"pxfPoints\":{points}{pxf_steps}",
                         experiment_json_number(period),
                         experiment_json_number(start),
                         experiment_json_number(stop)
@@ -45132,10 +45728,18 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     period,
                     harmonics,
                     freq,
+                    trajectory_steps,
                 }) => {
+                    // `pnoiseSteps` only when the shared steps field
+                    // text is non-blank (the PAC arm's rule verbatim).
+                    let pnoise_steps = if texts.simulate_trajectory_steps.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"pnoiseSteps\":{trajectory_steps}")
+                    };
                     text.push_str(&format!(
                         ",\"pnoisePeriod\":{},\"pnoiseHarmonics\":{harmonics},\
-                         \"pnoiseFreq\":{}",
+                         \"pnoiseFreq\":{}{pnoise_steps}",
                         experiment_json_number(period),
                         experiment_json_number(freq)
                     ));
@@ -46336,6 +46940,7 @@ fn experiment_pac_measure(stored: &StoredExperiment) -> Result<Option<bool>, Str
         "pacStopFrequency",
         "pacPoints",
         "pacInputSource",
+        "pacSteps",
     ];
     if !pac_keys.iter().any(|key| stored.spec.get(key).is_some()) {
         return Ok(None);
@@ -46435,7 +47040,9 @@ fn experiment_pxf_measure(stored: &StoredExperiment) -> Result<Option<bool>, Str
         "pxfStopFrequency",
         "pxfPoints",
     ];
-    if !pxf_keys.iter().any(|key| stored.spec.get(key).is_some()) {
+    if !pxf_keys.iter().any(|key| stored.spec.get(key).is_some())
+        && stored.spec.get("pxfSteps").is_none()
+    {
         return Ok(None);
     }
     if stored.spec.get("pssPeriod").is_some() || stored.spec.get("pssTimeStep").is_some() {
@@ -46470,6 +47077,7 @@ fn experiment_pxf_measure(stored: &StoredExperiment) -> Result<Option<bool>, Str
         "pacStopFrequency",
         "pacPoints",
         "pacInputSource",
+        "pacSteps",
     ]
     .iter()
     .any(|key| stored.spec.get(key).is_some())
@@ -46480,6 +47088,7 @@ fn experiment_pxf_measure(stored: &StoredExperiment) -> Result<Option<bool>, Str
         let first_present = pxf_keys
             .iter()
             .copied()
+            .chain(std::iter::once("pxfSteps"))
             .find(|key| stored.spec.get(key).is_some())
             .expect("some PXF key present");
         let first_missing = pxf_keys
@@ -46540,7 +47149,9 @@ fn experiment_pnoise_measure(stored: &StoredExperiment) -> Result<Option<bool>, 
     // mutual exclusion, exactly as in the store.
     let _ = experiment_pxf_measure(stored)?;
     let pnoise_keys = ["pnoisePeriod", "pnoiseHarmonics", "pnoiseFreq"];
-    if !pnoise_keys.iter().any(|key| stored.spec.get(key).is_some()) {
+    if !pnoise_keys.iter().any(|key| stored.spec.get(key).is_some())
+        && stored.spec.get("pnoiseSteps").is_none()
+    {
         return Ok(None);
     }
     if stored.spec.get("pssPeriod").is_some() || stored.spec.get("pssTimeStep").is_some() {
@@ -46575,6 +47186,7 @@ fn experiment_pnoise_measure(stored: &StoredExperiment) -> Result<Option<bool>, 
         "pacStopFrequency",
         "pacPoints",
         "pacInputSource",
+        "pacSteps",
     ]
     .iter()
     .any(|key| stored.spec.get(key).is_some())
@@ -46588,6 +47200,7 @@ fn experiment_pnoise_measure(stored: &StoredExperiment) -> Result<Option<bool>, 
         "pxfStartFrequency",
         "pxfStopFrequency",
         "pxfPoints",
+        "pxfSteps",
     ]
     .iter()
     .any(|key| stored.spec.get(key).is_some())
@@ -46598,6 +47211,7 @@ fn experiment_pnoise_measure(stored: &StoredExperiment) -> Result<Option<bool>, 
         let first_present = pnoise_keys
             .iter()
             .copied()
+            .chain(std::iter::once("pnoiseSteps"))
             .find(|key| stored.spec.get(key).is_some())
             .expect("some PNoise key present");
         let first_missing = pnoise_keys
@@ -56249,12 +56863,12 @@ fn pnoise_measure_fields_row(
 
 /// The shared PAC/PXF/PNoise trajectory-steps field
 /// (`inspector-simulate-trajectory-steps-input`, label
-/// "trajectory steps"), shown only under the Simulate `Pac`/`Pxf`/
-/// `Pnoise` chips (the shared AC sweep fields' placement precedent
-/// -- one field, three chips) on its own micro-row directly under the chip
-/// fields (the PAC input-source row's placement), NOT under the
-/// experiment PAC/PXF measure toggles (experiments are
-/// HB-trajectory only in this slice -- see the form-field docs).
+/// "trajectory steps"), shown under the Simulate `Pac`/`Pxf`/
+/// `Pnoise` chips and under the experiment PAC/PXF/PNoise measure
+/// toggles (the shared AC sweep fields' chip||toggle placement
+/// precedent -- one field, two surfaces) on its own micro-row
+/// directly under the chip fields (the PAC input-source row's
+/// placement).
 /// Placement measurement at the 288 px inspector: the field takes
 /// this row alone rather than joining the period+harmonics row
 /// above it -- that row already carries two labelled fields at
@@ -57460,18 +58074,24 @@ fn simulation_section(
                     SimulationAnalysisChoice::Pnoise,
                 ));
             }
-            // Shared PAC/PXF trajectory-steps field (only under the
-            // Simulate Pac/Pxf chips -- one field shared by both,
-            // the AC sweep fields' precedent; NOT under the
-            // experiment PAC/PXF toggles, which stay HB-trajectory
-            // only): its own micro-row directly under the chip
-            // fields (see `trajectory_fields_row` for the 288 px
-            // placement measurement). Construction lives in
+            // Shared PAC/PXF/PNoise trajectory-steps field (under
+            // the Simulate Pac/Pxf/Pnoise chips OR the experiment
+            // PAC/PXF/PNoise measure toggles -- one field shared by
+            // both surfaces, rendered once either way, the AC sweep
+            // fields' chip||toggle precedent): its own micro-row
+            // directly under the chip fields (see
+            // `trajectory_fields_row` for the 288 px placement
+            // measurement). Construction lives in
             // `trajectory_fields_row` (`#[inline(never)]`, outside
-            // `inspector`).
+            // `inspector`); the row carries no period/harmonics
+            // field, so the one-period-field suppression above is
+            // untouched.
             if controls.analysis.is_pac()
                 || controls.analysis.is_pxf()
                 || controls.analysis.is_pnoise()
+                || form.experiment_pac_measure
+                || form.experiment_pxf_measure
+                || form.experiment_pnoise_measure
             {
                 simulation = simulation.child(trajectory_fields_row(form));
             }
@@ -83483,6 +84103,7 @@ mod tests {
                 start: 200.0,
                 stop: 20000.0,
                 points: 3,
+                trajectory_steps: 0,
             })),
             "pac on parses the shared fields (input trimmed, other fields ignored)"
         );
@@ -83490,7 +84111,7 @@ mod tests {
         // an error (the landed Simulate PAC chip contract).
         assert_eq!(
             parse_experiment_pac_measure(true, "0.001", "1", "200", "20000", "3", "  "),
-            Ok(Some((0.001, 1, String::new(), 200.0, 20000.0, 3))),
+            Ok(Some((0.001, 1, String::new(), 200.0, 20000.0, 3, 0))),
             "blank pac input source passes empty (core default)"
         );
         // Multi-on precedence: pac last (after noise).
@@ -83589,10 +84210,11 @@ mod tests {
             start: 200.0,
             stop: 20000.0,
             points: 3,
+            trajectory_steps: 0,
         };
         assert_eq!(
             pac.pac_group(),
-            Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3))
+            Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0))
         );
         assert_eq!(pac.driven_pair(), None);
         assert_eq!(pac.auto_pair(), None);
@@ -83625,7 +84247,7 @@ mod tests {
             legacy,
             "pac toggle off leaves the descriptor byte-identical"
         );
-        let group = (0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3);
+        let group = (0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0);
         let extended = append_pac_to_descriptor(
             append_noise_to_descriptor(
                 append_ac_to_descriptor(legacy.to_string(), Some(440.0)),
@@ -83646,7 +84268,7 @@ mod tests {
         );
         let blank_input = append_pac_to_descriptor(
             legacy.to_string(),
-            Some((0.001, 1, String::new(), 200.0, 20000.0, 3)),
+            Some((0.001, 1, String::new(), 200.0, 20000.0, 3, 0)),
         );
         assert!(
             blank_input.ends_with(
@@ -83722,6 +84344,7 @@ mod tests {
                 start: 200.0,
                 stop: 20000.0,
                 points: 3,
+                trajectory_steps: 0,
             })),
             "pxf on parses the shared fields (entries trimmed, pac input ignored)"
         );
@@ -83735,7 +84358,8 @@ mod tests {
                 vec!["VPROBE".to_string(), "VPROBE".to_string()],
                 200.0,
                 20000.0,
-                3
+                3,
+                0
             ))),
             "duplicate probes pass the GUI shape parse verbatim (core-at-run)"
         );
@@ -83775,6 +84399,7 @@ mod tests {
                 start: 200.0,
                 stop: 20000.0,
                 points: 3,
+                trajectory_steps: 0,
             })),
             "pac+pxf resolves to pac (pxf last)"
         );
@@ -83816,6 +84441,7 @@ mod tests {
                 start: 200.0,
                 stop: 20000.0,
                 points: 3,
+                trajectory_steps: 0,
             })),
             "legacy with_pac still resolves pac (delegating, pxf off)"
         );
@@ -83886,6 +84512,7 @@ mod tests {
             start: 200.0,
             stop: 20000.0,
             points: 3,
+            trajectory_steps: 0,
         };
         assert_eq!(
             pxf.pxf_group(),
@@ -83895,7 +84522,8 @@ mod tests {
                 vec!["VPROBE".to_string(), "IPROBE".to_string()],
                 200.0,
                 20000.0,
-                3
+                3,
+                0
             ))
         );
         assert_eq!(pxf.driven_pair(), None);
@@ -83936,11 +84564,12 @@ mod tests {
             200.0,
             20000.0,
             3,
+            0,
         );
         let extended = append_pxf_to_descriptor(
             append_pac_to_descriptor(
                 legacy.to_string(),
-                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3)),
+                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0)),
             ),
             Some(group),
         );
@@ -84210,6 +84839,7 @@ mod tests {
                 period: 0.001,
                 harmonics: 1,
                 freq: 200.0,
+                trajectory_steps: 0,
             })),
             "pnoise on parses the shared fields + freq (others ignored)"
         );
@@ -84227,6 +84857,7 @@ mod tests {
                 start: 200.0,
                 stop: 20000.0,
                 points: 3,
+                trajectory_steps: 0,
             })),
             "pxf+pnoise resolves to pxf (pnoise last)"
         );
@@ -84257,6 +84888,7 @@ mod tests {
                 start: 200.0,
                 stop: 20000.0,
                 points: 3,
+                trajectory_steps: 0,
             })),
             "legacy with_pxf still resolves pxf (delegating, pnoise off)"
         );
@@ -84295,7 +84927,7 @@ mod tests {
         // H = 1 parses here and refuses in the core at run time.
         assert_eq!(
             parse_experiment_pnoise_measure(true, "0.001", "1", "1000"),
-            Ok(Some((0.001, 1, 1000.0))),
+            Ok(Some((0.001, 1, 1000.0, 0))),
             "dc-crossing freq passes the GUI shape parse (core-at-run)"
         );
         // Accessors + analysis mapping (empty output node here; the
@@ -84304,8 +84936,9 @@ mod tests {
             period: 0.001,
             harmonics: 1,
             freq: 200.0,
+            trajectory_steps: 0,
         };
-        assert_eq!(pnoise.pnoise_group(), Some((0.001, 1, 200.0)));
+        assert_eq!(pnoise.pnoise_group(), Some((0.001, 1, 200.0, 0)));
         assert_eq!(pnoise.driven_pair(), None);
         assert_eq!(pnoise.auto_pair(), None);
         assert_eq!(pnoise.hb_pair(), None);
@@ -84341,9 +84974,9 @@ mod tests {
         let extended = append_pnoise_to_descriptor(
             append_pxf_to_descriptor(
                 legacy.to_string(),
-                Some((0.001, 1, vec!["VPROBE".to_string()], 200.0, 20000.0, 3)),
+                Some((0.001, 1, vec!["VPROBE".to_string()], 200.0, 20000.0, 3, 0)),
             ),
-            Some((0.001, 1, 200.0)),
+            Some((0.001, 1, 200.0, 0)),
         );
         assert!(
             extended.ends_with(
@@ -84356,6 +84989,523 @@ mod tests {
             experiment_history_input_hash(legacy),
             "pnoise group hashes distinctly"
         );
+    }
+
+    /// Trajectory-steps choice parse (the
+    /// `parse_experiment_pss_choice_with_trajectory` extension):
+    /// the shared steps text parses LAST within the PAC/PXF/PNoise
+    /// branches (blank/`0` is the HB selection; a positive count is
+    /// pre-checked against BOTH pure bounds by name -- floor
+    /// `4*H + 1` and cap 20000, mirroring the chip parser and the
+    /// landed store validator), folds into each mode's descriptor
+    /// fragment after its last key ONLY when positive (blank/`0`
+    /// byte-identical legacy hashes), threads into each mode's
+    /// `Analysis`, and is never parsed when its mode toggle is off
+    /// or a higher-precedence mode wins. The legacy ten-mode entry
+    /// delegates with a blank steps text (HB selection).
+    #[test]
+    fn experiment_trajectory_steps_parse_last_fold_only_when_positive_and_name_bounds() {
+        let legacy = r#"{"schematic":"divider"}"#;
+        // PAC on with steps 1000: steps ride the variant, the
+        // analysis, the group, and the descriptor fragment last.
+        let pac = parse_experiment_pss_choice_with_trajectory(
+            false, false, false, false, false, false, false, true, false, false, "0.001", "def",
+            "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000", "3",
+            " VPROBE ", "", "abc", " 1000 ",
+        )
+        .expect("pac pss steps parse");
+        assert_eq!(
+            pac,
+            Some(ExperimentPssMeasure::Pac {
+                period: 0.001,
+                harmonics: 1,
+                input_source: "VPROBE".to_string(),
+                start: 200.0,
+                stop: 20000.0,
+                points: 3,
+                trajectory_steps: 1000,
+            })
+        );
+        let pac = pac.expect("pac measure");
+        assert_eq!(
+            pac.pac_group(),
+            Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 1000))
+        );
+        assert_eq!(
+            pac.analysis(),
+            icstudio_spice::Analysis::Pac {
+                period: 0.001,
+                harmonics: 1,
+                input_source: "VPROBE".to_string(),
+                start_frequency: 200.0,
+                stop_frequency: 20000.0,
+                points: 3,
+                trajectory_steps: 1000,
+            }
+        );
+        let pac_desc = append_pac_to_descriptor(legacy.to_string(), pac.pac_group());
+        assert!(
+            pac_desc.ends_with(r#","pacPoints":3,"pacSteps":1000}"#),
+            "pacSteps rides the pac fragment last: {pac_desc}"
+        );
+        let pac_hb_desc = append_pac_to_descriptor(
+            legacy.to_string(),
+            Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0)),
+        );
+        assert_ne!(
+            experiment_history_input_hash(&pac_desc),
+            experiment_history_input_hash(&pac_hb_desc),
+            "positive pacSteps hashes distinctly from the HB selection"
+        );
+        // Blank / explicit 0 / padded 0 are the HB selection:
+        // descriptor byte-identical to the legacy (steps-0) one.
+        for steps_text in ["", "0", " 0 "] {
+            let parsed = parse_experiment_pss_choice_with_trajectory(
+                false, false, false, false, false, false, false, true, false, false, "0.001",
+                "def", "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000",
+                "3", " VPROBE ", "", "abc", steps_text,
+            )
+            .expect("hb steps parse");
+            let parsed = parsed.expect("pac measure");
+            assert_eq!(
+                append_pac_to_descriptor(legacy.to_string(), parsed.pac_group()),
+                pac_hb_desc,
+                "steps text {steps_text:?} keeps the legacy HB descriptor byte-identical"
+            );
+        }
+        // PXF on with steps 1000 (first-probe spot at the parse
+        // level): variant, analysis, descriptor last.
+        let pxf = parse_experiment_pss_choice_with_trajectory(
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            "0.001",
+            "def",
+            "1",
+            "abc",
+            "def",
+            "ghi",
+            "jkl",
+            "abc",
+            "def",
+            "abc",
+            "def",
+            "200",
+            "20000",
+            "3",
+            "",
+            " VPROBE, IPROBE ",
+            "abc",
+            "1000",
+        )
+        .expect("pxf pss steps parse")
+        .expect("pxf measure");
+        assert_eq!(
+            pxf.analysis(),
+            icstudio_spice::Analysis::Pxf {
+                period: 0.001,
+                harmonics: 1,
+                input_sources: vec!["VPROBE".to_string(), "IPROBE".to_string()],
+                start_frequency: 200.0,
+                stop_frequency: 20000.0,
+                points: 3,
+                trajectory_steps: 1000,
+            }
+        );
+        let pxf_desc = append_pxf_to_descriptor(legacy.to_string(), pxf.pxf_group());
+        assert!(
+            pxf_desc.ends_with(r#","pxfPoints":3,"pxfSteps":1000}"#),
+            "pxfSteps rides the pxf fragment last: {pxf_desc}"
+        );
+        // PNoise on with steps 1000: variant, analysis, descriptor.
+        let pnoise = parse_experiment_pss_choice_with_trajectory(
+            false, false, false, false, false, false, false, false, false, true, "0.001", "def",
+            "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "abc", "def", "abc", "",
+            "", " 200 ", "1000",
+        )
+        .expect("pnoise pss steps parse")
+        .expect("pnoise measure");
+        assert_eq!(
+            pnoise.analysis(),
+            icstudio_spice::Analysis::Pnoise {
+                period: 0.001,
+                harmonics: 1,
+                output_node: String::new(),
+                start_frequency: 200.0,
+                stop_frequency: 200.0,
+                points: 1,
+                trajectory_steps: 1000,
+            }
+        );
+        let pnoise_desc = append_pnoise_to_descriptor(legacy.to_string(), pnoise.pnoise_group());
+        assert!(
+            pnoise_desc.ends_with(r#","pnoiseFreq":200,"pnoiseSteps":1000}"#),
+            "pnoiseSteps rides the pnoise fragment last: {pnoise_desc}"
+        );
+        // Invalid steps name themselves per branch, in parse order
+        // LAST (a bad sweep field still wins over bad steps):
+        // non-integer text, the floor (H = 1 -> minimum 5), and the
+        // cap.
+        for bad in ["abc", "-1"] {
+            let error = parse_experiment_pss_choice_with_trajectory(
+                false, false, false, false, false, false, false, true, false, false, "0.001",
+                "def", "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000",
+                "3", "", "", "abc", bad,
+            )
+            .expect_err("bad pac steps text");
+            assert!(
+                error.contains("simulate PAC trajectory steps must be a non-negative integer")
+                    && error.contains(&format!("found '{bad}'")),
+                "{bad}: {error}"
+            );
+        }
+        let error = parse_experiment_pss_choice_with_trajectory(
+            false, false, false, false, false, false, false, true, false, false, "0.001", "def",
+            "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000", "3", "",
+            "", "abc", "4",
+        )
+        .expect_err("pac steps below the floor");
+        assert!(
+            error.contains("simulate PAC trajectory steps 4 is below the minimum 5")
+                && error.contains("(= 4*harmonics + 1 for harmonics 1)"),
+            "{error}"
+        );
+        let error = parse_experiment_pss_choice_with_trajectory(
+            false, false, false, false, false, false, false, false, false, true, "0.001", "def",
+            "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "abc", "def", "abc", "",
+            "", "200", "20001",
+        )
+        .expect_err("pnoise steps over the cap");
+        assert!(
+            error.contains("simulate PNoise trajectory steps 20001 exceeds the cap 20000"),
+            "{error}"
+        );
+        let error = parse_experiment_pss_choice_with_trajectory(
+            false, false, false, false, false, false, false, false, true, false, "0.001", "def",
+            "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000", "3", "",
+            "VPROBE", "abc", "xyz",
+        )
+        .expect_err("bad pxf steps text");
+        assert!(
+            error.contains("simulate PXF trajectory steps must be a non-negative integer")
+                && error.contains("found 'xyz'"),
+            "{error}"
+        );
+        // Steps are never parsed when the mode toggle is off, nor
+        // when a higher-precedence mode wins (driven/noise over
+        // pac): garbage steps text is tolerated verbatim.
+        assert_eq!(
+            parse_experiment_pss_choice_with_trajectory(
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                "abc",
+                "def",
+                "abc",
+                "abc",
+                "def",
+                "ghi",
+                "jkl",
+                "abc",
+                "def",
+                "abc",
+                "def",
+                "abc",
+                "def",
+                "abc",
+                "",
+                "",
+                "abc",
+                "not-a-number"
+            ),
+            Ok(None),
+            "all toggles off never parses the steps field"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_trajectory(
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                "1e-3",
+                "2e-6",
+                "1",
+                "abc",
+                "def",
+                "ghi",
+                "jkl",
+                "abc",
+                "def",
+                "abc",
+                "def",
+                "200",
+                "20000",
+                "3",
+                "",
+                "",
+                "abc",
+                "not-a-number"
+            ),
+            Ok(Some(ExperimentPssMeasure::Driven {
+                period: 1e-3,
+                time_step: 2e-6,
+            })),
+            "driven wins over pac: steps text never parsed"
+        );
+        assert_eq!(
+            parse_experiment_pss_choice_with_trajectory(
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+                false,
+                "0.001",
+                "def",
+                "1",
+                "abc",
+                "def",
+                "ghi",
+                "jkl",
+                "abc",
+                "def",
+                "abc",
+                "1000",
+                "200",
+                "20000",
+                "3",
+                "",
+                "",
+                "abc",
+                "not-a-number"
+            ),
+            Ok(Some(ExperimentPssMeasure::Noise { freq: 1000.0 })),
+            "noise wins over pac: steps text never parsed"
+        );
+        // Legacy ten-mode entry delegates with a blank steps text:
+        // the HB selection, exactly as landed.
+        assert_eq!(
+            parse_experiment_pss_choice_with_pnoise(
+                false, false, false, false, false, false, false, true, false, false, "0.001",
+                "def", "1", "abc", "def", "ghi", "jkl", "abc", "def", "abc", "def", "200", "20000",
+                "3", "VPROBE", "", "abc"
+            ),
+            Ok(Some(ExperimentPssMeasure::Pac {
+                period: 0.001,
+                harmonics: 1,
+                input_source: "VPROBE".to_string(),
+                start: 200.0,
+                stop: 20000.0,
+                points: 3,
+                trajectory_steps: 0,
+            })),
+            "legacy with_pnoise keeps the HB selection (blank steps)"
+        );
+    }
+
+    /// Save/load trajectory-steps emission and restoration
+    /// (bypassing the store for the load half): the saved spec
+    /// emits the mode's steps key iff its toggle is on AND the
+    /// shared steps field text is non-blank (blank = absent = HB;
+    /// explicit `"0"` stores `0` verbatim); invalid steps text
+    /// under the toggle is the named save refusal, under no toggle
+    /// it is never parsed. The load pushes the canonical steps
+    /// text onto the shared trajectory-steps field (absent key
+    /// pushes nothing), validates last within the mode group with
+    /// the landed validator's wordings (cap before floor), and
+    /// refuses a steps key beside a prior mode by name.
+    #[test]
+    fn experiment_trajectory_steps_save_emission_and_load_restoration() {
+        let mut texts = experiment_save_texts_for_tests();
+        texts.experiment_pac_measure = true;
+        texts.simulate_pss_period = "0.001".to_string();
+        texts.simulate_hb_harmonics = "1".to_string();
+        texts.simulate_ac_start = "200".to_string();
+        texts.simulate_ac_stop = "20000".to_string();
+        texts.simulate_ac_points = "3".to_string();
+        texts.simulate_pac_input_source = "VPROBE".to_string();
+        for kind in ["corners", "montecarlo"] {
+            texts.simulate_trajectory_steps = "".to_string();
+            let spec = experiment_save_spec(kind, &texts).expect("blank steps spec");
+            assert!(
+                spec.get("pacSteps").is_none(),
+                "{kind} blank steps stores no pacSteps key: {spec:?}"
+            );
+            texts.simulate_trajectory_steps = "0".to_string();
+            let spec = experiment_save_spec(kind, &texts).expect("explicit zero spec");
+            assert_eq!(
+                spec.get("pacSteps").and_then(JsonValue::as_f64),
+                Some(0.0),
+                "{kind} explicit 0 stores pacSteps 0 verbatim: {spec:?}"
+            );
+            texts.simulate_trajectory_steps = "1000".to_string();
+            let spec = experiment_save_spec(kind, &texts).expect("pss steps spec");
+            assert_eq!(
+                spec.get("pacSteps").and_then(JsonValue::as_f64),
+                Some(1000.0),
+                "{kind} pacSteps: {spec:?}"
+            );
+        }
+        texts.simulate_trajectory_steps = "abc".to_string();
+        let error = experiment_save_spec("corners", &texts).expect_err("bad steps at save");
+        assert!(
+            error.contains("simulate PAC trajectory steps must be a non-negative integer"),
+            "{error}"
+        );
+        texts.experiment_pac_measure = false;
+        let spec = experiment_save_spec("corners", &texts).expect("steps ignored toggle-off");
+        assert!(
+            spec.get("pacSteps").is_none() && spec.get("pacPeriod").is_none(),
+            "toggle-off save never parses or stores steps: {spec:?}"
+        );
+        // PXF / PNoise emission spots (corners).
+        let mut texts = experiment_save_texts_for_tests();
+        texts.experiment_pxf_measure = true;
+        texts.simulate_pss_period = "0.001".to_string();
+        texts.simulate_hb_harmonics = "1".to_string();
+        texts.simulate_ac_start = "200".to_string();
+        texts.simulate_ac_stop = "20000".to_string();
+        texts.simulate_ac_points = "3".to_string();
+        texts.simulate_pxf_input_sources = "VPROBE".to_string();
+        texts.simulate_trajectory_steps = "1000".to_string();
+        let spec = experiment_save_spec("corners", &texts).expect("pxf steps spec");
+        assert_eq!(
+            spec.get("pxfSteps").and_then(JsonValue::as_f64),
+            Some(1000.0),
+            "pxfSteps: {spec:?}"
+        );
+        let mut texts = experiment_save_texts_for_tests();
+        texts.experiment_pnoise_measure = true;
+        texts.simulate_pss_period = "0.001".to_string();
+        texts.simulate_hb_harmonics = "1".to_string();
+        texts.simulate_pnoise_freq = "200".to_string();
+        texts.simulate_trajectory_steps = "0".to_string();
+        let spec = experiment_save_spec("corners", &texts).expect("pnoise zero spec");
+        assert_eq!(
+            spec.get("pnoiseSteps").and_then(JsonValue::as_f64),
+            Some(0.0),
+            "explicit 0 stores pnoiseSteps 0: {spec:?}"
+        );
+        // Load restoration, per mode (canonical integer text;
+        // explicit 0 included; absent key leaves the field
+        // untouched -- no push).
+        let stored = stored_experiment_for_load(
+            "pac-steps-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacInputSource":"VPROBE","pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pacSteps":1000}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("pacSteps load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateTrajectorySteps).as_deref(),
+            Some("1000"),
+            "pacSteps rides the shared trajectory-steps field"
+        );
+        let stored = stored_experiment_for_load(
+            "pac-steps-zero-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pacSteps":0}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("pacSteps zero load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateTrajectorySteps).as_deref(),
+            Some("0"),
+            "explicit pacSteps 0 round-trips as text 0"
+        );
+        let stored = stored_experiment_for_load(
+            "pac-no-steps-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("legacy pac load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateTrajectorySteps),
+            None,
+            "absent pacSteps pushes nothing (field untouched)"
+        );
+        let stored = stored_experiment_for_load(
+            "pxf-steps-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pxfPeriod":0.001,"pxfHarmonics":1,"pxfInputSources":["VPROBE"],"pxfStartFrequency":200,"pxfStopFrequency":20000,"pxfPoints":3,"pxfSteps":1000}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("pxfSteps load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateTrajectorySteps).as_deref(),
+            Some("1000")
+        );
+        let stored = stored_experiment_for_load(
+            "pnoise-steps-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pnoisePeriod":0.001,"pnoiseHarmonics":1,"pnoiseFreq":200,"pnoiseSteps":1000}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("pnoiseSteps load");
+        assert_eq!(
+            experiment_load_text(&load, SimulationPanelField::SimulateTrajectorySteps).as_deref(),
+            Some("1000")
+        );
+        // Hand-written steps beside a prior mode: named refusal
+        // (the steps key joins the PAC group spelling -- the
+        // landed validator's rule).
+        let stored = stored_experiment_for_load(
+            "pac-steps-beside-hb",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0.001,"hbHarmonics":1,"pacSteps":1000}"#,
+        );
+        let error = experiment_panel_load(&stored).expect_err("pacSteps beside hb");
+        assert!(
+            error.contains(
+                "'hbPeriod'/'pacPeriod' are mutually exclusive; hbPeriod/hbHarmonics and \
+                 pacPeriod/pacHarmonics/pacStartFrequency/pacStopFrequency/pacPoints/pacInputSource/pacSteps must not be given together"
+            ),
+            "{error}"
+        );
+        // Steps value refusals mirror the validator (cap before
+        // floor, last within the group).
+        for (steps, needle) in [
+            (
+                "4",
+                "'pacSteps' must be 0 or at least 5 (4*pacHarmonics + 1), found '4'",
+            ),
+            (
+                "20001",
+                "'pacSteps' must be between 0 and 20000, found '20001'",
+            ),
+            ("\"abc\"", "'pacSteps' must be an unsigned 64-bit integer"),
+            ("-1", "'pacSteps' must be an unsigned 64-bit integer"),
+        ] {
+            let stored = stored_experiment_for_load(
+                "pac-steps-bad-load",
+                "corners",
+                &format!(
+                    r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pacSteps":{steps}}}"#
+                ),
+            );
+            let error = experiment_panel_load(&stored).expect_err("bad pacSteps load");
+            assert!(error.contains(needle), "pacSteps={steps}: {error}");
+        }
     }
 
     /// Save-builder PNoise emission (every kind): toggle on stores
@@ -85112,7 +86262,7 @@ mod tests {
                     "out",
                     None,
                 ),
-                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3)),
+                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0)),
             ));
             assert_eq!(
                 records[0].get("inputHash").and_then(JsonValue::as_str),
@@ -86185,6 +87335,7 @@ mod tests {
                     200.0,
                     20000.0,
                     3,
+                    0,
                 )),
             ));
             assert_eq!(
@@ -87331,7 +88482,7 @@ mod tests {
                     "out",
                     None,
                 ),
-                Some((0.001, 1, 200.0)),
+                Some((0.001, 1, 200.0, 0)),
             ));
             assert_eq!(
                 records[0].get("inputHash").and_then(JsonValue::as_str),
@@ -87345,6 +88496,604 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Corners with PAC measure on the PSS trajectory (shared
+    /// trajectory-steps field typed `1000`): the field renders
+    /// under the experiment PAC toggle, the k = 0 value matches
+    /// the RC closed form in the Simulate PAC test's 1e-3 band,
+    /// the history descriptor hashes with the trailing
+    /// `pacSteps` member (distinct from the HB run's hash), and a
+    /// persisted PSS run's manifest is a `pac` run whose identity
+    /// differs from the persisted HB baseline's (both
+    /// auto-collected in order).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pac_pss_trajectory_steps_matches_k0_hashes_and_persists(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pac-pss-steps-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pac-toggle", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input")
+                    .visible(),
+                "trajectory-steps field renders under the experiment PAC toggle"
+            );
+            fill_pac_experiment_fields(window, cx, "VPROBE");
+            // HB baseline, persisted (blank steps = legacy).
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("hb pac corners readout");
+            let hb_value = *baseline.corners[0].1.as_ref().expect("hb corner ok");
+            assert!(
+                (hb_value - pac_rc_k0_exact(1000.0)).abs() <= PAC_K0_BAND,
+                "hb k0 {hb_value} vs closed form {}",
+                pac_rc_k0_exact(1000.0)
+            );
+            let hb_id = baseline.persisted_runs[0]
+                .clone()
+                .expect("hb persisted run id");
+            // PSS trajectory: typed steps, same corners run.
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-trajectory-steps-input",
+                "1000",
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("pss pac corners readout");
+            let value = *readout.corners[0].1.as_ref().expect("pss corner ok");
+            assert!(
+                (value - pac_rc_k0_exact(1000.0)).abs() <= PAC_K0_BAND,
+                "pss k0 {value} vs closed form {} ({PAC_K0_BAND} band)",
+                pac_rc_k0_exact(1000.0)
+            );
+            assert!(
+                value.abs() > 0.1,
+                "pss k0 {value} differs from the OP readout 0"
+            );
+            let pss_id = readout.persisted_runs[0]
+                .clone()
+                .expect("pss persisted run id");
+            assert_ne!(pss_id, hb_id, "PSS steps change the persisted run identity");
+            assert_eq!(
+                content.read(cx).waveform_family_runs,
+                vec![hb_id.clone(), pss_id.clone()],
+                "persisted HB then PSS corner ids auto-collected in order"
+            );
+            let results_dir = root.path().join(".icstudio/results");
+            let hb_set =
+                ResultStore::open(&results_dir.join(&hb_id)).expect("open hb persisted pac run");
+            let pss_set =
+                ResultStore::open(&results_dir.join(&pss_id)).expect("open pss persisted pac run");
+            assert_eq!(hb_set.manifest().analysis, "pac");
+            assert_eq!(pss_set.manifest().analysis, "pac");
+            assert_ne!(
+                hb_set.manifest().input_hash,
+                pss_set.manifest().input_hash,
+                "PSS trajectory folds into the persisted run identity"
+            );
+            // History: HB hash is the legacy PAC-group hash; the
+            // PSS run hashes with the trailing pacSteps member.
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 2, "two recorded corners runs: {records:?}");
+            let base =
+                simulate_corners_descriptor("rcpac", "rval", &["1k".to_string()], "out", None);
+            let hb_hash = experiment_history_input_hash(&append_pac_to_descriptor(
+                base.clone(),
+                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 0)),
+            ));
+            let pss_hash = experiment_history_input_hash(&append_pac_to_descriptor(
+                base,
+                Some((0.001, 1, "VPROBE".to_string(), 200.0, 20000.0, 3, 1000)),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(hb_hash.as_str()),
+                "blank-steps run keeps the legacy HB descriptor hash"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(pss_hash.as_str()),
+                "pss-steps run hashes with the trailing pacSteps member"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Corners with PXF measure on the PSS trajectory: typed
+    /// steps `1000` under the PXF toggle, the FIRST probe's k = 0
+    /// matches the RC closed form in the 1e-3 band, and the
+    /// history hashes with the trailing `pxfSteps` member.
+    ///
+    /// Tall-window rationale: `pxf_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pxf_pss_trajectory_steps_first_k0_matches_and_hashes(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pxf_rc_workbench(cx, "experiment-pxf-pss-steps-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pxf-toggle", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input")
+                    .visible(),
+                "trajectory-steps field renders under the experiment PXF toggle"
+            );
+            fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-trajectory-steps-input",
+                "1000",
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("pss pxf corners readout");
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 2000.0, 3000.0]) {
+                let value = *result.as_ref().expect("pss pxf corner ok");
+                let exact = pac_rc_k0_exact(ohms);
+                assert!(
+                    (value - exact).abs() <= PAC_K0_BAND,
+                    "pss pxf {name} first-probe k0 {value} vs closed-form {exact}"
+                );
+            }
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 1, "one recorded corners run: {records:?}");
+            let pxf_hash = experiment_history_input_hash(&append_pxf_to_descriptor(
+                simulate_corners_descriptor(
+                    "rcpxf",
+                    "rval",
+                    &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                    "out",
+                    None,
+                ),
+                Some((
+                    0.001,
+                    1,
+                    vec!["VPROBE".to_string(), "IPROBE".to_string()],
+                    200.0,
+                    20000.0,
+                    3,
+                    1000,
+                )),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(pxf_hash.as_str()),
+                "pss pxf run hashes with the trailing pxfSteps member"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Corners with PNoise measure on the PSS trajectory: typed
+    /// steps `1000` under the PNoise toggle, the density matches
+    /// the RC closed form in the 1e-3 relative band, and the
+    /// history hashes with the trailing `pnoiseSteps` member.
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pnoise_pss_trajectory_steps_density_matches_and_hashes(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pnoise-pss-steps-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pnoise-toggle", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input")
+                    .visible(),
+                "trajectory-steps field renders under the experiment PNoise toggle"
+            );
+            fill_pnoise_experiment_fields(window, cx);
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-trajectory-steps-input",
+                "1000",
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("pss pnoise corners readout");
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 2000.0, 3000.0]) {
+                let value = *result.as_ref().expect("pss pnoise corner ok");
+                let exact = pnoise_rc_density_exact(ohms, 200.0);
+                let rel = (value - exact).abs() / exact;
+                assert!(
+                    rel <= PNOISE_DENSITY_REL_BAND,
+                    "pss pnoise {name} density {value:e} vs analytic {exact:e} (rel {rel:e})"
+                );
+            }
+            let records = ExperimentStore::read_history(root.path()).expect("corners history");
+            assert_eq!(records.len(), 1, "one recorded corners run: {records:?}");
+            let pnoise_hash = experiment_history_input_hash(&append_pnoise_to_descriptor(
+                simulate_corners_descriptor(
+                    "rcpac",
+                    "rval",
+                    &["1k".to_string(), "2k".to_string(), "3k".to_string()],
+                    "out",
+                    None,
+                ),
+                Some((0.001, 1, 200.0, 1000)),
+            ));
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(pnoise_hash.as_str()),
+                "pss pnoise run hashes with the trailing pnoiseSteps member"
+            );
+        })
+        .unwrap();
+    }
+
+    /// PAC toggle on with invalid trajectory-steps texts
+    /// (`abc`/`-1` non-integer, `4` below the H = 1 floor of 5,
+    /// `20001` over the cap): each names itself in the inspector
+    /// error slot, the previous (valid HB) corners readout is
+    /// kept verbatim, and no history line is recorded for any of
+    /// them.
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_pac_invalid_trajectory_steps_keeps_readout_and_no_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pac-steps-invalid-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, steps_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_trajectory_steps.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_experiment_fields(window, cx, "VPROBE");
+            // Valid HB baseline: the readout later failures keep.
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let baseline = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("baseline pac corners readout");
+            let baseline_records =
+                ExperimentStore::read_history(root.path()).expect("baseline history");
+            assert_eq!(baseline_records.len(), 1);
+            for (bad, needle) in [
+                (
+                    "abc",
+                    "simulate PAC trajectory steps must be a non-negative integer",
+                ),
+                (
+                    "-1",
+                    "simulate PAC trajectory steps must be a non-negative integer",
+                ),
+                (
+                    "4",
+                    "simulate PAC trajectory steps 4 is below the minimum 5",
+                ),
+                (
+                    "20001",
+                    "simulate PAC trajectory steps 20001 exceeds the cap 20000",
+                ),
+            ] {
+                set_input_value(window, cx, &steps_state, bad);
+                window.click("inspector-simulate-corners-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("steps error label")
+                    .to_string();
+                assert!(error.contains(needle), "steps={bad}: {error}");
+                assert_eq!(
+                    content
+                        .read(cx)
+                        .schematic
+                        .as_ref()
+                        .expect("schematic")
+                        .simulation_corners
+                        .clone()
+                        .expect("kept pac corners readout"),
+                    baseline,
+                    "steps={bad} keeps the previous readout verbatim"
+                );
+                let records =
+                    ExperimentStore::read_history(root.path()).expect("history after failure");
+                assert_eq!(
+                    records.len(),
+                    1,
+                    "steps={bad} records no history line: {records:?}"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// GUI save round-trip (corners, PAC PSS steps): with the PAC
+    /// toggle on and steps text `1000`, Save stores `pacSteps`;
+    /// scrambling the steps field + toggle off and Showing the
+    /// setup restores the toggle and the steps text `1000`
+    /// (immediate path).
+    ///
+    /// Tall-window rationale: `pac_rc_workbench`'s.
+    #[gpui_kit::test]
+    fn experiment_pac_pss_steps_save_then_show_restores_steps_text(cx: &mut TestAppContext) {
+        let (root, window, content) = pac_rc_workbench(cx, "experiment-pac-steps-save-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state, steps_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                    form.simulate_trajectory_steps.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-experiment-pac-toggle", cx);
+            fill_pac_experiment_fields(window, cx, "VPROBE");
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-trajectory-steps-input",
+                "1000",
+            );
+            type_into(
+                window,
+                cx,
+                "inspector-simulate-experiment-name-input",
+                "pac-steps-corners",
+            );
+            window.click("inspector-simulate-corners-save-button", cx);
+            assert!(
+                window.try_find("experiment-save-confirmation").is_some(),
+                "pac-steps corners save confirms"
+            );
+            assert!(window.try_find("experiment-error").is_none());
+            // Scramble, then show: the stored steps text restores.
+            set_input_value(window, cx, &steps_state, "7");
+            window.click("inspector-experiment-pac-toggle", cx);
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(false)
+            );
+            window.click("experiment-show-pac-steps-corners", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(true),
+                "shown pac-steps setup restores the toggle on"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-trajectory-steps-input")
+                    .value(),
+                Some("1000"),
+                "shown pacSteps restores the shared steps field"
+            );
+        })
+        .unwrap();
+        let stored =
+            ExperimentStore::open(root.path(), "pac-steps-corners").expect("open saved pac-steps");
+        assert_eq!(
+            stored.spec.get("pacSteps").and_then(JsonValue::as_f64),
+            Some(1000.0),
+            "saved pacSteps: {:?}",
+            stored.spec
+        );
+    }
+
+    /// Queued-path PAC load with an explicit `pacSteps: 0`: a show
+    /// clicked with no schematic open queues the PAC group +
+    /// toggle + steps text, and creating the next form seeds the
+    /// shared steps field with the exact stored text `"0"` (the
+    /// explicit-zero round-trip -- an absent key would leave the
+    /// blank untouched).
+    ///
+    /// Tall-window rationale: `open_tall_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_pac_steps_zero(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-pac-steps",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-pac-steps",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","pacPeriod":0.001,"pacHarmonics":1,"pacInputSource":"VPROBE","pacStartFrequency":200,"pacStopFrequency":20000,"pacPoints":3,"pacSteps":0}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-pac-steps", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-experiment-pac-toggle").selected(),
+                Some(true),
+                "queued pac-steps group turns the pac toggle on at form creation"
+            );
+        })
+        .unwrap();
+
+        let (steps_text, pac) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.simulate_trajectory_steps.read(app).value().to_string(),
+                form.experiment_pac_measure,
+            )
+        });
+        assert_eq!(
+            steps_text, "0",
+            "queued explicit pacSteps 0 seeds the steps field verbatim"
+        );
+        assert!(pac, "queued pac group seeds the pac toggle on");
     }
 
     /// PNoise toggle on with blank/invalid fields (blank period,
@@ -110012,6 +111761,7 @@ END LIBRARY
             simulate_pxf_input_sources: "".to_string(),
             experiment_pxf_measure: false,
             simulate_pnoise_freq: "".to_string(),
+            simulate_trajectory_steps: "".to_string(),
             experiment_pnoise_measure: false,
             simulate_model_package: SimulationModelPackageChoice::Level1,
             simulate_structural_package: SimulationStructuralPackageChoice::Sky130,
