@@ -319,6 +319,123 @@ fn g1b_large_lo_lti_circuit_matches_op_noise() {
 }
 
 #[test]
+fn diode_zero_lo_limit_approaches_op_noise_quadratically() {
+    // G1a-style zero-LO gate for the diode shot+thermal term: a
+    // diode-to-ground stage (100 k bias resistor from the sine LO,
+    // default Shockley card) biased at vd = 0.5 V, below
+    // vcrit = 0.7299 V (asserted with the full LO amplitude as a
+    // crude swing bound; the diode swing itself is ~0.09 * eps).
+    // As eps -> 0 the trajectory, J(t) and the diode intensity
+    // 2 q |Id(t)| + 4 k T gd(t) become constant and PNoise must
+    // tend to the diode-inclusive OP noise density. The density is
+    // even in eps, so the deviation shrinks ~4x per halving
+    // (asserted in [2, 8] as in G1a). Nominal T throughout (the
+    // at-temperature diode evaluator and the OP evaluator coincide
+    // there, xti = 0 card); flicker zeroed on the OP side.
+    // Conservative accuracy at H = 10: at Moderate/H = 5 the HB
+    // trajectory tolerance perturbs one halving step (measured
+    // shrink 8.84 at eps 0.02 -> 0.01, hb_residual 0.82), and the
+    // Conservative tail gate refuses H = 5 on this fixture; at
+    // Conservative/H = 10 the shrink ratios measure 4.03/4.01/4.00.
+    let model = DiodeModel::default();
+    let resistance = 100_000.0;
+    let vd_target = 0.5;
+    let vt = model.emission * model.thermal_voltage;
+    let vcrit = vt * (vt / (2.0_f64.sqrt() * model.saturation_current)).ln();
+    let exponential = (vd_target / vt).exp();
+    let i_target = model.saturation_current * (exponential - 1.0);
+    let g_target = model.saturation_current / vt * exponential;
+    let offset = vd_target + i_target * resistance;
+    println!(
+        "diode zero-LO fixture: offset={offset:e} Id(0.5V)={i_target:e} \
+         gd(0.5V)={g_target:e} vcrit={vcrit:e}"
+    );
+    assert!(
+        vd_target + 0.04 < vcrit,
+        "diode swing must stay below the evaluator cap: vd={vd_target} vcrit={vcrit:e}"
+    );
+    let frequency = 1.3e6;
+    let amplitudes = [0.04, 0.02, 0.01, 0.005];
+    let mut deviations: Vec<f64> = Vec::new();
+    for &eps in &amplitudes {
+        let mut circuit = Circuit::new();
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_waveform(
+            "VIN",
+            input,
+            ground,
+            Waveform::Sine {
+                offset,
+                amplitude: eps,
+                frequency: 1.0e6,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+        circuit.resistor("R1", input, output, resistance);
+        circuit.diode("D1", output, ground, model);
+        let solution = circuit
+            .periodic_noise(
+                &pnoise_options(1.0e-6, 10, "out", &[frequency]),
+                AccuracyMode::Conservative,
+            )
+            .unwrap();
+        assert_eq!(solution.included_sources, vec!["R1", "D1"]);
+        assert_eq!(
+            solution.included_source_classes,
+            vec!["resistor thermal", "diode shot+thermal"]
+        );
+        let op = circuit
+            .noise_with_parameters("out", "VIN", frequency, frequency, 1, &thermal_noise())
+            .unwrap();
+        let op_density = op.output_density[0];
+        let deviation = (solution.output_density[0] - op_density) / op_density;
+        deviations.push(deviation);
+        println!(
+            "diode zero-LO eps={eps:e}: pnoise={:e} diag={:e} cross_frac={:e} \
+             op={op_density:e} rel_dev={deviation:e} residual={:e} tail={:e} \
+             hb_residual={:e}",
+            solution.output_density[0],
+            solution.diagonal_density[0],
+            solution.cross_term_fraction[0],
+            solution.residual_ratio,
+            solution.tail_ratio,
+            solution.hb_residual_ratio,
+        );
+        assert!(solution.residual_ratio <= 1.0);
+        assert!(op_density > 0.0 && solution.output_density[0] > 0.0);
+    }
+    for pair in deviations.windows(2) {
+        let (larger, smaller) = (pair[0].abs(), pair[1].abs());
+        let ratio = larger / smaller;
+        println!(
+            "diode zero-LO shrink ratio: {larger:e} -> {smaller:e} = ratio {ratio:e} \
+             (quadratic theory 4)"
+        );
+        assert!(
+            (2.0..=8.0).contains(&ratio),
+            "deviation shrink ratio {ratio:e} outside factor-2 band around quadratic 4"
+        );
+    }
+    let cumulative = deviations[0].abs() / deviations[3].abs();
+    println!(
+        "diode zero-LO cumulative shrink eps=0.04 -> 0.005: {cumulative:e} \
+         (quadratic theory 64); smallest-eps deviation = {:e}",
+        deviations[3].abs()
+    );
+    assert!(
+        cumulative >= 32.0,
+        "cumulative shrink {cumulative:e} below half the quadratic 64"
+    );
+    assert!(
+        deviations[3].abs() < deviations[0].abs(),
+        "smallest-eps deviation must be the smallest"
+    );
+}
+
+#[test]
 fn g2_intensity_sampling_pss_sample_doubling() {
     // Public-API M-vs-2M analogue (PAC S4): a SWITCHING fixture
     // (gate LO crossing threshold, RS = 500 ohm source
@@ -456,11 +573,15 @@ fn g3_positivity_integration_and_metadata() {
     println!("G3: integrate() = {integrated:e} V^2 (finite, positive expected)");
     assert!(integrated.is_finite() && integrated > 0.0);
 
-    // Excluded-by-name metadata on the biased diode detector
-    // (PAC fixture shape): resistors included, diode and
-    // capacitor excluded by name/class. Liberal accuracy (the
-    // Moderate HB tail gate refuses this fixture's spectrum,
-    // as recorded in tests/pac.rs S2).
+    // Included/excluded metadata on the biased diode detector
+    // (PAC fixture shape): resistors and the diode (shot+thermal)
+    // included, capacitor excluded by name/class. Liberal accuracy
+    // (the Moderate HB tail gate refuses this fixture's spectrum,
+    // as recorded in tests/pac.rs S2). This is the switching-diode
+    // fixture: the diode voltage swings ~0.36..0.60 V along the
+    // trajectory (below vcrit = 0.7299 V for the default card), so
+    // the diode intensity genuinely varies per sample; the sanity
+    // gate is finite, positive full/diagonal densities.
     let mut detector = Circuit::new();
     let input = detector.node("in");
     let output = detector.node("out");
@@ -499,14 +620,25 @@ fn g3_positivity_integration_and_metadata() {
         det_solution.included_source_classes,
         det_solution.excluded_source_classes,
     );
-    assert_eq!(det_solution.included_sources, vec!["R1", "R2"]);
-    assert_eq!(det_solution.excluded_sources, vec!["D1", "C1"]);
+    assert_eq!(det_solution.included_sources, vec!["R1", "D1", "R2"]);
     assert_eq!(
-        det_solution.excluded_source_classes,
-        vec!["diode", "capacitor"]
+        det_solution.included_source_classes,
+        vec!["resistor thermal", "diode shot+thermal"]
     );
-    assert_eq!(det_solution.excluded_source_count, 2);
-    assert!(det_solution.output_density[0] >= 0.0);
+    assert_eq!(det_solution.included_source_count, 3);
+    assert_eq!(det_solution.excluded_sources, vec!["C1"]);
+    assert_eq!(det_solution.excluded_source_classes, vec!["capacitor"]);
+    assert_eq!(det_solution.excluded_source_count, 1);
+    assert!(
+        det_solution.output_density[0] > 0.0
+            && det_solution.output_density[0].is_finite()
+            && det_solution.diagonal_density[0] > 0.0
+            && det_solution.diagonal_density[0].is_finite(),
+        "switching diode detector intensities must sample to finite \
+         positive densities: full={:e} diag={:e}",
+        det_solution.output_density[0],
+        det_solution.diagonal_density[0]
+    );
 }
 
 #[test]

@@ -825,8 +825,8 @@ pub(crate) struct NoiseIntensity {
 /// parallel intensity seam next to [`sample_device_terms`]: it
 /// returns one [`NoiseIntensity`] per included element, in circuit
 /// element order (resistors, Level-1 MOSFETs, BSIM4-subset
-/// MOSFETs), so position `i` of the returned vector names the same
-/// element at every sample of a trajectory.
+/// MOSFETs, Shockley diodes), so position `i` of the returned vector
+/// names the same element at every sample of a trajectory.
 ///
 /// Intensities (thermal only, one-sided A^2/Hz):
 ///
@@ -848,6 +848,15 @@ pub(crate) struct NoiseIntensity {
 ///   [`sample_device_terms`] evaluates it; the card oxide
 ///   capacitance is not needed for thermal noise (`gamma` is the
 ///   global [`NoiseParameters::gamma`]).
+/// - Shockley diode: `2 q |Id(t)| + 4 k T gd(t)`, from anode to
+///   cathode, with `(Id(t), gd(t))` from
+///   [`diode_current_at_temperature`] at the sample diode voltage
+///   and the context temperature -- the same evaluator and
+///   temperature as the conduction stamp in
+///   [`sample_device_terms`], and the same shared
+///   [`crate::noise::diode_noise_psd`] formula (including its
+///   returned-conductance choice) as the OP noise diode arm. No
+///   flicker term exists for the diode (none is modeled anywhere).
 ///
 /// `T` is the HB context temperature
 /// ([`HbContext::temperature_k`], the circuit effective
@@ -857,7 +866,7 @@ pub(crate) struct NoiseIntensity {
 /// by the caller), and the flicker fields (`flicker_kf`,
 /// `flicker_af`, `oxide_capacitance`) are ignored entirely:
 /// flicker is excluded from the spike's thermal-only slice.
-/// Diodes, capacitors, inductors, independent sources, and
+/// Capacitors, inductors, independent sources, and
 /// Verilog-A instances contribute no intensity here (they are
 /// noiseless in the [`crate::noise`] model as well). The signed
 /// `gm` is used exactly as [`crate::noise`] uses it (no absolute
@@ -929,6 +938,26 @@ pub(crate) fn sample_noise_intensities(
                     from: *drain,
                     to: *source,
                     white_t: four_kt * noise.gamma * point.gm,
+                });
+            }
+            Element::Diode {
+                anode,
+                cathode,
+                model,
+                ..
+            } => {
+                let vd = sample_node_voltage(xm, node_count, *anode)
+                    - sample_node_voltage(xm, node_count, *cathode);
+                let (current, conductance) =
+                    diode_current_at_temperature(vd, model, context.temperature_k);
+                intensities.push(NoiseIntensity {
+                    from: *anode,
+                    to: *cathode,
+                    white_t: crate::noise::diode_noise_psd(
+                        current,
+                        conductance,
+                        context.temperature_k,
+                    ),
                 });
             }
             _ => {}

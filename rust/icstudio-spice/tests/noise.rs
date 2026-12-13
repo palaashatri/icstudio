@@ -2,12 +2,14 @@
 //! noise, RC shaping and `kT/C` integration, MOSFET thermal noise versus
 //! `gm`, the 1/f slope of flicker noise, and input referral.
 
-use icstudio_spice::{Circuit, Complex, MosfetModel, NoiseParameters};
+use icstudio_spice::{Circuit, Complex, DiodeModel, MosfetModel, NoiseParameters};
 
 /// Nominal temperature of the reference engine (K).
 const TEMPERATURE: f64 = 300.15;
 /// Boltzmann constant (J/K).
 const BOLTZMANN: f64 = 1.380_649e-23;
+/// Elementary charge (C, exact SI).
+const ELECTRON_CHARGE: f64 = 1.602_176_634e-19;
 
 fn relative(actual: f64, expected: f64) -> f64 {
     (actual - expected).abs() / expected.abs().max(1e-30)
@@ -171,4 +173,242 @@ fn input_referred_noise_is_output_over_gain_squared() {
             output / gain
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// Diode shot + thermal noise: `S = 2 q |Id| + 4 k T gd` (A^2/Hz).
+//
+// Closed forms below are derived in-test from the `DiodeModel` fields
+// only (uncapped Shockley law for the `xti = 0` fixtures):
+// `Id = Is (exp(vd / (N Vt)) - 1)`, `gd = Is / (N Vt) exp(vd / (N Vt))`,
+// valid for `-100 N Vt < vd < vcrit` with
+// `vcrit = N Vt ln(N Vt / (sqrt(2) Is))` (asserted at every bias).
+// The engine evaluator is never called to build an expectation.
+// ---------------------------------------------------------------------
+
+fn diode_vcrit(model: &DiodeModel) -> f64 {
+    let vt = model.emission * model.thermal_voltage;
+    vt * (vt / (2.0_f64.sqrt() * model.saturation_current)).ln()
+}
+
+fn diode_closed_form(model: &DiodeModel, vd: f64) -> (f64, f64) {
+    assert_eq!(model.xti, 0.0, "fixtures keep Is temperature-independent");
+    let vt = model.emission * model.thermal_voltage;
+    assert!(
+        vd > -100.0 * vt && vd < diode_vcrit(model),
+        "closed form gated to the uncapped region: vd={vd:e} vcrit={:e}",
+        diode_vcrit(model)
+    );
+    let exponential = (vd / vt).exp();
+    (
+        model.saturation_current * (exponential - 1.0),
+        model.saturation_current / vt * exponential,
+    )
+}
+
+/// Bias resistor + diode-to-ground fixture: `VIN` (the noise gain
+/// reference, at `bias`) -> `R1` -> `out`, diode `out` -> ground.
+/// Small-signal (output node, `in` AC-grounded by the ideal source):
+/// total conductance at `out` is `1/R1 + gd`, so either current source
+/// (the resistor's own, or the diode's anode->cathode) reaches `out`
+/// with `|Z| = 1 / (1/R1 + gd)`, and the expected density is
+/// `|Z|^2 (4 k T / R1 + S_diode)` -- derived here, not via engine AC.
+fn diode_to_ground(model: DiodeModel, resistance: f64, bias: f64) -> (Circuit, usize) {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source_ac("VIN", input, ground, bias, Complex::real(1.0));
+    circuit.resistor("R1", input, output, resistance);
+    circuit.diode("D1", output, ground, model);
+    (circuit, output)
+}
+
+fn expected_diode_density(model: &DiodeModel, resistance: f64, vd: f64) -> (f64, f64, f64, f64) {
+    let (current, conductance) = diode_closed_form(model, vd);
+    let diode_psd =
+        2.0 * ELECTRON_CHARGE * current.abs() + 4.0 * BOLTZMANN * TEMPERATURE * conductance;
+    let transfer = 1.0 / (1.0 / resistance + conductance);
+    let expected = transfer * transfer * (4.0 * BOLTZMANN * TEMPERATURE / resistance + diode_psd);
+    (expected, current, conductance, diode_psd)
+}
+
+/// Scalar KCL solve `(bias - vd)/R = Id(vd)` by bisection (monotone),
+/// independent of the engine operating-point solver.
+fn solve_diode_bias(model: &DiodeModel, resistance: f64, bias: f64, lo: f64, hi: f64) -> f64 {
+    let residual = |vd: f64| (bias - vd) / resistance - diode_closed_form(model, vd).0;
+    assert!(
+        residual(lo) > 0.0 && residual(hi) < 0.0,
+        "bisection bracket [{lo:e}, {hi:e}] does not straddle the bias point"
+    );
+    let (mut lo, mut hi) = (lo, hi);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if residual(mid) > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+#[test]
+fn diode_zero_bias_noise_matches_4kt_g0_closed_form() {
+    // Zero-bias limit: Id = 0, so the shot term vanishes and
+    // S = 4 k T g0 with g0 = Is / (N Vt) derived here from the model
+    // fields (xti = 0 fixture, so Is is the field value at any T).
+    // Is = 1e-4 makes g0 = 3.87e-3 S comparable to 1/R1 = 1e-3 S, so
+    // the diode term carries most of the output density and omitting
+    // it would fail this gate by ~1e5x the tolerance band.
+    let model = DiodeModel {
+        saturation_current: 1.0e-4,
+        ..DiodeModel::default()
+    };
+    let resistance = 1_000.0;
+    let (circuit, output) = diode_to_ground(model, resistance, 0.0);
+    let op = circuit.operating_point().unwrap();
+    let vd_op = op.voltage_at(output);
+    println!("diode zero-bias: OP vd = {vd_op:e} (expect 0)");
+    assert!(
+        vd_op.abs() < 1e-9,
+        "zero-bias fixture must sit at vd=0: {vd_op:e}"
+    );
+
+    let g0 = model.saturation_current / (model.emission * model.thermal_voltage);
+    let diode_psd = 4.0 * BOLTZMANN * TEMPERATURE * g0; // Id = 0: no shot term
+    let transfer = 1.0 / (1.0 / resistance + g0);
+    let expected = transfer * transfer * (4.0 * BOLTZMANN * TEMPERATURE / resistance + diode_psd);
+    let diode_fraction = diode_psd / (4.0 * BOLTZMANN * TEMPERATURE / resistance + diode_psd);
+    println!(
+        "diode zero-bias: g0={g0:e} S_diode={diode_psd:e} diode_fraction={diode_fraction:e} \
+         expected={expected:e}"
+    );
+    assert!(diode_fraction > 0.5, "fixture must be diode-dominated");
+
+    let result = circuit.noise("out", "VIN", 1.0e3, 1.0e3, 1).unwrap();
+    let actual = result.output_density[0];
+    println!(
+        "diode zero-bias: actual={actual:e} rel_dev={:e}",
+        relative(actual, expected)
+    );
+    assert!(
+        relative(actual, expected) < 1e-6,
+        "zero-bias diode noise: expected {expected:e} (4kT g0 closed form), got {actual:e}"
+    );
+}
+
+#[test]
+fn diode_forward_bias_noise_matches_shot_plus_thermal() {
+    // Forward bias at a target vd = 0.5 V, below vcrit = 0.7299 V for
+    // the default card (asserted). The bias source is set from the
+    // in-test closed-form current at the target so the operating
+    // point lands on it; the expectation then uses the in-test scalar
+    // KCL solution (bisection), cross-checked against the engine OP.
+    let model = DiodeModel::default();
+    let resistance = 100_000.0;
+    let vd_target = 0.5;
+    let vcrit = diode_vcrit(&model);
+    assert!(
+        vd_target < vcrit,
+        "forward gate must stay below the evaluator cap: vd={vd_target} vcrit={vcrit:e}"
+    );
+    let (i_target, _) = diode_closed_form(&model, vd_target);
+    let bias = vd_target + i_target * resistance;
+    let (circuit, output) = diode_to_ground(model, resistance, bias);
+
+    let vd = solve_diode_bias(&model, resistance, bias, -1.0, 0.7);
+    let vd_op = circuit.operating_point().unwrap().voltage_at(output);
+    let (expected, current, conductance, diode_psd) =
+        expected_diode_density(&model, resistance, vd);
+    let shot = 2.0 * ELECTRON_CHARGE * current.abs();
+    let thermal = 4.0 * BOLTZMANN * TEMPERATURE * conductance;
+    println!(
+        "diode forward: bias={bias:e} vd_kcl={vd:e} vd_op={vd_op:e} vcrit={vcrit:e} \
+         Id={current:e} gd={conductance:e} shot={shot:e} thermal={thermal:e} \
+         shot_frac={:e} expected={expected:e}",
+        shot / diode_psd
+    );
+    assert!(
+        (vd_op - vd).abs() < 1e-6,
+        "engine OP vd {vd_op:e} vs in-test KCL vd {vd:e}"
+    );
+    assert!(
+        shot / diode_psd > 0.1 && thermal / diode_psd > 0.1,
+        "both shot and thermal terms must be exercised at this bias"
+    );
+
+    // White only (diode flicker is not modeled): density is flat.
+    for frequency in [1.0e3, 1.0e6] {
+        let result = circuit
+            .noise("out", "VIN", frequency, frequency, 1)
+            .unwrap();
+        let actual = result.output_density[0];
+        println!(
+            "diode forward f={frequency:e}: actual={actual:e} rel_dev={:e}",
+            relative(actual, expected)
+        );
+        assert!(
+            relative(actual, expected) < 1e-6,
+            "forward diode noise at {frequency} Hz: expected {expected:e}, got {actual:e}"
+        );
+    }
+}
+
+#[test]
+fn diode_reverse_bias_noise_is_the_shot_floor() {
+    // Reverse bias: |Id| saturates at Is and gd -> ~0, so
+    // S -> 2 q Is (shot), with the exact closed-form value gated.
+    // Is = 1e-5 with R1 = 1e3 makes the diode shot term ~16% of the
+    // total output density, so omitting it fails by ~1e5x the band.
+    let model = DiodeModel {
+        saturation_current: 1.0e-5,
+        ..DiodeModel::default()
+    };
+    let resistance = 1_000.0;
+    let bias = -0.5;
+    let (circuit, output) = diode_to_ground(model, resistance, bias);
+    let vd = solve_diode_bias(&model, resistance, bias, -1.0, 0.1);
+    let vd_op = circuit.operating_point().unwrap().voltage_at(output);
+    let (expected, current, conductance, diode_psd) =
+        expected_diode_density(&model, resistance, vd);
+    let shot = 2.0 * ELECTRON_CHARGE * current.abs();
+    let thermal = 4.0 * BOLTZMANN * TEMPERATURE * conductance;
+    let resistor_psd = 4.0 * BOLTZMANN * TEMPERATURE / resistance;
+    println!(
+        "diode reverse: vd_kcl={vd:e} vd_op={vd_op:e} Id={current:e} gd={conductance:e} \
+         shot={shot:e} thermal={thermal:e} shot_frac_of_diode={:e} \
+         diode_frac_of_total={:e} expected={expected:e}",
+        shot / diode_psd,
+        diode_psd / (resistor_psd + diode_psd)
+    );
+    assert!(
+        (vd_op - vd).abs() < 1e-6,
+        "engine OP vd {vd_op:e} vs in-test KCL vd {vd:e}"
+    );
+    assert!(
+        relative(current.abs(), model.saturation_current) < 1e-6,
+        "reverse current must sit at the saturation floor: {current:e}"
+    );
+    assert!(
+        shot / diode_psd > 1.0 - 1e-6,
+        "reverse diode PSD must be shot-dominated: shot fraction {:e}",
+        shot / diode_psd
+    );
+    assert!(
+        diode_psd / (resistor_psd + diode_psd) > 0.05,
+        "fixture must resolve the diode shot term against the resistor noise"
+    );
+
+    let result = circuit.noise("out", "VIN", 1.0e3, 1.0e3, 1).unwrap();
+    let actual = result.output_density[0];
+    println!(
+        "diode reverse: actual={actual:e} rel_dev={:e} (2qIs floor = {:e})",
+        relative(actual, expected),
+        2.0 * ELECTRON_CHARGE * model.saturation_current
+    );
+    assert!(
+        relative(actual, expected) < 1e-6,
+        "reverse diode noise: expected {expected:e}, got {actual:e}"
+    );
 }

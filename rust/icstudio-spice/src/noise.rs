@@ -12,9 +12,9 @@
 //!
 //! # Noise sources
 //!
-//! Only resistors and MOSFETs contribute in this reference implementation;
-//! ideal sources, capacitors, inductors, the Shockley diode, and Verilog-A
-//! instances are noiseless.
+//! Only resistors, MOSFETs, and Shockley diodes contribute in this
+//! reference implementation; ideal sources, capacitors, inductors, and
+//! Verilog-A instances are noiseless.
 //!
 //! - **Resistor thermal noise** (Nyquist): a current source across the
 //!   resistor with `S = 4 k T / R` (A^2/Hz).
@@ -29,9 +29,17 @@
 //!   `Cox` is [`NoiseParameters::oxide_capacitance`] (the Level-1 card has no
 //!   oxide thickness), while a [`crate::Element::Bsim4Mosfet`] uses its own
 //!   `TOXE` and `L`.
+//! - **Diode shot and thermal noise**: a current source from anode to
+//!   cathode with the white density
+//!   `S = 2 q |Id| + 4 k T gd` (A^2/Hz; `q` is [`ELECTRON_CHARGE`]),
+//!   where `Id` and `gd` are the diode current and conductance at the
+//!   operating point from the at-temperature evaluator (see
+//!   `diode_noise_psd` for the derivation and the conductance-source
+//!   decision). There is no diode flicker term: diode 1/f noise is not
+//!   modeled anywhere in this engine, so the flicker density is zero.
 //!
 //! The absolute drain current is used, so the equations apply to both
-//! polarities.
+//! polarities. The absolute diode current is used for the same reason.
 //!
 //! # Input-referred noise
 //!
@@ -47,11 +55,12 @@
 //! A single frequency point has zero bandwidth and integrates to zero.
 
 use crate::{
-    Circuit, Complex, Element, SimError, ac_frequencies, bsim4_operating_point, invalid,
-    linalg::solve_complex, mosfet_operating_point,
+    Circuit, Complex, Element, SimError, ac_frequencies, bsim4_operating_point,
+    diode_current_at_temperature, invalid, linalg::solve_complex, mosfet_operating_point,
 };
 use icstudio_models::{
-    BOLTZMANN_CONSTANT, NOMINAL_TEMPERATURE_K, OXIDE_RELATIVE_PERMITTIVITY, VACUUM_PERMITTIVITY,
+    BOLTZMANN_CONSTANT, ELECTRON_CHARGE, NOMINAL_TEMPERATURE_K, OXIDE_RELATIVE_PERMITTIVITY,
+    VACUUM_PERMITTIVITY,
 };
 
 /// Default long-channel white-noise coefficient `gamma` (dimensionless).
@@ -146,8 +155,8 @@ pub struct NoiseResult {
 
 /// One independent noise current source between two nodes.
 ///
-/// Its power density is `white + flicker / f` in A^2/Hz. Resistors are pure
-/// white; MOSFETs carry both terms.
+/// Its power density is `white + flicker / f` in A^2/Hz. Resistors and
+/// diodes are pure white; MOSFETs carry both terms.
 struct NoiseSource {
     from: usize,
     to: usize,
@@ -337,11 +346,96 @@ impl Circuit {
                         ),
                     });
                 }
+                Element::Diode {
+                    anode,
+                    cathode,
+                    model,
+                    ..
+                } => {
+                    let vd = point.voltage_at(*anode) - point.voltage_at(*cathode);
+                    // At-temperature evaluator at the circuit-effective
+                    // temperature: the same temperature (and the same
+                    // returned conductance) the AC stamp uses, exactly
+                    // as the BSIM4 arm above uses its temperature-
+                    // adjusted card. This avoids importing the
+                    // Level-1 arm's nominal-temperature evaluator
+                    // inconsistency into the diode term. The `4 k T`
+                    // prefactor inside `diode_noise_psd` follows
+                    // `parameters.temperature_k`, like every other arm;
+                    // via `noise()` that is the circuit temperature, so
+                    // the two temperatures coincide on the default path.
+                    let (current, conductance) =
+                        diode_current_at_temperature(vd, model, self.effective_temperature_k());
+                    sources.push(NoiseSource {
+                        from: *anode,
+                        to: *cathode,
+                        white: diode_noise_psd(current, conductance, parameters.temperature_k),
+                        flicker: 0.0,
+                    });
+                }
                 _ => {}
             }
         }
         sources
     }
+}
+
+/// One-sided white-noise current PSD (A^2/Hz) of a Shockley diode at
+/// bias current `current_a` (A, anode-to-cathode sign) and conductance
+/// `conductance_s` (S):
+///
+/// `S = 2 q |Id| + 4 k T gd`
+///
+/// Derivation (textbook diode noise, clean-room public knowledge; this
+/// is the single formula shared by the OP [`Circuit::noise`] diode arm
+/// and the periodic-noise intensity seam, so the two cannot drift):
+///
+/// - **Shot term `2 q |Id|`**: charge crossing the junction is
+///   discrete; full shot noise (Fano factor 1, no suppression or
+///   excess generation-recombination model -- the card carries no such
+///   parameters) has the one-sided PSD `2 q |I|` for a Poisson carrier
+///   stream of mean current `|Id|`. The absolute value covers reverse
+///   bias, where `|Id|` saturates near the (temperature-scaled)
+///   saturation current and this term is the reverse-bias noise floor.
+/// - **Thermal term `4 k T gd`**: Johnson-Nyquist noise of the diode's
+///   incremental conductance `gd` (a resistance `1/gd`). At equilibrium
+///   (`Id = 0`) the shot term vanishes and `S = 4 k T g0` with
+///   `g0 = Is / (N Vt)` from the evaluator derivative at zero bias --
+///   exactly the fluctuation-dissipation requirement for a conductance
+///   `g0` at temperature `T`, so there is no double counting at
+///   equilibrium. The two contributions are modeled as uncorrelated
+///   and their PSDs add.
+/// - **No flicker term**: diode 1/f noise is excluded everywhere (the
+///   callers stamp `flicker = 0` / no flicker field).
+///
+/// Conductance source (decision): `gd` is the conductance *returned by
+/// the diode evaluator* ([`diode_current_at_temperature`]), the same
+/// value the AC stamp linearises with. Below the evaluator's critical
+/// voltage `vcrit` the returned conductance is the exact analytic
+/// derivative `Is/vt * exp(v/vt)` of the returned current (measured
+/// against central finite differences of the evaluator formula for
+/// this change: agreement to finite-difference precision throughout
+/// the uncapped region, e.g. rel. diff ~3e-10 at 0.3-0.7 V for the
+/// default card), so there the choice is unambiguous. Above `vcrit` the
+/// evaluator caps the exponential for Newton bounding: the capped
+/// current's true derivative is zero, but the returned conductance
+/// stays at the cap value `1/sqrt(2)` S and that returned value is
+/// what the AC matrix stamps -- using the true derivative there would
+/// pair a transfer computed with the stamped conductance against a
+/// noise source claiming zero thermal conductance. (The HB Newton
+/// Jacobian deliberately uses zero in the cap because a Jacobian must
+/// be the derivative of the residual actually evaluated; that is a
+/// solver quantity, not the small-signal stamp.) The cap region is a
+/// model artifact beyond `vcrit`; the noise there follows the
+/// stamp-conductance convention above and the analytic gates keep
+/// `vd < vcrit`. `temperature_k` is the temperature of the `4 k T`
+/// prefactor supplied by the caller (OP: `NoiseParameters` temperature;
+/// periodic noise: the HB-context temperature, which is also the
+/// evaluator temperature there). `q` is [`ELECTRON_CHARGE`]
+/// (1.602176634e-19 C, exact SI, from `icstudio-models`).
+pub(crate) fn diode_noise_psd(current_a: f64, conductance_s: f64, temperature_k: f64) -> f64 {
+    2.0 * ELECTRON_CHARGE * current_a.abs()
+        + 4.0 * BOLTZMANN_CONSTANT * temperature_k * conductance_s
 }
 
 /// Flicker-noise current density numerator `KF |Id|^AF / (Cox L^2)` (A^2).

@@ -51,7 +51,9 @@
 //! seam `sample_noise_intensities` (resistor
 //! `4 k T / R`; Level-1 MOSFET `4 k T gamma gm(t)` via the
 //! at-temperature evaluator at the context temperature; BSIM4
-//! `4 k T gamma gm(t)` via the temperature-adjusted card; `T` is
+//! `4 k T gamma gm(t)` via the temperature-adjusted card; diode
+//! `2 q |Id(t)| + 4 k T gd(t)` via the at-temperature evaluator,
+//! sharing the OP-noise formula; `T` is
 //! the HB context temperature and `gamma` is the global
 //! [`NoiseParameters::gamma`]). Their complex Fourier
 //! coefficients `S~_{i,q}`, `q = -2H..=2H`, are computed with the
@@ -174,15 +176,17 @@
 //!
 //! ## Scope and named rejections
 //!
-//! Thermal (white) noise only. Flicker is EXCLUDED in this spike:
+//! White noise only (resistor/MOSFET thermal, diode shot+thermal).
+//! Flicker is EXCLUDED in this spike:
 //! [`NoiseParameters::flicker_kf`], [`NoiseParameters::flicker_af`]
 //! and [`NoiseParameters::oxide_capacitance`] are validated but
 //! ignored, and `NoiseParameters::temperature_k` is validated but
 //! superseded by the HB context temperature for every `4 k T`
 //! prefactor (see `sample_noise_intensities`); only
 //! `gamma` is consumed. Included source classes: resistors,
-//! Level-1 MOSFETs, BSIM4-subset MOSFETs (thermal). Excluded BY
-//! NAME classes: the Shockley diode, capacitors, inductors, and
+//! Level-1 MOSFETs, BSIM4-subset MOSFETs (thermal), Shockley diodes
+//! (shot+thermal). Excluded BY
+//! NAME classes: capacitors, inductors, and
 //! Verilog-A instances are noiseless here exactly as in
 //! [`crate::noise`]; independent voltage/current sources are
 //! drives, not noise-source candidates, and appear in neither
@@ -340,9 +344,10 @@ impl PnoiseOptions {
 /// the module docs).
 ///
 /// Metadata: `included_sources`/`excluded_sources` are the
-/// element names of the included (thermal-noise) classes --
-/// resistors, Level-1 MOSFETs, BSIM4-subset MOSFETs -- and of
-/// the excluded-by-name classes -- diodes, capacitors,
+/// element names of the included (white-noise) classes --
+/// resistors, Level-1 MOSFETs, BSIM4-subset MOSFETs, Shockley
+/// diodes (shot+thermal) -- and of
+/// the excluded-by-name classes -- capacitors,
 /// inductors, Verilog-A instances -- in element order;
 /// `*_source_count` are their lengths and
 /// `*_source_classes` the class names actually present, in
@@ -425,7 +430,7 @@ fn source_metadata(circuit: &Circuit) -> (Vec<String>, Vec<String>, Vec<String>,
             Element::Resistor { name, .. } => (name.clone(), true, "resistor thermal"),
             Element::Mosfet { name, .. } => (name.clone(), true, "Level-1 MOSFET thermal"),
             Element::Bsim4Mosfet { name, .. } => (name.clone(), true, "BSIM4 MOSFET thermal"),
-            Element::Diode { name, .. } => (name.clone(), false, "diode"),
+            Element::Diode { name, .. } => (name.clone(), true, "diode shot+thermal"),
             Element::Capacitor { name, .. } => (name.clone(), false, "capacitor"),
             Element::Inductor { name, .. } => (name.clone(), false, "inductor"),
             Element::VerilogA { name, .. } => (name.clone(), false, "Verilog-A"),
