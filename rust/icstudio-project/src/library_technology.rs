@@ -48,6 +48,18 @@
 //!
 //! # Crash window and branch semantics
 //!
+//! Direct saves ([`LibraryTechnologies::save`]) refuse with a named
+//! error while a manager-journal intent (`revision-*.mgrready`
+//! under `.icstudio/journal`, published by `icstudio-command`'s
+//! manager commits) is pending recovery, mirroring the
+//! manager-commit recovery gate: a direct write must never land on
+//! registries a committed manager operation has not finished
+//! updating, only for the intent's roll-forward to silently
+//! overwrite it. The journal-owned after-image saves (manager
+//! commit step 4 and recovery roll-forward) use
+//! [`LibraryTechnologies::save_journaled`] instead; see its
+//! documentation.
+//!
 //! This registry is **not transactional** with the authoritative project
 //! snapshot (`project.icst`): it is a separate file, saved separately.
 //! A crash between saving the snapshot and saving this registry can
@@ -69,7 +81,7 @@ use std::path::{Path, PathBuf};
 
 use icstudio_platform::json::{JsonValue, escape, parse};
 
-use crate::store::{ProjectStore, replace_atomic};
+use crate::store::{ProjectStore, ensure_no_pending_manager_intent, replace_atomic};
 use crate::{LayoutStore, LayoutStoreError, LinkKind, Project, ProjectNames, ViewLinks};
 
 /// File name of the persisted library-technology registry inside `.icstudio`.
@@ -215,7 +227,60 @@ impl LibraryTechnologies {
     /// Persists `registry` to `<root>/.icstudio/library-technology.json`
     /// atomically (temporary file, fsync, rename), creating `.icstudio`
     /// if needed.
+    ///
+    /// This is the direct-writer entry point (CLI/MCP/UI attach,
+    /// detach, and technology-toggle flows): it refuses with a
+    /// named [`LibraryTechnologiesError::Io`] (`InvalidData`,
+    /// "manager journal recovery pending: manager intent revision
+    /// <n> …") before touching anything when a manager-journal
+    /// intent is pending recovery under `root`, mirroring the
+    /// manager-commit gate in `icstudio-command`. The destination
+    /// file is left byte-identical and the intent is retained for
+    /// the next recovery (project open), after which the same save
+    /// proceeds. With no intent pending the write is byte-identical
+    /// to the legacy atomic save. Callers should hold the project
+    /// commit lock across their load-modify-save, as the surfaces
+    /// do, so the pending check cannot race a manager commit
+    /// publishing its intent.
     pub fn save(root: &Path, registry: &Self) -> Result<(), LibraryTechnologiesError> {
+        ensure_no_pending_manager_intent(root)?;
+        Self::save_inner(root, registry)
+    }
+
+    /// Instance form of [`LibraryTechnologies::save`]:
+    /// `registry.save_to(root)`. Same pending-intent refusal as
+    /// [`LibraryTechnologies::save`].
+    pub fn save_to(&self, root: &Path) -> Result<(), LibraryTechnologiesError> {
+        Self::save(root, self)
+    }
+
+    /// Journal-owned counterpart of [`LibraryTechnologies::save`]
+    /// (and [`LibraryTechnologies::save_journaled_to`] of
+    /// [`LibraryTechnologies::save_to`]): the same atomic write
+    /// with *no* pending-intent check.
+    ///
+    /// Only for the journal owners in `icstudio-command`: the
+    /// manager-commit step-4 fix-up save and recovery roll-forward.
+    /// Both hold the project commit lock, have passed the recovery
+    /// gate (or are the recovery), and persist the exact
+    /// after-images of the intent they own — refusing there would
+    /// deadlock the roll-forward against its own intent. Direct
+    /// writers must use [`LibraryTechnologies::save`] /
+    /// [`LibraryTechnologies::save_to`].
+    pub fn save_journaled(root: &Path, registry: &Self) -> Result<(), LibraryTechnologiesError> {
+        Self::save_inner(root, registry)
+    }
+
+    /// Instance form of [`LibraryTechnologies::save_journaled`]:
+    /// `registry.save_journaled_to(root)`. See that method's
+    /// documentation for who may call this.
+    pub fn save_journaled_to(&self, root: &Path) -> Result<(), LibraryTechnologiesError> {
+        Self::save_journaled(root, self)
+    }
+
+    /// The legacy atomic save body shared by the gated and
+    /// journal-owned entry points.
+    fn save_inner(root: &Path, registry: &Self) -> Result<(), LibraryTechnologiesError> {
         let state = ProjectStore::state_path(root);
         std::fs::create_dir_all(&state)?;
         let temporary = Self::temp_path(root);
@@ -233,11 +298,6 @@ impl LibraryTechnologies {
             return Err(LibraryTechnologiesError::Io(error));
         }
         Ok(())
-    }
-
-    /// Instance form of [`LibraryTechnologies::save`]: `registry.save_to(root)`.
-    pub fn save_to(&self, root: &Path) -> Result<(), LibraryTechnologiesError> {
-        Self::save(root, self)
     }
 
     /// Deterministic JSON rendering of the persisted file (2-space
@@ -996,6 +1056,54 @@ mod tests {
             LibraryTechnologies::from_json(&registry.to_json()).unwrap(),
             registry
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_refuses_while_manager_intent_pending_and_journaled_save_bypasses() {
+        let root = temporary("pending-intent-gate");
+        let mut registry = LibraryTechnologies::new();
+        registry.set("analog", "tech_a").unwrap();
+        // No journal directory at all: the gated save is the legacy
+        // atomic write.
+        registry.save_to(&root).unwrap();
+        let file = LibraryTechnologies::file_path(&root);
+        let before = std::fs::read(&file).unwrap();
+
+        // A published intent the project layer does not decode: it
+        // keys off the `.mgrready` file name only.
+        let journal = root.join(".icstudio").join("journal");
+        std::fs::create_dir_all(&journal).unwrap();
+        let intent = journal.join("revision-00000000000000000004.mgrready");
+        std::fs::write(&intent, "placeholder\n").unwrap();
+
+        registry.set("digital", "tech_d").unwrap();
+        let error = LibraryTechnologies::save(&root, &registry).unwrap_err();
+        assert!(
+            matches!(error, LibraryTechnologiesError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("manager journal recovery pending"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("revision 4"), "{error}");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(registry.save_to(&root).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        // The journal-owned bypass writes the same bytes.
+        registry.save_journaled_to(&root).unwrap();
+        let journaled = std::fs::read(&file).unwrap();
+        assert_ne!(journaled, before);
+
+        // Once the intent clears, the gated save proceeds and is
+        // byte-identical to the journaled write.
+        std::fs::remove_file(&intent).unwrap();
+        LibraryTechnologies::save(&root, &registry).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), journaled);
         let _ = std::fs::remove_dir_all(root);
     }
 

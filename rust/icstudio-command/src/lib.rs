@@ -513,7 +513,12 @@ impl Journal {
     /// recovery gate at the start of
     /// [`TransactionalProjectService::commit_manager_operation`] —
     /// retries it; manager commits refuse to proceed while an
-    /// intent is deferred. An undecodable intent file (impossible
+    /// intent is deferred, and direct registry saves
+    /// ([`ViewLinks::save`] / [`LibraryTechnologies::save`] in
+    /// `icstudio-project`) likewise refuse named (citing the
+    /// pending revision, destination untouched) while any intent
+    /// is pending, so a direct write can never be overwritten by
+    /// the deferred intent's later roll-forward. An undecodable intent file (impossible
     /// from a synced atomic publish; only external corruption) is
     /// removed without applying it, mirroring the existing handling
     /// of undecodable `.ready` records.
@@ -776,14 +781,19 @@ fn recover_locked(root: &Path) -> io::Result<bool> {
             let _ = std::fs::remove_file(path);
             continue;
         }
+        // Roll-forward is the journal-owned save: this intent is
+        // exactly what is being applied, so the direct-writer
+        // pending-intent gate in `save`/`save_to` must not refuse
+        // it (`save_journaled_to` bypasses that check; callers here
+        // hold the commit lock).
         let mut apply_failed = false;
         if let Some(links) = &view_links
-            && links.save_to(root).is_err()
+            && links.save_journaled_to(root).is_err()
         {
             apply_failed = true;
         }
         if let Some(registry) = &library_technologies
-            && registry.save_to(root).is_err()
+            && registry.save_journaled_to(root).is_err()
         {
             apply_failed = true;
         }
@@ -1013,23 +1023,35 @@ impl TransactionalProjectService {
     /// registries forward at the next open / manager commit. If
     /// the registry save keeps failing, recovery *defers* the
     /// intent (open still succeeds; see [`Journal::recover`]) and
-    /// manager commits refuse until it clears; the snapshot stays
+    /// manager commits and direct registry saves refuse until it
+    /// clears; the snapshot stays
     /// authoritative throughout, with stale registry entries
     /// ignored at resolve time. As a backstop the fix-up verbs
     /// remain idempotent (a copy onto an identical destination is
     /// skipped; a rename/drop with no source entries affects
-    /// nothing), so manual replay still converges.
+    /// nothing), so a manual replay after recovery still
+    /// converges (while the intent is pending, the gated direct
+    /// save refuses the replay — see the scope paragraph below).
     ///
     /// Scope of the guarantee: the intent covers the two registry
     /// files this path writes. Direct single-file registry writes
     /// elsewhere (link/unlink/technology assignment in the CLI,
-    /// MCP, and GUI crates) are atomic per file but do not publish
-    /// intents; a direct write interleaved with a *deferred*
-    /// intent can be overwritten when the intent later applies.
-    /// The plain snapshot-only [`TransactionalProjectService::commit`]
-    /// path likewise publishes no intent (it writes no registries);
-    /// a pending intent from an earlier manager operation still
-    /// applies at the next recovery, comparing revisions only.
+    /// MCP, and GUI crates) are atomic per file but publish no
+    /// intents of their own; the project-layer save choke point
+    /// ([`ViewLinks::save`] / [`LibraryTechnologies::save`], which
+    /// every direct writer in those crates funnels through under
+    /// the project commit lock) refuses named — citing the pending
+    /// revision, destination byte-identical — while any
+    /// `.mgrready` intent is pending, mirroring the step-0 gate
+    /// above. A direct write therefore cannot be overwritten by a
+    /// deferred intent's later roll-forward; it proceeds once
+    /// recovery has cleared the intent. This path's own step-4
+    /// saves and recovery's roll-forward use the journal-owned
+    /// `save_journaled_to` bypass. The plain snapshot-only
+    /// [`TransactionalProjectService::commit`] path likewise
+    /// publishes no intent (it writes no registries); a pending
+    /// intent from an earlier manager operation still applies at
+    /// the next recovery, comparing revisions only.
     pub fn commit_manager_operation(
         &mut self,
         expected_revision: Revision,
@@ -1162,16 +1184,21 @@ impl TransactionalProjectService {
 
         // Step 4: persist each changed registry from the validated
         // clones. Attempt both, collecting failures, so one failed
-        // save does not block the other's fix-up.
+        // save does not block the other's fix-up. These are the
+        // journal-owned saves (`save_journaled_to`): step 0's
+        // recovery gate has passed and this commit just published
+        // its own intent, whose after-images are exactly these
+        // clones, so the direct-writer pending-intent gate must
+        // not refuse them.
         let mut fixup_failures: Vec<String> = Vec::new();
-        if view_links_changed && let Err(error) = fixed_view_links.save_to(&self.root) {
+        if view_links_changed && let Err(error) = fixed_view_links.save_journaled_to(&self.root) {
             fixup_failures.push(format!("view-links: {error}"));
         }
         if failpoint == CommitFailpoint::AfterViewLinksSave {
             return Err(CommandError::InjectedTermination);
         }
         if library_technologies_changed
-            && let Err(error) = fixed_library_technologies.save_to(&self.root)
+            && let Err(error) = fixed_library_technologies.save_journaled_to(&self.root)
         {
             fixup_failures.push(format!("library-technology: {error}"));
         }
@@ -1237,9 +1264,11 @@ pub enum CommandError {
     /// recovery (next open, or the recovery gate of the next
     /// manager commit) rolls the registries forward from the
     /// intent's after-images. If a registry save keeps failing,
-    /// recovery defers the intent and manager commits refuse until
-    /// it clears (see [`Journal::recover`]); the fix-ups are also
-    /// idempotent, so manual replay converges as a backstop.
+    /// recovery defers the intent and manager commits and direct
+    /// registry saves refuse until it clears (see
+    /// [`Journal::recover`]); the fix-ups are also
+    /// idempotent, so a manual replay after recovery converges
+    /// as a backstop.
     /// `message` names each registry whose save failed and its
     /// underlying error.
     ManagerOperationCommittedButFixupsFailed {

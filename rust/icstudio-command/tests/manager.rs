@@ -969,8 +969,10 @@ fn crash_window_snapshot_only_then_fixup_rerun_and_next_op_converge() {
 /// snapshot has committed. Expect the named post-commit error, the
 /// committed snapshot in memory and on disk, the other registry
 /// still saved, the journal record left for recovery to clean, and
-/// convergence after clearing the obstruction and replaying the
-/// fix-up.
+/// convergence after clearing the obstruction and recovering (a
+/// manual fix-up replay through the gated direct save refuses
+/// named while the intent is still pending; recovery is the
+/// supported convergence path now).
 #[test]
 fn fixup_save_failure_after_snapshot_commit_is_named_post_commit_error() {
     let (root, mut svc) = setup("post-commit-failure");
@@ -1028,13 +1030,29 @@ fn fixup_save_failure_after_snapshot_commit_is_named_post_commit_error() {
         "recovery cleaned the leftover journal record"
     );
 
-    // Clear the obstruction and replay the fix-up: converges.
+    // Clear the obstruction. A manual fix-up replay through the
+    // gated direct save now refuses named while the deferred
+    // intent is still pending (its roll-forward would overwrite
+    // the replay); recovery is the convergence path.
     std::fs::remove_dir_all(&obstruction).unwrap();
     let mut links = load_links(&root);
     assert_eq!(links.rename_library("analog", "analog2").unwrap(), 3);
-    links.save_to(&root).unwrap();
+    let error = links.save_to(&root).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("manager journal recovery pending"),
+        "{error}"
+    );
+    assert_eq!(view_links_bytes(&root), view_links_before);
+
+    // Recovery completes the roll-forward; the manual replay is
+    // now an idempotent no-op (0 rekeyed) on the converged links.
+    icstudio_command::Journal::recover(&root).unwrap();
+    let mut links = load_links(&root);
+    assert_eq!(links.rename_library("analog", "analog2").unwrap(), 0);
     assert_eq!(
-        load_links(&root)
+        links
             .get("analog2", "inv", "schematic")
             .map(|l| l.name.as_str()),
         Some("inv_sch")

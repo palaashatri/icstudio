@@ -488,3 +488,170 @@ fn deferred_intent_defers_open_and_blocks_manager_commit_until_cleared() {
     assert_journal_clean(&root);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Direct registry writers (the CLI/MCP/UI link, unlink, and
+/// technology attach/detach paths, which funnel through
+/// `ViewLinks::save` / `LibraryTechnologies::save` in
+/// `icstudio-project`) refuse named while a manager intent is
+/// deferred, mirroring the manager-commit gate: the destination
+/// files stay byte-identical, the intent is retained, and the
+/// same direct writes succeed unchanged once recovery has cleared
+/// the intent. Before this gate the interleaving below lost the
+/// direct write: roll-forward saved the intent's after-images
+/// over it (reproduced as a passing loss assertion pre-fix).
+///
+/// Pinned semantics (chosen): refuse-until-cleared, identical to
+/// the manager-commit gate — not apply-then-write. Recovery is
+/// not reachable from the project-layer save choke point (the
+/// journal lives in `icstudio-command`, which depends on
+/// `icstudio-project`), and the surfaces already hold the commit
+/// lock across their load-modify-save, which `Journal::recover`
+/// would re-acquire.
+#[test]
+fn direct_registry_writes_refuse_named_while_intent_deferred() {
+    let (root, mut svc) = setup("direct-refused");
+    let obstruction = ViewLinks::temp_path(&root);
+    std::fs::create_dir_all(&obstruction).unwrap();
+    let error = svc
+        .commit_manager_operation_with_failpoint(
+            Revision(3),
+            "req-direct-refused",
+            "agent",
+            &ManagerOperation::RenameLibrary {
+                old_name: "analog".into(),
+                new_name: "analog2".into(),
+            },
+            CommitFailpoint::AfterSnapshotSave,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, CommandError::InjectedTermination),
+        "{error}"
+    );
+    drop(svc);
+
+    // Open succeeds with the intent deferred (view-links stale,
+    // technology already rolled forward by that recovery attempt).
+    let svc = TransactionalProjectService::open(&root).unwrap();
+    assert_eq!(svc.snapshot().revision, Revision(4));
+    assert_eq!(journal_files(&root, "mgrready"), 1, "intent deferred");
+    let links_before = std::fs::read(ViewLinks::file_path(&root)).unwrap();
+    let technologies_before = std::fs::read(LibraryTechnologies::file_path(&root)).unwrap();
+
+    // Clear the obstruction but do NOT recover yet: the loss window
+    // is a direct writer running between the obstruction clearing
+    // and the next recovery (CLI/MCP/UI direct paths do not run
+    // recovery before saving).
+    std::fs::remove_dir_all(&obstruction).unwrap();
+
+    // Direct view-links write (CLI link-view / UI link path):
+    // load-modify-save refuses named, citing the pending revision.
+    let snapshot = svc.snapshot();
+    let mut links = ViewLinks::load(&root).unwrap();
+    links
+        .link(
+            &snapshot,
+            "analog2",
+            "inv",
+            "layout",
+            ViewLink {
+                kind: LinkKind::Layout,
+                name: "inv_layout_direct".into(),
+            },
+        )
+        .unwrap();
+    let error = ViewLinks::save(&root, &links).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("manager journal recovery pending"),
+        "{message}"
+    );
+    assert!(message.contains("revision 4"), "{message}");
+    assert_eq!(
+        std::fs::read(ViewLinks::file_path(&root)).unwrap(),
+        links_before,
+        "refused view-links save left the file byte-identical"
+    );
+
+    // Direct library-technology write (attach path) refuses the
+    // same way while any intent is pending, even though this
+    // registry already rolled forward once.
+    let mut technologies = LibraryTechnologies::load(&root).unwrap();
+    technologies.set("digital", "tech_direct").unwrap();
+    let error = LibraryTechnologies::save(&root, &technologies).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("manager journal recovery pending"),
+        "{message}"
+    );
+    assert!(message.contains("revision 4"), "{message}");
+    assert_eq!(
+        std::fs::read(LibraryTechnologies::file_path(&root)).unwrap(),
+        technologies_before,
+        "refused technology save left the file byte-identical"
+    );
+    assert_eq!(
+        journal_files(&root, "mgrready"),
+        1,
+        "intent still pending after refused direct writes"
+    );
+
+    // Recovery now completes the roll-forward (unchanged
+    // semantics): the intent's after-images are what landed, and
+    // neither refused direct change is present.
+    icstudio_command::Journal::recover(&root).unwrap();
+    assert_eq!(journal_files(&root, "mgrready"), 0);
+    let links = ViewLinks::load(&root).unwrap();
+    assert_eq!(
+        links
+            .get("analog2", "inv", "layout")
+            .map(|l| l.name.as_str()),
+        Some("inv_layout")
+    );
+    assert_eq!(links.get("analog", "inv", "layout"), None);
+    let technologies = LibraryTechnologies::load(&root).unwrap();
+    assert_eq!(technologies.get("analog2"), Some("tech_a"));
+    assert_eq!(technologies.get("digital"), Some("tech_d"));
+
+    // The same direct writes now proceed on the converged state.
+    let mut links = ViewLinks::load(&root).unwrap();
+    links
+        .link(
+            &snapshot,
+            "analog2",
+            "inv",
+            "layout",
+            ViewLink {
+                kind: LinkKind::Layout,
+                name: "inv_layout_direct".into(),
+            },
+        )
+        .unwrap();
+    ViewLinks::save(&root, &links).unwrap();
+    assert_eq!(
+        ViewLinks::load(&root)
+            .unwrap()
+            .get("analog2", "inv", "layout")
+            .map(|l| l.name.as_str()),
+        Some("inv_layout_direct")
+    );
+
+    let mut technologies = LibraryTechnologies::load(&root).unwrap();
+    technologies.set("digital", "tech_direct").unwrap();
+    LibraryTechnologies::save(&root, &technologies).unwrap();
+    assert_eq!(
+        LibraryTechnologies::load(&root).unwrap().get("digital"),
+        Some("tech_direct")
+    );
+
+    // Direct writes bump no revision and leave the journal clean.
+    assert_eq!(
+        TransactionalProjectService::open(&root)
+            .unwrap()
+            .snapshot()
+            .revision,
+        Revision(4)
+    );
+    assert_journal_clean(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}

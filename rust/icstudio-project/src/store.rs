@@ -14,6 +14,95 @@ pub const STATE_DIRECTORY: &str = ".icstudio";
 pub const SNAPSHOT_FILE: &str = "project.icst";
 /// `ProjectStore.SNAPSHOT_TEMP_FILE`.
 pub const SNAPSHOT_TEMP_FILE: &str = "project.icst.tmp";
+/// Journal directory inside `.icstudio`. Mirrors
+/// `icstudio-command::JOURNAL_DIRECTORY`; duplicated as a literal
+/// because `icstudio-command` depends on this crate, so this crate
+/// cannot import the constant (dependency cycle).
+pub(crate) const JOURNAL_DIRECTORY: &str = "journal";
+/// Extension of a published manager-journal intent record
+/// (`revision-<20-digit>.mgrready`, see `icstudio-command`'s
+/// `ManagerIntent`). Only the published record counts: an
+/// in-progress publish is `*.mgrready.tmp`, whose extension is
+/// `tmp`.
+pub(crate) const MANAGER_INTENT_EXTENSION: &str = "mgrready";
+
+/// Fails closed when a manager-journal intent is pending recovery
+/// under `root`: returns an `InvalidData` error naming the earliest
+/// pending intent revision. A missing journal directory (or one
+/// with no `.mgrready` record) is no pending intent and succeeds;
+/// any other directory-read failure propagates as an I/O error so
+/// the caller refuses rather than writing blind.
+///
+/// This is the project-layer half of the manager-commit recovery
+/// gate (`icstudio-command`'s `recover_locked` deferral): recovery
+/// retries a deferred intent on open and refuses manager commits
+/// while it is pending, and direct registry saves refuse here, so
+/// a direct write can never be silently overwritten when the
+/// intent later rolls forward. Only the intent *file name* is read
+/// (for the revision in the message); the payload format stays
+/// owned by `icstudio-command`, and any `.mgrready` name counts,
+/// parseable or not. Callers are expected to hold the project
+/// commit lock (all CLI/MCP/UI direct writers do), which serializes
+/// this check against an in-flight manager commit publishing its
+/// intent.
+pub(crate) fn ensure_no_pending_manager_intent(root: &Path) -> io::Result<()> {
+    let directory = ProjectStore::state_path(root).join(JOURNAL_DIRECTORY);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut pending: Vec<(u64, String)> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext == MANAGER_INTENT_EXTENSION)
+        {
+            pending.push(pending_intent_key(&path));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    pending.sort();
+    let (_, label) = &pending[0];
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "manager journal recovery pending: manager intent revision {label} \
+             has not been applied yet; direct registry write refused until \
+             recovery completes it (fix the registry write failure, then \
+             reopen or recover the project and retry)"
+        ),
+    ))
+}
+
+/// Sort/display key for one pending intent file: the revision
+/// parsed from `revision-<digits>.mgrready` (normalized, so the
+/// earliest intent sorts first), or the full file name when the
+/// name does not parse (still pending, still refused).
+fn pending_intent_key(path: &Path) -> (u64, String) {
+    let fallback = || {
+        (
+            u64::MAX,
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+        )
+    };
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return fallback();
+    };
+    let Some(digits) = stem.strip_prefix("revision-") else {
+        return fallback();
+    };
+    match digits.parse::<u64>() {
+        Ok(revision) => (revision, revision.to_string()),
+        Err(_) => fallback(),
+    }
+}
 
 /// Error opening a project snapshot from disk.
 #[derive(Debug)]
