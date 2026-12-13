@@ -13,7 +13,10 @@
 //!    by W/L closeness, with a bounded search budget. The best pairing wins.
 //! 4. **Net resolution.** Terminal votes of the best pairing become the final
 //!    net correspondence; a vote that contradicts an anchor or would merge two
-//!    extracted nets into one netlist net is reported as a mismatch.
+//!    extracted nets into one netlist net is reported as a mismatch. A
+//!    minority vote of an unanchored net for a netlist net that no extracted
+//!    net ends up corresponding to is likewise reported (possible short);
+//!    anchored nets are left to the anchor and port diagnosis.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,8 +33,11 @@ pub const PARAMETER_TOLERANCE: f64 = 0.05;
 
 const MAX_REFINEMENT_ROUNDS: usize = 8;
 const MAX_SEARCH_STATES: usize = 200_000;
-/// Upper bound on the score one device pairing can contribute.
-const PAIR_SCORE_BOUND: i64 = 12;
+/// Upper bound on the score one device pairing can contribute: the
+/// perfect MOSFET pairing (3 terminals agreed at +3 each, plus a close
+/// W and a close L at +2 each = 13) is the maximum over device kinds;
+/// R/C reach 8 (2 terminals + value) and diodes 6 (2 terminals).
+const PAIR_SCORE_BOUND: i64 = 13;
 
 /// Result of comparing one extraction with one netlist graph.
 pub(crate) struct MatchOutcome {
@@ -215,10 +221,18 @@ pub(crate) fn match_graphs(
             *votes.entry(e_net).or_default().entry(x_net).or_default() += 1;
         }
     }
+    let anchored_before: BTreeSet<usize> = map
+        .e_to_x
+        .iter()
+        .enumerate()
+        .filter_map(|(e, x)| x.map(|_| e))
+        .collect();
+    let mut vote_winners: BTreeMap<usize, (usize, i64)> = BTreeMap::new();
     for (e, counts) in &votes {
         let mut ranked: Vec<(usize, i64)> = counts.iter().map(|(x, n)| (*x, *n)).collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let (x, _) = ranked[0];
+        vote_winners.insert(*e, ranked[0]);
         if let Some(anchored) = map.e_to_x[*e] {
             if anchored != x {
                 mismatches.push(Mismatch::new(
@@ -246,6 +260,50 @@ pub(crate) fn match_graphs(
             continue;
         }
         map.map(*e, x);
+    }
+    // Minority votes of an unanchored net for a netlist net that ends up
+    // unclaimed are a short suspect: two netlist nets' terminals landing
+    // on one extracted net must not pass by dropping the losing votes.
+    // A minority net claimed by another extracted net (anchored from the
+    // start, or assigned its own argmax above) is not reported, and
+    // anchored nets keep the anchor/port diagnosis above unchanged.
+    for (e, counts) in &votes {
+        if anchored_before.contains(e) {
+            continue;
+        }
+        let Some(&(winner, winner_votes)) = vote_winners.get(e) else {
+            continue;
+        };
+        if map.e_to_x[*e] != Some(winner) {
+            continue;
+        }
+        let minorities: Vec<(usize, i64)> = counts
+            .iter()
+            .filter(|(x, _)| **x != winner && map.x_to_e[**x].is_none())
+            .map(|(x, n)| (*x, *n))
+            .collect();
+        if minorities.is_empty() {
+            continue;
+        }
+        let minority_text = minorities
+            .iter()
+            .map(|(x, n)| format!("'{}' ({} votes)", x_nets[*x], n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let minority_json = minorities
+            .iter()
+            .map(|(x, _)| format!("\"{}\"", escape(&x_nets[*x])))
+            .collect::<Vec<_>>()
+            .join(",");
+        mismatches.push(Mismatch::new(
+            MismatchKind::NetMismatch,
+            format!(
+                "extracted net '{}' is assigned to '{}' ({} votes) but also votes for unclaimed netlist net(s) {} (possible short)",
+                e_nets[*e].name, x_nets[winner], winner_votes, minority_text
+            ),
+            Some(format!("{{\"net\":\"{}\"}}", escape(&e_nets[*e].name))),
+            Some(format!("{{\"nets\":[{minority_json}]}}")),
+        ));
     }
 
     // A labelled extracted net paired with a differently-named netlist net is
@@ -803,5 +861,147 @@ mod tests {
         assert_eq!(e_signatures[&1], "diode@cathode|?");
         assert_eq!(x_signatures[&0], e_signatures[&0]);
         assert_eq!(x_signatures[&1], e_signatures[&1]);
+    }
+
+    #[test]
+    fn unclaimed_minority_vote_is_a_short_mismatch_not_a_pass() {
+        // Matcher-side F1 repro, built directly so extraction guards cannot
+        // mask it: one extracted resistor whose both terminals sit on the
+        // single unanchored net N$0, against netlist R1 x y with y internal
+        // (not a port, so the port check cannot rescue it). Tie votes
+        // x=1, y=1: x wins and is claimed, y ends unclaimed, so the
+        // minority vote must surface as a short-suspect mismatch.
+        let extraction = Extraction {
+            nets: vec![ExtractedNet {
+                id: 0,
+                name: "N$0".to_string(),
+                labelled: false,
+                shapes: 2,
+            }],
+            devices: vec![ExtractedDevice {
+                id: "R0".to_string(),
+                kind: DeviceKind::Resistor,
+                terminals: vec![(TerminalRole::Plus, 0), (TerminalRole::Minus, 0)],
+                width_dbu: None,
+                length_dbu: None,
+                model: None,
+                value: Some(1000.0),
+            }],
+            conflicts: Vec::new(),
+        };
+        let expected = ExpectedGraph {
+            circuit: "top".to_string(),
+            ports: Vec::new(),
+            nets: vec!["x".to_string(), "y".to_string()],
+            devices: vec![ExpectedDevice {
+                name: "R1".to_string(),
+                kind: DeviceKind::Resistor,
+                model: "1k".to_string(),
+                terminals: vec!["x".to_string(), "y".to_string()],
+                width: None,
+                length: None,
+                width_unparseable: false,
+                length_unparseable: false,
+                value: Some(1000.0),
+            }],
+        };
+        let outcome = match_graphs(&extraction, &expected, 1e-9);
+        assert!(!outcome.matched, "{:?}", outcome.mismatches);
+        assert!(
+            outcome
+                .mismatches
+                .iter()
+                .any(|m| m.kind == MismatchKind::NetMismatch
+                    && m.detail.contains("N$0")
+                    && m.detail.contains("'x'")
+                    && m.detail.contains("'y'")
+                    && m.detail.contains("possible short")),
+            "{:?}",
+            outcome.mismatches
+        );
+    }
+
+    #[test]
+    fn pair_score_bound_is_the_perfect_mosfet_score() {
+        // F5 derivation from `pair_score`: a terminal agrees with the map
+        // for +3, a close W/L/value for +2. Perfect pairing therefore
+        // scores MOSFET 3*3 + W2 + L2 = 13, resistor/capacitor
+        // 2*3 + value2 = 8, diode 2*3 = 6. The prune bound must be the
+        // true maximum (13), or it can prune the winning MOSFET branch.
+        let dbu = 1e-9;
+        let mosfet = ExtractedDevice {
+            id: "M0".to_string(),
+            kind: DeviceKind::Mosfet,
+            terminals: vec![
+                (TerminalRole::Drain, 0),
+                (TerminalRole::Gate, 1),
+                (TerminalRole::Source, 2),
+            ],
+            width_dbu: Some(100),
+            length_dbu: Some(10),
+            model: None,
+            value: None,
+        };
+        let expected_mosfet = ExpectedDevice {
+            name: "M1".to_string(),
+            kind: DeviceKind::Mosfet,
+            model: "nmos".to_string(),
+            terminals: vec![
+                "d".to_string(),
+                "g".to_string(),
+                "s".to_string(),
+                "s".to_string(),
+            ],
+            width: Some(100.0 * dbu),
+            length: Some(10.0 * dbu),
+            width_unparseable: false,
+            length_unparseable: false,
+            value: None,
+        };
+        let x_index: BTreeMap<&str, usize> = BTreeMap::from([("d", 0), ("g", 1), ("s", 2)]);
+        let mut map = NetMap::new(3, 3);
+        assert!(map.map(0, 0) && map.map(1, 1) && map.map(2, 2));
+        assert_eq!(
+            pair_score(&mosfet, &expected_mosfet, &x_index, &map, dbu),
+            13
+        );
+        assert_eq!(PAIR_SCORE_BOUND, 13);
+
+        let resistor = ExtractedDevice {
+            id: "R0".to_string(),
+            kind: DeviceKind::Resistor,
+            terminals: vec![(TerminalRole::Plus, 0), (TerminalRole::Minus, 1)],
+            width_dbu: None,
+            length_dbu: None,
+            model: None,
+            value: Some(1000.0),
+        };
+        let expected_resistor = ExpectedDevice {
+            name: "R1".to_string(),
+            kind: DeviceKind::Resistor,
+            model: "1k".to_string(),
+            terminals: vec!["a".to_string(), "b".to_string()],
+            width: None,
+            length: None,
+            width_unparseable: false,
+            length_unparseable: false,
+            value: Some(1000.0),
+        };
+        let rc_index: BTreeMap<&str, usize> = BTreeMap::from([("a", 0), ("b", 1)]);
+        let mut rc_map = NetMap::new(2, 2);
+        assert!(rc_map.map(0, 0) && rc_map.map(1, 1));
+        assert_eq!(
+            pair_score(&resistor, &expected_resistor, &rc_index, &rc_map, dbu),
+            8
+        );
+
+        let (diode, expected_diode) = diode_pair();
+        let diode_index: BTreeMap<&str, usize> = BTreeMap::from([("a", 0), ("k", 1)]);
+        let mut diode_map = NetMap::new(2, 2);
+        assert!(diode_map.map(0, 0) && diode_map.map(1, 1));
+        assert_eq!(
+            pair_score(&diode, &expected_diode, &diode_index, &diode_map, dbu),
+            6
+        );
     }
 }

@@ -1660,6 +1660,9 @@ fn build(
                 ) else {
                     continue;
                 };
+                if first == second {
+                    continue;
+                }
                 let gate_net = net_of_node[shape_node[gate].expect("gate has a node")];
                 seeds.push(DeviceSeed {
                     channel,
@@ -1731,6 +1734,9 @@ fn build(
                 else {
                     continue;
                 };
+                if first == second {
+                    continue;
+                }
                 let gate_net = net_of_node[shape_node[gate].expect("gate has a node")];
                 seeds.push(DeviceSeed {
                     channel,
@@ -1775,6 +1781,9 @@ fn build(
                 ) else {
                     continue;
                 };
+                if first == second {
+                    continue;
+                }
                 let gate_net = net_of_node[shape_node[gate].expect("gate has a node")];
                 seeds.push(DeviceSeed {
                     channel,
@@ -1844,6 +1853,9 @@ fn build(
         let Some(second) = end_net(&nodes, &net_of_node, &shape.geom, body, horizontal, 1)? else {
             continue;
         };
+        if first == second {
+            continue;
+        }
         let length_um = length as f64 * dbu_in_meters / MICRON_METERS;
         let width_um = width as f64 * dbu_in_meters / MICRON_METERS;
         resistor_seeds.push(TwoTerminalSeed {
@@ -1983,16 +1995,19 @@ fn build(
     // MOSFET drain/source coordinate rule is deliberately not repeated
     // here). Each shape was already cut by the opposite material above, so
     // its remaining pieces are its exclusive region(s); the anode net is
-    // that region's net when every piece resolves to one and the same net,
-    // and likewise for the cathode. A pair is not recognised (exactly as
-    // an unrecognised resistor/capacitor/MOSFET shape produces no device)
-    // when either side has no exclusive piece, when a side's exclusive
-    // pieces resolve to more than one net (no honest single terminal), or
-    // when both exclusive regions already sit on the same net (shorted
-    // junction). Recognition is pair-wise, mirroring MOSFET gate×diffusion
-    // pairing: a shape overlapping several opposite shapes yields one
-    // diode per overlapping pair, so shared-shape/multi-junction cases are
-    // counted per pair rather than merged.
+    // the net of the pieces participating in this junction — the
+    // exclusive pieces touching the junction rectangle — when they all
+    // resolve to one and the same net, and likewise for the cathode. A
+    // pair is not recognised (exactly as an unrecognised
+    // resistor/capacitor/MOSFET shape produces no device) when either
+    // side has no participating exclusive piece, when a side's
+    // participating pieces resolve to more than one net (no honest
+    // single terminal), or when both sides' participating pieces
+    // already sit on the same net (shorted junction). Recognition is
+    // per junction pair, mirroring MOSFET gate×diffusion pairing: a
+    // shape overlapping several opposite shapes yields one diode per
+    // overlapping pair, and an exclusive remainder piece participating
+    // only in another junction does not veto this one.
     let mut diode_seeds: Vec<DiodeSeed> = Vec::new();
     for &pdiff in &pdiffs {
         for &ndiff in &ndiffs {
@@ -2009,8 +2024,8 @@ fn build(
                 continue;
             }
             let (Some(anode), Some(cathode)) = (
-                exclusive_net(&pdiff_pieces[pdiff], &net_of_node),
-                exclusive_net(&ndiff_pieces[ndiff], &net_of_node),
+                exclusive_net(&pdiff_pieces[pdiff], &nodes, &net_of_node, junction),
+                exclusive_net(&ndiff_pieces[ndiff], &nodes, &net_of_node, junction),
             ) else {
                 continue;
             };
@@ -2183,14 +2198,26 @@ fn rect_area(rect: Rect) -> i128 {
         * (i128::from(rect.max_y) - i128::from(rect.min_y))
 }
 
-/// The single net of a cut shape's exclusive pieces, when they all resolve
-/// to one net. `None` when there is no exclusive piece or when the pieces
-/// sit on several distinct nets (ambiguous terminal; see diode recognition
-/// in `build`).
-fn exclusive_net(pieces: &[usize], net_of_node: &[usize]) -> Option<usize> {
+/// The single net of a cut shape's exclusive pieces participating in one
+/// junction, when they all resolve to one net. Participating pieces are
+/// those touching the junction rectangle (the positive-area overlap of
+/// the two shapes' bounding rectangles): every piece genuinely adjacent
+/// to the junction touches that rectangle, so the slice is a superset of
+/// the true participants and a multi-net slice vetoes fail-safe. `None`
+/// when no piece participates or the participating pieces sit on
+/// several distinct nets (ambiguous terminal; see diode recognition in
+/// `build`).
+fn exclusive_net(
+    pieces: &[usize],
+    nodes: &[Node],
+    net_of_node: &[usize],
+    junction: Rect,
+) -> Option<usize> {
     let mut nets = BTreeSet::new();
     for &piece in pieces {
-        nets.insert(net_of_node[piece]);
+        if touches(nodes[piece].rect, junction) {
+            nets.insert(net_of_node[piece]);
+        }
     }
     (nets.len() == 1).then(|| *nets.iter().next().expect("one net"))
 }

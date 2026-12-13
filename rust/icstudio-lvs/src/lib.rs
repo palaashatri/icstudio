@@ -71,16 +71,20 @@
 //!
 //! A diode is one `pdiffusion` shape overlapping one `ndiffusion` shape
 //! with positive area: the overlap is the junction. The `anode` terminal
-//! is the net of the p-type shape's exclusive region (what remains after
-//! the n-type shapes are cut out) and `cathode` likewise for n-type,
-//! provided every exclusive piece of a shape resolves to one and the same
-//! net. Polarity follows the deck material role, never coordinates, so a
-//! rotated instance keeps its assignment. A pair with no exclusive piece
-//! on a side, with exclusive pieces on several nets, or with both sides
-//! already on one net (shorted junction) is not recognised — no device is
+//! is the net of the p-type shape's exclusive pieces participating in
+//! this junction (what remains after the n-type shapes are cut out,
+//! restricted to the pieces touching the junction) and `cathode`
+//! likewise for n-type, provided those participating pieces all resolve
+//! to one and the same net. Polarity follows the deck material role,
+//! never coordinates, so a rotated instance keeps its assignment. A
+//! pair with no participating exclusive piece on a side, with
+//! participating pieces on several nets, or with both sides already on
+//! one net (shorted junction) is not recognised — no device is
 //! produced, exactly as for an unrecognised resistor/capacitor/MOSFET
-//! shape, and never a coordinate guess. Recognition is pair-wise: a shape
-//! overlapping several opposite shapes yields one diode per pair. A diode
+//! shape, and never a coordinate guess. Recognition is per junction
+//! pair: a shape overlapping several opposite shapes yields one diode
+//! per pair, and an exclusive remainder piece participating only in
+//! another junction does not veto this one. A diode
 //! carries no model (no single deck binding is the SPICE model) and no
 //! W/L/value: its junction area is not compared against the netlist
 //! `area=` parameter, which is a dimensionless saturation-current scaler
@@ -120,8 +124,9 @@
 //! model names), and `area=` is not compared at all (see the `netlist`
 //! module). A `matched` result verifies the recognised
 //! MOSFET/resistor/capacitor/diode subset; shapes no recogniser claims
-//! (including a junction without an exclusive net on a side) produce no
-//! extracted device, so a netlist diode over such a junction reports
+//! (including a junction without a participating exclusive net on a
+//! side) produce no extracted device, so a netlist diode over such a
+//! junction reports
 //! `missing_device` through the ordinary device counts.
 //!
 //! No proprietary rule decks or foundry material are used; the deck and the

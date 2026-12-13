@@ -399,6 +399,27 @@ fn a_doubled_resistor_value_is_a_parameter_mismatch() {
 }
 
 #[test]
+fn a_partial_gate_that_does_not_cut_diffusion_extracts_no_mosfet() {
+    // Gate (50..60, 0..50) crosses only the lower half of the diffusion
+    // (0..120, 0..100): the diffusion reconnects around the gate end, so
+    // both routed sides land on one net (drain == source). Such a shape
+    // is not a MOSFET and must extract no device.
+    let layout = single_cell_layout(
+        "partial_gate",
+        vec![
+            shape(POLY, 0, 50, 0, 60, 50),
+            shape(DIFF, 0, 0, 0, 120, 100),
+        ],
+    );
+    let extraction = extract(&layout, &inverter_deck()).unwrap();
+    assert!(
+        extraction.devices.is_empty(),
+        "drain == source must not seed a MOSFET: {:?}",
+        extraction.devices
+    );
+}
+
+#[test]
 fn a_missing_resistor_is_diagnosed() {
     let layout = single_cell_layout("missing", resistor_shapes(LABEL_A, LABEL_B));
     let netlist =
@@ -604,6 +625,45 @@ fn a_junction_without_an_exclusive_net_on_a_side_is_not_recognised() {
 }
 
 #[test]
+fn a_diode_is_recognised_per_junction_despite_a_second_junction_remainder() {
+    // F7: one p shape (0..5000) is cut by two n shapes into three
+    // exclusive pieces A (0..1000), B (2000..3000), C (4000..5000).
+    // A and B are bridged onto net a; C is on another net. Junction 1
+    // (1000..2000) participates in pieces A and B only, so it is a valid
+    // diode (a over the first n shape's top strip, net b) even though
+    // the whole p shape's remainder also includes C. Junction 2
+    // (3000..4000) touches B (net a) and C (other net): still ambiguous,
+    // still vetoed. Exactly one diode must be extracted.
+    let layout = single_cell_layout(
+        "diode_two_junctions",
+        vec![
+            shape(PDIFF, 0, 0, 0, 5000, 1000),
+            shape(NDIFF, 0, 1000, 0, 2000, 2000),
+            shape(NDIFF, 0, 3000, 0, 4000, 2000),
+            // Anode vias on pieces A and B, bridged by a high metal rail.
+            shape(VIA, 0, 400, 400, 600, 2600),
+            shape(VIA, 0, 2400, 400, 2600, 2600),
+            shape(METAL, 0, 0, 2500, 3000, 2600),
+            shape(LABEL_A, 0, 100, 2510, 200, 2590),
+            // First cathode: n top strip via a low metal shape labelled b.
+            shape(VIA, 0, 1400, 400, 1600, 1600),
+            shape(METAL, 0, 1000, 1500, 2000, 1600),
+            shape(LABEL_B, 0, 1100, 1510, 1200, 1590),
+            // Piece C on its own net.
+            shape(VIA, 0, 4400, 400, 4600, 1600),
+            shape(METAL, 0, 4000, 1500, 4900, 1600),
+            // Second cathode: second n top strip on its own net.
+            shape(VIA, 0, 3400, 400, 3600, 1300),
+            shape(METAL, 0, 3000, 1200, 3900, 1300),
+        ],
+    );
+    assert_eq!(
+        single_extracted_diode(&layout),
+        ("a".to_string(), "b".to_string())
+    );
+}
+
+#[test]
 fn a_resistor_inside_a_rotated_instance_is_extracted() {
     let leaf = LayoutCell {
         name: "RES".to_string(),
@@ -633,6 +693,45 @@ fn a_resistor_inside_a_rotated_instance_is_extracted() {
     assert!(report.matched, "{report:?}");
     assert_eq!(report.extracted_devices, 1);
     assert_eq!(report.net_correspondence.len(), 2);
+}
+
+#[test]
+fn a_resistor_shorting_both_ends_on_one_net_extracts_no_resistor() {
+    // F1/F3 audit repro: both resistor ends land on one metal net
+    // (labelled a, the left/right end metals joined by a rail). Netlist
+    // R1 a b has b internal, never a port. Extraction must produce no
+    // resistor (plus == minus), so the report is a named missing_device
+    // for R1 rather than a silent pass.
+    let layout = single_cell_layout(
+        "resistor_short",
+        vec![
+            shape(RES, 0, 1000, 0, 11000, 1000),
+            shape(METAL, 0, 0, 0, 1000, 3000),
+            shape(METAL, 0, 11000, 0, 12000, 3000),
+            shape(METAL, 0, 0, 2000, 12000, 3000),
+            shape(LABEL_A, 0, 100, 2100, 200, 2200),
+        ],
+    );
+    let extraction = extract(&layout, &rc_deck()).unwrap();
+    assert!(
+        extraction.devices.is_empty(),
+        "plus == minus must not seed a resistor: {:?}",
+        extraction.devices
+    );
+    let netlist =
+        SpiceParser::parse("ICStudio shorted\n.subckt top a\nR1 a b 1k\n.ends top\n").unwrap();
+    let report = run(&layout, &netlist, &rc_deck()).unwrap();
+    assert!(!report.matched, "{report:?}");
+    assert_eq!(report.extracted_devices, 0, "{report:?}");
+    assert!(
+        report
+            .mismatches
+            .iter()
+            .any(|m| m.kind == MismatchKind::MissingDevice
+                && m.detail.contains("netlist device 'R1'")),
+        "{:?}",
+        report.mismatches
+    );
 }
 
 #[test]
