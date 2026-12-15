@@ -28,11 +28,12 @@
 //! same layer/datatype merge when they touch or overlap, and a contact
 //! merges every shape it touches. Diffusion is cut by every gate before the
 //! union — by rectangle subtraction for rectangle pairs, and by an exact
-//! y-slab decomposition into rational trapezoids when the diffusion or a
-//! gate is a polygon — because the channel under a gate is not a conductor,
-//! so the two sides of a MOSFET stay separate nets. A path diffusion or
-//! path gate falls back to bounding-rectangle cutting and overlap for
-//! device recognition (bounded case). Resistor bodies and capacitor markers
+//! y-slab decomposition into rational trapezoids when shapes are polygons or
+//! Manhattan/Pythagorean paths — because the channel under a gate is not a
+//! conductor, so the two sides of a MOSFET stay separate nets. Uncut paths
+//! preserve their exact stroked geometry, and only irrational diagonal paths
+//! with touching intersections use bounding-rectangle cutting/overlap (gated on
+//! exact touching). Resistor bodies and capacitor markers
 //! are devices, not conductors: they never merge the nets they touch.
 //! P-type (`pdiffusion`) and n-type (`ndiffusion`) diode material is cut by
 //! the opposite material the same three ways, so a junction overlap belongs
@@ -42,7 +43,8 @@
 //! A MOSFET is one gate overlapping one diffusion shape. For rectangles the
 //! overlap is the channel: `L = min(extent_x, extent_y)` and
 //! `W = max(extent_x, extent_y)` in database units. When either shape is a
-//! polygon, the channel is the exact intersection region: `W` is its exact
+//! polygon or Manhattan/Pythagorean path, the channel is the exact intersection
+//! region: `W` is its exact
 //! extent along the wide axis and `L` its exact intersection area divided
 //! by `W`, quantized to the nearest database unit (identical to the
 //! rectangle extents for a rectangular overlap). The diffusion is split

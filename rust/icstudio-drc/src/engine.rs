@@ -12,14 +12,16 @@
 //!
 //! The checks are exact over those shapes:
 //!
-//! - `min_width`: a rectangle's width is its smaller extent. A polygon's width
-//!   is the minimum exact Euclidean distance between boundary elements that do
-//!   not share a vertex: every pair of non-adjacent edges plus every vertex
-//!   against a non-incident edge (the latter catches sharp spikes that a purely
-//!   edge-pair measure misses). A path is exactly `width` wide along every
-//!   segment and cap by construction; it is narrower only where non-adjacent
-//!   segments pinch, measured exactly as the centerline distance minus the
-//!   width.
+//! - `min_width`: for any connected component of orthogonal shapes (any mix of
+//!   rectangles, orthogonal paths, and orthogonal polygons), every shape is
+//!   decomposed into exact rectangles and checked on the merged union boundary
+//!   via [`rectangle_union_edges`] + [`union_min_width_squared`] (so abutting
+//!   60-wide paths or a rectangle abutting a polygon forming a 120-wide wire
+//!   pass under W=100). Components containing non-orthogonal polygons or paths
+//!   fall back to per-shape exact geometry checks: a polygon's width is the
+//!   minimum exact Euclidean distance between boundary elements that do not
+//!   share a vertex (plus vertex-to-non-incident-edge for sharp spikes), and a
+//!   path is narrower only where non-adjacent segments pinch (`centerline - width`).
 //! - `min_spacing`: the exact closed-set Euclidean distance between any pair of
 //!   shapes on the rule's layers (rectangle-rectangle, rectangle-polygon and
 //!   polygon-polygon via the polygon kernel, and any pair involving a path via
@@ -29,30 +31,34 @@
 //!   shapes violate a positive spacing rule.
 //! - `enclosure`: the enclosed shape must be contained in the enclosing shape
 //!   with at least the rule margin between their boundaries. Rectangle pairs
-//!   keep the exact per-side margin test; other pairs use exact point
-//!   containment, exact edge-crossing tests, and the exact boundary distance.
-//!   A path as the enclosed shape is checked through every centerline vertex
-//!   and the exact footprint boundary distance; a path as the enclosing shape
-//!   is checked at the enclosed shape's vertices against the half-width
-//!   clearance (a bounded check, documented at [`encloses_shape`]).
+//!   keep the exact per-side margin test; orthogonal enclosing shapes (any mix
+//!   of rectangles, orthogonal paths, and orthogonal polygons) decompose into
+//!   exact rectangles for union coverage of enclosed rectangles, and other
+//!   pairs use exact point containment, exact edge-crossing tests, and the
+//!   exact boundary distance. A path as the enclosed shape is checked through
+//!   every centerline vertex and the exact footprint boundary distance; a path
+//!   as the enclosing shape is checked at the enclosed shape's vertices against
+//!   the half-width clearance (a bounded check, documented at [`encloses_shape`]).
 //! - `spacing_table`: one compiled rule per table cell; all cells naming the
-//!   same unordered layer pair are looked up together. Only rectangle pairs
-//!   in different connected components with a positive facing run are
-//!   checked (horizontal wires stacked in y: gap = y-gap, run = x-overlap,
-//!   widths = rectangle heights; symmetric vertical). The row is the
-//!   largest run threshold not above the actual run, the column the largest
-//!   width threshold not above `max(w1, w2)`; below the first threshold on
-//!   either axis the first row/column applies (documented lower-bound
-//!   choice). A pair violates when its gap is below the selected cell's
-//!   spacing. Diagonal/corner pairs (no positive parallel run) and
-//!   polygon/path shapes are skipped (documented first-slice bound).
-//! - `min_area`: exact area in DBU². Rectangle-only connected components use
-//!   their union area (mirroring `min_width`); other shapes are checked
-//!   per-shape like `check_shape_width`: rectangles exactly, polygons via
+//!   same unordered layer pair are looked up together. Checked over pairs of
+//!   distinct connected components whose shapes are all orthogonal (rectangles,
+//!   orthogonal paths, and orthogonal polygons, decomposed into exact
+//!   rectangles) when they have a positive parallel facing run in X or Y.
+//!   The row is the largest run threshold not above the merged facing run, the
+//!   column the largest width threshold not above the merged facing wire width
+//!   (`max(w1, w2)`); below the first threshold on either axis the first
+//!   row/column applies (documented lower-bound choice). A pair violates when
+//!   its exact Euclidean distance is strictly below the selected cell's
+//!   spacing. Diagonal/corner pairs with no positive parallel run and
+//!   non-orthogonal shapes are skipped.
+//! - `min_area`: exact area in DBU². Connected components whose shapes are all
+//!   orthogonal (rectangles, orthogonal paths, and orthogonal polygons) are
+//!   decomposed into rectangles and measured by their exact union area;
+//!   components with non-orthogonal shapes are checked per-shape: polygons via
 //!   the shoelace `abs_area2` compared as `2*area < 2*min` (staying exact
 //!   when the polygon area is a half-unit), and paths via their exact
-//!   footprint area only when that area is rational (every axis-aligned
-//!   path); a path whose exact footprint area is irrational is skipped.
+//!   footprint area only when that area is rational; a path whose exact
+//!   footprint area is irrational is skipped.
 //!
 //! Violation markers are the offending geometry's bounding box: the exact
 //! integer footprint bounds for a path. The polygon and path kernels compute
@@ -382,7 +388,17 @@ fn closer_than(distance: &PairDistance, value: i64) -> Result<bool, DrcError> {
 
 /// Exact comparison `distance < value^2` for a non-negative integer `value`.
 fn below_square(distance: SquaredDistance, value: i64) -> bool {
-    let limit = i128::from(value) * i128::from(value);
+    below_square_i128(distance, i128::from(value))
+}
+
+/// Exact comparison `distance < value^2` for an `i128` threshold.
+fn below_square_i128(distance: SquaredDistance, value: i128) -> bool {
+    if value <= 0 {
+        return false;
+    }
+    let Some(limit) = value.checked_mul(value) else {
+        return true;
+    };
     match limit.checked_mul(distance.denominator()) {
         Some(scale) => distance.numerator() < scale,
         // The scaled threshold exceeds `i128::MAX`, so it is above every
@@ -599,6 +615,258 @@ fn union_bounds(rects: &[Rect]) -> Rect {
         max_x: rects.iter().map(|rect| rect.max_x).max().unwrap(),
         max_y: rects.iter().map(|rect| rect.max_y).max().unwrap(),
     }
+}
+
+/// Bounding rectangle across a non-empty list of flattened shape indices.
+fn component_bounds(shapes: &[FlatShape], component: &[usize]) -> Result<Rect, DrcError> {
+    let mut bounds = shapes[component[0]].geometry.bounds()?;
+    for &index in &component[1..] {
+        let next = shapes[index].geometry.bounds()?;
+        bounds = Rect {
+            min_x: bounds.min_x.min(next.min_x),
+            min_y: bounds.min_y.min(next.min_y),
+            max_x: bounds.max_x.max(next.max_x),
+            max_y: bounds.max_y.max(next.max_y),
+        };
+    }
+    Ok(bounds)
+}
+
+/// Decomposes an axis-aligned path into exact segment rectangles (including the
+/// `width / 2` end extensions that cover end caps and orthogonal bend corner
+/// squares). Returns `None` when any segment is non-orthogonal or `width` is odd.
+fn decompose_orthogonal_path(
+    points: &[(i64, i64)],
+    width: i64,
+) -> Result<Option<Vec<Rect>>, DrcError> {
+    decompose_orthogonal_path_scaled(points, width, 1)
+}
+
+fn decompose_orthogonal_path_scaled(
+    points: &[(i64, i64)],
+    width: i64,
+    scale: i64,
+) -> Result<Option<Vec<Rect>>, DrcError> {
+    if points.len() < 2 || width < 0 {
+        return Ok(None);
+    }
+    for pair in points.windows(2) {
+        if pair[0].0 != pair[1].0 && pair[0].1 != pair[1].1 {
+            return Ok(None);
+        }
+    }
+    let half = match scale {
+        1 => {
+            if width % 2 != 0 {
+                return Ok(None);
+            }
+            width / 2
+        }
+        2 => width,
+        _ => return Ok(None),
+    };
+    let scale_coord = |value: i64| -> Option<i64> { value.checked_mul(scale) };
+    let mut rects = Vec::new();
+    for pair in points.windows(2) {
+        if pair[0] == pair[1] {
+            continue;
+        }
+        let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+            scale_coord(pair[0].0),
+            scale_coord(pair[0].1),
+            scale_coord(pair[1].0),
+            scale_coord(pair[1].1),
+        ) else {
+            return Ok(None);
+        };
+        let (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) = (
+            x0.min(x1).checked_sub(half),
+            y0.min(y1).checked_sub(half),
+            x0.max(x1).checked_add(half),
+            y0.max(y1).checked_add(half),
+        ) else {
+            return Err(geometry_overflow());
+        };
+        rects.push(Rect {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        });
+    }
+    if rects.is_empty() {
+        let (Some(x), Some(y)) = (scale_coord(points[0].0), scale_coord(points[0].1)) else {
+            return Ok(None);
+        };
+        let (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) = (
+            x.checked_sub(half),
+            y.checked_sub(half),
+            x.checked_add(half),
+            y.checked_add(half),
+        ) else {
+            return Err(geometry_overflow());
+        };
+        rects.push(Rect {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        });
+    }
+    Ok(Some(rects))
+}
+
+/// Decomposes an axis-aligned polygon into non-overlapping axis-aligned
+/// rectangles via an exact horizontal scanline partition (even-odd fill rule).
+/// Returns `None` only when an edge is non-orthogonal.
+fn decompose_orthogonal_polygon(points: &[(i64, i64)]) -> Result<Option<Vec<Rect>>, DrcError> {
+    decompose_orthogonal_polygon_scaled(points, 1)
+}
+
+fn decompose_orthogonal_polygon_scaled(
+    points: &[(i64, i64)],
+    scale: i64,
+) -> Result<Option<Vec<Rect>>, DrcError> {
+    if points.len() < 3 {
+        return Ok(Some(Vec::new()));
+    }
+    let count = points.len();
+    for index in 0..count {
+        let a = points[index];
+        let b = points[(index + 1) % count];
+        if a != b && a.0 != b.0 && a.1 != b.1 {
+            return Ok(None);
+        }
+    }
+    let mut ys: Vec<i64> = points.iter().map(|point| point.1).collect();
+    ys.sort_unstable();
+    ys.dedup();
+    if ys.len() < 2 {
+        return Ok(Some(Vec::new()));
+    }
+    let mut rects = Vec::new();
+    for band in ys.windows(2) {
+        let (y0, y1) = (band[0], band[1]);
+        let mut xs = Vec::new();
+        for index in 0..count {
+            let a = points[index];
+            let b = points[(index + 1) % count];
+            if a.0 == b.0 && a.1 != b.1 && a.1.min(b.1) <= y0 && y1 <= a.1.max(b.1) {
+                xs.push(a.0);
+            }
+        }
+        xs.sort_unstable();
+        let mut spans: Vec<(i64, i64)> = Vec::new();
+        for &[x0, x1] in xs.as_chunks::<2>().0 {
+            if x0 >= x1 {
+                continue;
+            }
+            if let Some(last) = spans.last_mut()
+                && last.1 == x0
+            {
+                last.1 = x1;
+            } else {
+                spans.push((x0, x1));
+            }
+        }
+        let (Some(sy0), Some(sy1)) = (y0.checked_mul(scale), y1.checked_mul(scale)) else {
+            return Ok(None);
+        };
+        for (x0, x1) in spans {
+            let (Some(sx0), Some(sx1)) = (x0.checked_mul(scale), x1.checked_mul(scale)) else {
+                return Ok(None);
+            };
+            rects.push(Rect {
+                min_x: sx0,
+                min_y: sy0,
+                max_x: sx1,
+                max_y: sy1,
+            });
+        }
+    }
+    Ok(Some(rects))
+}
+
+fn is_orthogonal_geometry(geometry: &ShapeGeometry) -> bool {
+    match geometry {
+        ShapeGeometry::Rect(_) => true,
+        ShapeGeometry::Polygon(polygon) => polygon
+            .edges()
+            .all(|(a, b)| a == b || a.0 == b.0 || a.1 == b.1),
+        ShapeGeometry::Path(path) => path
+            .points()
+            .windows(2)
+            .all(|pair| pair[0].0 == pair[1].0 || pair[0].1 == pair[1].1),
+    }
+}
+
+fn scale_rect(rect: Rect, scale: i64) -> Option<Rect> {
+    if scale == 1 {
+        return Some(rect);
+    }
+    Some(Rect {
+        min_x: rect.min_x.checked_mul(scale)?,
+        min_y: rect.min_y.checked_mul(scale)?,
+        max_x: rect.max_x.checked_mul(scale)?,
+        max_y: rect.max_y.checked_mul(scale)?,
+    })
+}
+
+fn decompose_shape_scaled(
+    geometry: &ShapeGeometry,
+    scale: i64,
+) -> Result<Option<Vec<Rect>>, DrcError> {
+    match geometry {
+        ShapeGeometry::Rect(rect) => Ok(scale_rect(*rect, scale).map(|scaled| vec![scaled])),
+        ShapeGeometry::Polygon(polygon) => {
+            if scale == 1 {
+                decompose_orthogonal_polygon(polygon.points())
+            } else {
+                decompose_orthogonal_polygon_scaled(polygon.points(), scale)
+            }
+        }
+        ShapeGeometry::Path(path) => {
+            if scale == 1 {
+                decompose_orthogonal_path(path.points(), path.width())
+            } else {
+                decompose_orthogonal_path_scaled(path.points(), path.width(), scale)
+            }
+        }
+    }
+}
+
+/// Decomposes every shape in `component` into axis-aligned rectangles when all
+/// shapes are orthogonal. Uses `scale = 1` when every path has an even width,
+/// or `scale = 2` when an orthogonal path has an odd width so half-width
+/// offsets remain exact integers.
+fn decompose_orthogonal_component(
+    shapes: &[FlatShape],
+    component: &[usize],
+) -> Result<Option<(Vec<Rect>, i64)>, DrcError> {
+    if !component
+        .iter()
+        .all(|&index| is_orthogonal_geometry(&shapes[index].geometry))
+    {
+        return Ok(None);
+    }
+    let scale = if component.iter().any(|&index| {
+        matches!(
+            &shapes[index].geometry,
+            ShapeGeometry::Path(path) if path.width() % 2 != 0
+        )
+    }) {
+        2
+    } else {
+        1
+    };
+    let mut rects = Vec::new();
+    for &index in component {
+        let Some(mut pieces) = decompose_shape_scaled(&shapes[index].geometry, scale)? else {
+            return Ok(None);
+        };
+        rects.append(&mut pieces);
+    }
+    Ok(Some((rects, scale)))
 }
 
 /// Merges collinear boundary pieces that touch: a union boundary split only
@@ -927,39 +1195,38 @@ fn check_min_width(
         .map(|(index, _)| index)
         .collect();
     for component in connected_components(shapes, &members)? {
-        let rects: Option<Vec<Rect>> = component
-            .iter()
-            .map(|&index| match shapes[index].geometry {
-                ShapeGeometry::Rect(rect) => Some(rect),
-                _ => None,
-            })
-            .collect();
-        match rects {
-            Some(rects) => {
+        match decompose_orthogonal_component(shapes, &component)? {
+            Some((rects, scale)) => {
                 // A zero-area rectangle has width zero by definition; it is
                 // reported, never fed to the union sweep (issue #17 review).
                 let (degenerate, proper): (Vec<Rect>, Vec<Rect>) = rects
                     .iter()
                     .partition(|rect| rect.min_x == rect.max_x || rect.min_y == rect.max_y);
-                let mut narrow = !degenerate.is_empty() && rule.value > 0;
+                let mut narrow = (!degenerate.is_empty() || proper.is_empty()) && rule.value > 0;
                 if !proper.is_empty() {
-                    // The merged region is what the foundry sees: two
-                    // abutting 60-DBU pieces are one 120-DBU wire, not two
-                    // narrow ones.
+                    // The merged region is what the foundry sees: abutting
+                    // 60-DBU paths or mixed rect/polygon pieces form one
+                    // 120-DBU wire, not two narrow ones.
+                    let threshold = i128::from(rule.value) * i128::from(scale);
                     narrow |= union_min_width_squared(&rectangle_union_edges(&proper))?
-                        .map(|width| below_square(width, rule.value))
+                        .map(|width| below_square_i128(width, threshold))
                         .unwrap_or(rule.value > 0);
                 }
                 if narrow {
+                    let marker = if scale == 1 && !rects.is_empty() {
+                        union_bounds(&rects)
+                    } else {
+                        component_bounds(shapes, &component)?
+                    };
                     out.push(Violation {
                         rule: rule.name.clone(),
                         kind: rule.kind,
                         layers: vec![spec.clone()],
-                        marker: union_bounds(&rects),
+                        marker,
                         cell: shapes[component[0]].cell.clone(),
                         message: format!(
                             "min_width: merged region of {} shape(s) is narrower than {} DBU",
-                            rects.len(),
+                            component.len(),
                             rule.value
                         ),
                     });
@@ -1128,14 +1395,20 @@ fn spacing_table_group_key(rule: &Rule) -> (LayerSpec, LayerSpec) {
 /// width; below the smallest column width in that row, the first column
 /// applies likewise. Duplicate (row, column) cells resolve to the largest
 /// required spacing, then the smallest rule name, deterministically.
-fn select_spacing_table_cell<'a>(cells: &[&'a Rule], run: i128, width: i128) -> &'a Rule {
+fn select_spacing_table_cell<'a>(
+    cells: &[&'a Rule],
+    scaled_run: i128,
+    scaled_width: i128,
+    scale: i64,
+) -> &'a Rule {
+    let scale = i128::from(scale);
     let mut rows: Vec<i64> = cells.iter().map(|cell| cell.params[0]).collect();
     rows.sort_unstable();
     rows.dedup();
     let row = rows
         .iter()
         .copied()
-        .rfind(|threshold| i128::from(*threshold) <= run)
+        .rfind(|threshold| i128::from(*threshold) * scale <= scaled_run)
         .unwrap_or(rows[0]);
     let row_cells: Vec<&Rule> = cells
         .iter()
@@ -1148,7 +1421,7 @@ fn select_spacing_table_cell<'a>(cells: &[&'a Rule], run: i128, width: i128) -> 
     let column = columns
         .iter()
         .copied()
-        .rfind(|threshold| i128::from(*threshold) <= width)
+        .rfind(|threshold| i128::from(*threshold) * scale <= scaled_width)
         .unwrap_or(columns[0]);
     row_cells
         .into_iter()
@@ -1161,12 +1434,138 @@ fn select_spacing_table_cell<'a>(cells: &[&'a Rule], run: i128, width: i128) -> 
         .expect("the selected row and column name at least one cell")
 }
 
-/// `spacing_table` check over one layer pair's cells (documented in the
-/// module docs): rectangle pairs only, in different connected components,
-/// with a positive facing run. Pairs within one connected same-layer wire
-/// are skipped (the run is measured per rectangle pair, not over the
-/// union extent of a multi-rectangle wire — the documented first-slice
-/// bound), as are diagonal/corner pairs with no parallel run.
+#[derive(Clone, Copy)]
+struct FacingSlab {
+    span: (i64, i64),
+    gap: i128,
+    width: i128,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlabOwner {
+    A,
+    B,
+}
+
+fn collect_facing_slabs(
+    slabs: &[i64],
+    rects_a: &[Rect],
+    rects_b: &[Rect],
+    x_slabs: bool,
+    low_bucket: &mut Vec<FacingSlab>,
+    high_bucket: &mut Vec<FacingSlab>,
+) {
+    for pair in slabs.windows(2) {
+        let (s0, s1) = (pair[0], pair[1]);
+        if s0 >= s1 {
+            continue;
+        }
+        let iv_a = merged_intervals(
+            rects_a
+                .iter()
+                .filter(|rect| {
+                    if x_slabs {
+                        rect.min_x <= s0 && rect.max_x >= s1
+                    } else {
+                        rect.min_y <= s0 && rect.max_y >= s1
+                    }
+                })
+                .map(|rect| {
+                    if x_slabs {
+                        (rect.min_y, rect.max_y)
+                    } else {
+                        (rect.min_x, rect.max_x)
+                    }
+                })
+                .collect(),
+        );
+        let iv_b = merged_intervals(
+            rects_b
+                .iter()
+                .filter(|rect| {
+                    if x_slabs {
+                        rect.min_x <= s0 && rect.max_x >= s1
+                    } else {
+                        rect.min_y <= s0 && rect.max_y >= s1
+                    }
+                })
+                .map(|rect| {
+                    if x_slabs {
+                        (rect.min_y, rect.max_y)
+                    } else {
+                        (rect.min_x, rect.max_x)
+                    }
+                })
+                .collect(),
+        );
+        if iv_a.is_empty() || iv_b.is_empty() {
+            continue;
+        }
+        let mut combined: Vec<(i64, i64, SlabOwner)> = iv_a
+            .into_iter()
+            .map(|(lo, hi)| (lo, hi, SlabOwner::A))
+            .chain(iv_b.into_iter().map(|(lo, hi)| (lo, hi, SlabOwner::B)))
+            .collect();
+        combined.sort_unstable_by_key(|item| (item.0, item.1));
+        let mut active: Option<(i64, i64, SlabOwner)> = None;
+        for (lo, hi, owner) in combined {
+            match active {
+                None => active = Some((lo, hi, owner)),
+                Some((prev_lo, prev_hi, prev_owner)) => {
+                    if lo > prev_hi {
+                        if prev_owner != owner {
+                            let slab = FacingSlab {
+                                span: (s0, s1),
+                                gap: i128::from(lo) - i128::from(prev_hi),
+                                width: (i128::from(prev_hi) - i128::from(prev_lo))
+                                    .max(i128::from(hi) - i128::from(lo)),
+                            };
+                            match prev_owner {
+                                SlabOwner::A => low_bucket.push(slab),
+                                SlabOwner::B => high_bucket.push(slab),
+                            }
+                        }
+                        active = Some((lo, hi, owner));
+                    } else if hi > prev_hi {
+                        active = Some((lo, hi, owner));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn format_scaled_value(value: i128, scale: i64) -> String {
+    let scale = i128::from(scale);
+    if value % scale == 0 {
+        (value / scale).to_string()
+    } else {
+        format!("{value}/{scale}")
+    }
+}
+
+fn format_scaled_distance(dist_sq: u128, scale: i64) -> String {
+    let scale_u = scale as u128;
+    let scale_sq = scale_u * scale_u;
+    if dist_sq.is_multiple_of(scale_sq) {
+        let base = dist_sq / scale_sq;
+        let root = base.isqrt();
+        if root * root == base {
+            return root.to_string();
+        }
+    }
+    let root = dist_sq.isqrt();
+    if scale == 2 && root * root == dist_sq && root % 2 == 1 {
+        return format!("{}.5", root / 2);
+    }
+    format!("{:.2}", (dist_sq as f64).sqrt() / scale as f64)
+}
+
+/// `spacing_table` check over one layer pair's cells: distinct connected
+/// components of orthogonal shapes (rectangles, orthogonal paths, and
+/// orthogonal polygons decomposed into exact rectangles) with a positive
+/// parallel facing run in X or Y, evaluated with exact Euclidean gap, merged
+/// facing run length, and merged component width.
 fn check_spacing_table(
     cells: &[&Rule],
     shapes: &[FlatShape],
@@ -1180,74 +1579,215 @@ fn check_spacing_table(
         .filter(|(_, shape)| on(shape, first) || on(shape, second))
         .map(|(index, _)| index)
         .collect();
-    let components = connected_components(shapes, &members)?;
-    let mut component_of: BTreeMap<usize, usize> = BTreeMap::new();
-    for (id, component) in components.iter().enumerate() {
-        for &index in component {
-            component_of.insert(index, id);
-        }
+    let mut components = connected_components(shapes, &members)?;
+    for component in &mut components {
+        component.sort_unstable();
     }
-    for (index, a) in shapes.iter().enumerate() {
-        for (offset, b) in shapes[index + 1..].iter().enumerate() {
-            let other = index + 1 + offset;
-            let matches = (on(a, first) && on(b, second)) || (on(a, second) && on(b, first));
+    components.sort_by_key(|component| component[0]);
+
+    struct TableComponent {
+        first_match: bool,
+        second_match: bool,
+        bounds: Rect,
+        cell: String,
+        rects: Vec<Rect>,
+        scale: i64,
+    }
+
+    let mut decomposed: Vec<Option<TableComponent>> = Vec::with_capacity(components.len());
+    for component in &components {
+        let rep = &shapes[component[0]];
+        let first_match = on(rep, first);
+        let second_match = on(rep, second);
+        let Some((rects, scale)) = decompose_orthogonal_component(shapes, component)? else {
+            decomposed.push(None);
+            continue;
+        };
+        if rects.is_empty() {
+            decomposed.push(None);
+            continue;
+        }
+        decomposed.push(Some(TableComponent {
+            first_match,
+            second_match,
+            bounds: component_bounds(shapes, component)?,
+            cell: rep.cell.clone(),
+            rects,
+            scale,
+        }));
+    }
+
+    let mut thresholds: Vec<i64> = cells.iter().map(|cell| cell.value).collect();
+    thresholds.sort_unstable();
+    thresholds.dedup();
+    thresholds.reverse();
+    let same_layer = first == second;
+
+    for i in 0..decomposed.len() {
+        let Some(comp_a) = &decomposed[i] else {
+            continue;
+        };
+        for comp_b in decomposed[i + 1..].iter().flatten() {
+            let matches = (comp_a.first_match && comp_b.second_match)
+                || (comp_a.second_match && comp_b.first_match);
             if !matches {
                 continue;
             }
-            if component_of.contains_key(&index)
-                && component_of.get(&index) == component_of.get(&other)
+            let common_scale = comp_a.scale.max(comp_b.scale);
+            let rects_a: Vec<Rect> = if comp_a.scale == common_scale {
+                comp_a.rects.clone()
+            } else if let Some(scaled) = comp_a
+                .rects
+                .iter()
+                .map(|rect| scale_rect(*rect, 2))
+                .collect::<Option<Vec<_>>>()
             {
-                continue;
-            }
-            let (ShapeGeometry::Rect(rect_a), ShapeGeometry::Rect(rect_b)) =
-                (&a.geometry, &b.geometry)
-            else {
-                continue;
-            };
-            // Facing runs only: stacked in y (gap = y-gap, run = x-overlap,
-            // widths = heights) or side by side in x (symmetric). The two
-            // orientations are mutually exclusive, and a diagonal pair has
-            // positive gaps on both axes with no overlap, so it is skipped.
-            let y_gap = axis_gap(rect_a.min_y, rect_a.max_y, rect_b.min_y, rect_b.max_y);
-            let x_overlap =
-                interval_overlap(rect_a.min_x, rect_a.max_x, rect_b.min_x, rect_b.max_x);
-            let height_a = i128::from(rect_a.max_y) - i128::from(rect_a.min_y);
-            let height_b = i128::from(rect_b.max_y) - i128::from(rect_b.min_y);
-            let x_gap = axis_gap(rect_a.min_x, rect_a.max_x, rect_b.min_x, rect_b.max_x);
-            let y_overlap =
-                interval_overlap(rect_a.min_y, rect_a.max_y, rect_b.min_y, rect_b.max_y);
-            let width_a = i128::from(rect_a.max_x) - i128::from(rect_a.min_x);
-            let width_b = i128::from(rect_b.max_x) - i128::from(rect_b.min_x);
-            // Column width is max(w1, w2): the wider wire governs
-            // (conservative; documented module-level decision).
-            let facing = if y_gap > 0 && x_overlap > 0 {
-                Some((y_gap, x_overlap, height_a.max(height_b)))
-            } else if x_gap > 0 && y_overlap > 0 {
-                Some((x_gap, y_overlap, width_a.max(width_b)))
+                scaled
             } else {
-                None
-            };
-            let Some((gap, run, width)) = facing else {
                 continue;
             };
-            let cell = select_spacing_table_cell(cells, run, width);
-            if gap >= i128::from(cell.value) {
+            let rects_b: Vec<Rect> = if comp_b.scale == common_scale {
+                comp_b.rects.clone()
+            } else if let Some(scaled) = comp_b
+                .rects
+                .iter()
+                .map(|rect| scale_rect(*rect, 2))
+                .collect::<Option<Vec<_>>>()
+            {
+                scaled
+            } else {
                 continue;
+            };
+
+            let mut min_dist_sq: Option<u128> = None;
+            for ra in &rects_a {
+                for rb in &rects_b {
+                    let dx = axis_gap(ra.min_x, ra.max_x, rb.min_x, rb.max_x) as u128;
+                    let dy = axis_gap(ra.min_y, ra.max_y, rb.min_y, rb.max_y) as u128;
+                    let d2 = dx * dx + dy * dy;
+                    min_dist_sq = Some(min_dist_sq.map_or(d2, |best| best.min(d2)));
+                }
             }
-            let marker = spacing_marker(*rect_a, *rect_b, cell.value);
-            out.push(Violation {
-                rule: cell.name.clone(),
-                kind: cell.kind,
-                layers: cell.layers.clone(),
-                marker,
-                cell: a.cell.clone(),
-                message: format!(
-                    "spacing_table: gap {gap} DBU is below required {} DBU (cell {}: \
-                     run {run} DBU at row threshold {} DBU, width {width} DBU at column \
-                     threshold {} DBU) on layers {} and {}",
-                    cell.value, cell.name, cell.params[0], cell.params[1], first.name, second.name
-                ),
-            });
+            let min_dist_sq = min_dist_sq.expect("non-empty decomposed components");
+
+            let mut xs: Vec<i64> = rects_a
+                .iter()
+                .chain(rects_b.iter())
+                .flat_map(|rect| [rect.min_x, rect.max_x])
+                .collect();
+            xs.sort_unstable();
+            xs.dedup();
+            let mut ys: Vec<i64> = rects_a
+                .iter()
+                .chain(rects_b.iter())
+                .flat_map(|rect| [rect.min_y, rect.max_y])
+                .collect();
+            ys.sort_unstable();
+            ys.dedup();
+
+            let mut below = Vec::new();
+            let mut above = Vec::new();
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            collect_facing_slabs(&xs, &rects_a, &rects_b, true, &mut below, &mut above);
+            collect_facing_slabs(&ys, &rects_a, &rects_b, false, &mut left, &mut right);
+
+            let buckets = [&below, &above, &left, &right];
+            let closest_bucket_gap = buckets
+                .iter()
+                .filter_map(|bucket| bucket.iter().map(|slab| slab.gap).min())
+                .min();
+            let Some(closest_gap) = closest_bucket_gap else {
+                continue;
+            };
+
+            let mut best_violation: Option<(&Rule, i128, i128, u128)> = None;
+            for bucket in buckets {
+                if bucket.is_empty() {
+                    continue;
+                }
+                let bucket_min_gap = bucket.iter().map(|slab| slab.gap).min().unwrap();
+                // Use the component-wide Euclidean distance only when checking
+                // the closest facing direction (so a distant perpendicular face
+                // does not pair with a closer gap in the other axis).
+                let is_closest_face = bucket_min_gap == closest_gap;
+                let effective_dist_sq = if !same_layer && min_dist_sq == 0 {
+                    let g = bucket_min_gap as u128;
+                    g * g
+                } else if is_closest_face {
+                    min_dist_sq
+                } else {
+                    let g = bucket_min_gap as u128;
+                    g * g
+                };
+                let max_bucket_width = bucket.iter().map(|slab| slab.width).max().unwrap();
+
+                for &req in &thresholds {
+                    let scaled_req = (req as u128) * (common_scale as u128);
+                    let Some(req_sq) = scaled_req.checked_mul(scaled_req) else {
+                        continue;
+                    };
+                    if effective_dist_sq >= req_sq {
+                        continue;
+                    }
+                    let req_i128 = i128::from(req) * i128::from(common_scale);
+                    let close_slabs: Vec<&FacingSlab> =
+                        bucket.iter().filter(|slab| slab.gap < req_i128).collect();
+                    let (run, width) = if close_slabs.is_empty() {
+                        if !is_closest_face {
+                            continue;
+                        }
+                        (0, max_bucket_width)
+                    } else {
+                        let spans = merge_spans(close_slabs.iter().map(|slab| slab.span).collect());
+                        let run: i128 = spans
+                            .into_iter()
+                            .map(|(lo, hi)| i128::from(hi) - i128::from(lo))
+                            .sum();
+                        let width = close_slabs.iter().map(|slab| slab.width).max().unwrap();
+                        (run, width)
+                    };
+                    let selected = select_spacing_table_cell(cells, run, width, common_scale);
+                    if selected.value != req {
+                        continue;
+                    }
+                    let replace = match best_violation {
+                        None => true,
+                        Some((best_cell, _, _, _)) => {
+                            (selected.value, &best_cell.name) > (best_cell.value, &selected.name)
+                        }
+                    };
+                    if replace {
+                        best_violation = Some((selected, run, width, effective_dist_sq));
+                    }
+                    break;
+                }
+            }
+
+            if let Some((cell, run, width, dist_sq)) = best_violation {
+                let marker = spacing_marker(comp_a.bounds, comp_b.bounds, cell.value);
+                out.push(Violation {
+                    rule: cell.name.clone(),
+                    kind: cell.kind,
+                    layers: cell.layers.clone(),
+                    marker,
+                    cell: comp_a.cell.clone(),
+                    message: format!(
+                        "spacing_table: gap {} DBU is below required {} DBU (cell {}: \
+                         run {} DBU at row threshold {} DBU, width {} DBU at column \
+                         threshold {} DBU) on layers {} and {}",
+                        format_scaled_distance(dist_sq, common_scale),
+                        cell.value,
+                        cell.name,
+                        format_scaled_value(run, common_scale),
+                        cell.params[0],
+                        format_scaled_value(width, common_scale),
+                        cell.params[1],
+                        first.name,
+                        second.name
+                    ),
+                });
+            }
         }
     }
     Ok(())
@@ -1309,15 +1849,14 @@ fn format_fraction(value: Fraction) -> String {
     }
 }
 
-/// `min_area` check: rectangle-only connected components by union area
-/// (mirroring `check_min_width`), other components per shape exactly.
+/// `min_area` check: orthogonal connected components by exact union area
+/// (mirroring `check_min_width`), non-orthogonal components per shape exactly.
 fn check_min_area(
     rule: &Rule,
     shapes: &[FlatShape],
     out: &mut Vec<Violation>,
 ) -> Result<(), DrcError> {
     let spec = &rule.layers[0];
-    let limit2 = 2 * i128::from(rule.value);
     let members: Vec<usize> = shapes
         .iter()
         .enumerate()
@@ -1325,28 +1864,33 @@ fn check_min_area(
         .map(|(index, _)| index)
         .collect();
     for component in connected_components(shapes, &members)? {
-        let rects: Option<Vec<Rect>> = component
-            .iter()
-            .map(|&index| match shapes[index].geometry {
-                ShapeGeometry::Rect(rect) => Some(rect),
-                _ => None,
-            })
-            .collect();
-        match rects {
-            Some(rects) => {
+        match decompose_orthogonal_component(shapes, &component)? {
+            Some((rects, scale)) => {
                 let area2 = rect_union_area2(&rects)?;
+                let scale2 = i128::from(scale) * i128::from(scale);
+                let limit2 = 2 * i128::from(rule.value) * scale2;
                 if area2 < limit2 {
+                    let marker = if scale == 1 && !rects.is_empty() {
+                        union_bounds(&rects)
+                    } else {
+                        component_bounds(shapes, &component)?
+                    };
+                    let area_str = if scale == 1 {
+                        format_area2(area2)
+                    } else {
+                        format_fraction(Fraction::new(area2, 2 * scale2)?)
+                    };
                     out.push(Violation {
                         rule: rule.name.clone(),
                         kind: rule.kind,
                         layers: vec![spec.clone()],
-                        marker: union_bounds(&rects),
+                        marker,
                         cell: shapes[component[0]].cell.clone(),
                         message: format!(
                             "min_area: merged region of {} shape(s) has area {} DBU^2, \
                              below {} DBU^2",
-                            rects.len(),
-                            format_area2(area2),
+                            component.len(),
+                            area_str,
                             rule.value
                         ),
                     });
@@ -1458,19 +2002,46 @@ fn check_enclosure(
         .iter()
         .filter(|shape| on(shape, enclosing_spec))
         .collect();
-    // When every enclosing shape is a rectangle, the enclosing region is
-    // their union: a via covered by two abutting metal pieces is enclosed.
-    let enclosing_rects: Option<Vec<Rect>> = enclosing
+    // Decompose every orthogonal enclosing shape (any mix of rectangles,
+    // orthogonal paths, and orthogonal polygons) so a via covered by two
+    // abutting metal shapes is checked against their exact union.
+    let all_orthogonal = enclosing
         .iter()
-        .map(|shape| match shape.geometry {
-            ShapeGeometry::Rect(rect) => Some(rect),
-            _ => None,
-        })
-        .collect();
+        .all(|shape| is_orthogonal_geometry(&shape.geometry));
+    let enclosing_rects: Option<(Vec<Rect>, i64)> = if all_orthogonal {
+        let scale = if enclosing.iter().any(|shape| {
+            matches!(
+                &shape.geometry,
+                ShapeGeometry::Path(path) if path.width() % 2 != 0
+            )
+        }) {
+            2
+        } else {
+            1
+        };
+        let mut rects = Vec::new();
+        let mut ok = true;
+        for shape in &enclosing {
+            match decompose_shape_scaled(&shape.geometry, scale)? {
+                Some(mut pieces) => rects.append(&mut pieces),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ok.then_some((rects, scale))
+    } else {
+        None
+    };
     for shape in shapes.iter().filter(|shape| on(shape, enclosed_spec)) {
         let mut contained = false;
-        if let (Some(rects), ShapeGeometry::Rect(inner)) = (&enclosing_rects, &shape.geometry) {
-            let expanded = expand(*inner, rule.value)?;
+        if let (Some((rects, scale)), ShapeGeometry::Rect(inner)) =
+            (&enclosing_rects, &shape.geometry)
+            && let Some(scaled_inner) = scale_rect(*inner, *scale)
+            && let Some(scaled_margin) = rule.value.checked_mul(*scale)
+            && let Ok(expanded) = expand(scaled_inner, scaled_margin)
+        {
             contained = rect_union_covers(rects, expanded);
         }
         if !contained {
@@ -1688,4 +2259,119 @@ fn sort_violations(violations: &mut [Violation]) {
 
 fn marker_key(rect: &Rect) -> (i64, i64, i64, i64) {
     (rect.min_x, rect.min_y, rect.max_x, rect.max_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decompose_orthogonal_path_handles_bends_and_rejects_diagonal_or_odd() {
+        let rects = decompose_orthogonal_path(&[(0, 0), (100, 0), (100, 100)], 60)
+            .unwrap()
+            .expect("even orthogonal path decomposes");
+        assert_eq!(
+            rects,
+            vec![
+                Rect {
+                    min_x: -30,
+                    min_y: -30,
+                    max_x: 130,
+                    max_y: 30,
+                },
+                Rect {
+                    min_x: 70,
+                    min_y: -30,
+                    max_x: 130,
+                    max_y: 130,
+                },
+            ]
+        );
+        // Zero-length path reduces to a single vertex square.
+        assert_eq!(
+            decompose_orthogonal_path(&[(10, 20), (10, 20)], 10).unwrap(),
+            Some(vec![Rect {
+                min_x: 5,
+                min_y: 15,
+                max_x: 15,
+                max_y: 25,
+            }])
+        );
+        // Odd width returns None at 1x scale, exact doubled rects at 2x scale.
+        assert_eq!(
+            decompose_orthogonal_path(&[(0, 0), (10, 0)], 5).unwrap(),
+            None
+        );
+        assert_eq!(
+            decompose_orthogonal_path_scaled(&[(0, 0), (10, 0)], 5, 2).unwrap(),
+            Some(vec![Rect {
+                min_x: -5,
+                min_y: -5,
+                max_x: 25,
+                max_y: 5,
+            }])
+        );
+        // Diagonal segment returns None.
+        assert_eq!(
+            decompose_orthogonal_path(&[(0, 0), (10, 10)], 4).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn decompose_orthogonal_polygon_partitions_u_shape_into_disjoint_rects() {
+        let u_shape = [
+            (0, 0),
+            (300, 0),
+            (300, 300),
+            (200, 300),
+            (200, 100),
+            (100, 100),
+            (100, 300),
+            (0, 300),
+        ];
+        let rects = decompose_orthogonal_polygon(&u_shape)
+            .unwrap()
+            .expect("orthogonal U polygon decomposes");
+        assert_eq!(
+            rects,
+            vec![
+                Rect {
+                    min_x: 0,
+                    min_y: 0,
+                    max_x: 300,
+                    max_y: 100,
+                },
+                Rect {
+                    min_x: 0,
+                    min_y: 100,
+                    max_x: 100,
+                    max_y: 300,
+                },
+                Rect {
+                    min_x: 200,
+                    min_y: 100,
+                    max_x: 300,
+                    max_y: 300,
+                },
+            ]
+        );
+        // Verify pairwise disjoint interiors.
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                assert!(
+                    a.max_x <= b.min_x
+                        || b.max_x <= a.min_x
+                        || a.max_y <= b.min_y
+                        || b.max_y <= a.min_y,
+                    "rects overlap: {a:?} vs {b:?}"
+                );
+            }
+        }
+        // Non-orthogonal edge returns None.
+        assert_eq!(
+            decompose_orthogonal_polygon(&[(0, 0), (10, 0), (5, 10)]).unwrap(),
+            None
+        );
+    }
 }

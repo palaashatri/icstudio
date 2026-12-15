@@ -238,3 +238,88 @@ fn path_vertices_are_transformed_through_instances() {
         Rect::new(99, -1, 101, 11).unwrap()
     );
 }
+
+#[test]
+fn two_abutting_narrow_paths_forming_wide_wire_pass_min_width() {
+    // Two 60-wide paths abutting along y=30 form a single 120-wide wire, which
+    // passes min_width=100 (Issue #18).
+    let wide = layout(
+        "ABUT_PATHS",
+        vec![
+            path_shape(1, 0, &[(0, 0), (1000, 0)], 60),
+            path_shape(1, 0, &[(0, 60), (1000, 60)], 60),
+        ],
+    );
+    assert!(run(&wide, &width_deck(100)).unwrap().violations.is_empty());
+
+    // Two abutting 40-wide paths form an 80-wide wire, failing W=100.
+    let too_narrow = layout(
+        "ABUT_NARROW",
+        vec![
+            path_shape(1, 0, &[(0, 0), (1000, 0)], 40),
+            path_shape(1, 0, &[(0, 40), (1000, 40)], 40),
+        ],
+    );
+    assert_eq!(
+        run(&too_narrow, &width_deck(100)).unwrap().violations.len(),
+        1
+    );
+
+    // Odd-width paths (55 + 55 = 110) also merge cleanly under W=100.
+    let odd_wide = layout(
+        "ABUT_ODD",
+        vec![
+            path_shape(1, 0, &[(0, 0), (1000, 0)], 55),
+            path_shape(1, 0, &[(0, 55), (1000, 55)], 55),
+        ],
+    );
+    assert!(
+        run(&odd_wide, &width_deck(100))
+            .unwrap()
+            .violations
+            .is_empty()
+    );
+    assert_eq!(
+        run(&odd_wide, &width_deck(111)).unwrap().violations.len(),
+        1
+    );
+}
+
+#[test]
+fn narrow_bent_l_path_fails_min_width() {
+    // 60-wide L-path has a 560x560 bounding box, but its arms are 60 wide -> fails W=100.
+    let l_path = layout(
+        "LPATH_60",
+        vec![path_shape(1, 0, &[(0, 0), (500, 0), (500, 500)], 60)],
+    );
+    let report = run(&l_path, &width_deck(100)).unwrap();
+    assert_eq!(report.violations.len(), 1);
+    assert!(run(&l_path, &width_deck(60)).unwrap().violations.is_empty());
+}
+
+#[test]
+fn via_enclosed_by_abutting_paths_passes_enclosure() {
+    // Two abutting 50-wide paths form [0..100] x [0..100]; a via [20..80]^2 has
+    // 20 DBU margin on all sides even though neither path alone encloses it.
+    let enclosed = layout(
+        "ENC_PATHS",
+        vec![
+            path_shape(2, 0, &[(25, 25), (75, 25)], 50),
+            path_shape(2, 0, &[(25, 75), (75, 75)], 50),
+            rect_shape(1, 0, 20, 20, 80, 80),
+        ],
+    );
+    assert!(
+        run(&enclosed, &enclosure_deck(20))
+            .unwrap()
+            .violations
+            .is_empty()
+    );
+    assert_eq!(
+        run(&enclosed, &enclosure_deck(21))
+            .unwrap()
+            .violations
+            .len(),
+        1
+    );
+}

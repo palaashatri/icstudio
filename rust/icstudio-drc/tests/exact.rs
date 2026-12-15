@@ -244,3 +244,125 @@ fn enclosure_uses_exact_containment_for_polygons() {
     assert!(run(&layout, &deck(1)).unwrap().violations.is_empty());
     assert_eq!(run(&layout, &deck(2)).unwrap().violations.len(), 1);
 }
+
+#[test]
+fn rect_abutting_polygon_forming_wide_wire_passes_min_width() {
+    // 60-wide rectangle abutting an L-shaped polygon whose bottom bar is 60 wide
+    // forms a >=120-wide wire, passing min_width=100 (Issue #18).
+    let deck = |value: i64| {
+        deck(&format!(
+            "layer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t{value}\n"
+        ))
+    };
+    let merged = single(vec![
+        rect_shape(1, 0, 0, 0, 240, 60),
+        polygon_shape(
+            1,
+            0,
+            &[
+                (0, 60),
+                (240, 60),
+                (240, 240),
+                (120, 240),
+                (120, 120),
+                (0, 120),
+            ],
+        ),
+    ]);
+    assert!(run(&merged, &deck(100)).unwrap().violations.is_empty());
+    assert!(run(&merged, &deck(120)).unwrap().violations.is_empty());
+    assert_eq!(run(&merged, &deck(121)).unwrap().violations.len(), 1);
+
+    // 40-wide rect abutting 50-wide polygon -> 90 wide, fails W=100.
+    let too_narrow = single(vec![
+        rect_shape(1, 0, 0, 0, 200, 40),
+        polygon_shape(1, 0, &[(0, 40), (200, 40), (200, 90), (0, 90)]),
+    ]);
+    assert_eq!(run(&too_narrow, &deck(100)).unwrap().violations.len(), 1);
+}
+
+#[test]
+fn u_notch_polygon_spacing_uses_exact_geometry_not_bbox() {
+    let deck = |value: i64| {
+        deck(&format!(
+            "layer\tM1\t1\t0\nrule\tS\tmin_spacing\tM1\tM1\t{value}\n"
+        ))
+    };
+    // Concave U-shaped polygon enclosing a separate metal island inside its
+    // bounding-box notch, 20 DBU clear of left/right arms and 50 DBU from bottom.
+    let u_poly = [
+        (0, 0),
+        (300, 0),
+        (300, 300),
+        (200, 300),
+        (200, 100),
+        (100, 100),
+        (100, 300),
+        (0, 300),
+    ];
+    let island = [(120, 150), (180, 150), (180, 250), (120, 250)];
+    let layout = single(vec![
+        polygon_shape(1, 0, &u_poly),
+        polygon_shape(1, 0, &island),
+    ]);
+    assert!(run(&layout, &deck(20)).unwrap().violations.is_empty());
+    assert_eq!(run(&layout, &deck(21)).unwrap().violations.len(), 1);
+}
+
+#[test]
+fn euclidean_corner_spacing_is_exact_for_polygons_and_paths() {
+    let deck = |value: i64| {
+        deck(&format!(
+            "layer\tM1\t1\t0\nrule\tS\tmin_spacing\tM1\tM1\t{value}\n"
+        ))
+    };
+    // 3-4-5 right triangle gap: dx=60, dy=80 -> exact Euclidean distance = 100.
+    let poly_pair = single(vec![
+        polygon_shape(1, 0, &[(0, 0), (100, 0), (100, 100), (0, 100)]),
+        polygon_shape(1, 0, &[(160, 180), (260, 180), (260, 280), (160, 280)]),
+    ]);
+    assert!(run(&poly_pair, &deck(100)).unwrap().violations.is_empty());
+    assert_eq!(run(&poly_pair, &deck(101)).unwrap().violations.len(), 1);
+
+    // Non-integral corner gap: dx=70, dy=70 -> sqrt(9800) = 98.99 < 100 -> fail;
+    // dx=71, dy=71 -> sqrt(10082) = 100.41 >= 100 -> pass.
+    let path_close = single(vec![
+        LayoutShape {
+            layer: 1,
+            datatype: 0,
+            geometry: Geometry::Path {
+                points: vec![(0, 0), (80, 0)],
+                width: 40, // cap extends to x=100, y=20
+            },
+        },
+        LayoutShape {
+            layer: 1,
+            datatype: 0,
+            geometry: Geometry::Path {
+                points: vec![(190, 110), (290, 110)],
+                width: 40, // cap starts at x=170, y=90 -> dx=70, dy=70
+            },
+        },
+    ]);
+    assert_eq!(run(&path_close, &deck(100)).unwrap().violations.len(), 1);
+
+    let path_clear = single(vec![
+        LayoutShape {
+            layer: 1,
+            datatype: 0,
+            geometry: Geometry::Path {
+                points: vec![(0, 0), (80, 0)],
+                width: 40,
+            },
+        },
+        LayoutShape {
+            layer: 1,
+            datatype: 0,
+            geometry: Geometry::Path {
+                points: vec![(191, 111), (291, 111)],
+                width: 40, // cap starts at x=171, y=91 -> dx=71, dy=71
+            },
+        },
+    ]);
+    assert!(run(&path_clear, &deck(100)).unwrap().violations.is_empty());
+}

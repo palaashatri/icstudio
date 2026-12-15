@@ -3603,6 +3603,7 @@ dependencies = [
  "icstudio-geometry",
  "icstudio-netlist",
  "icstudio-pdk",
+ "icstudio-platform",
  "icstudio-project",
 ]
 
@@ -3675,6 +3676,7 @@ dependencies = [
  "icstudio-models",
  "icstudio-netlist",
  "icstudio-pdk",
+ "icstudio-platform",
  "icstudio-project",
  "icstudio-spice",
 ]

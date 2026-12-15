@@ -5,7 +5,7 @@
 //! vertices and paths keep their exact stroked footprint: connectivity
 //! (including labels and contact bridging) is decided by exact shape
 //! intersection/touching, so a shape that meets only a polygon's bounding
-//! rectangle — for example one sitting in the notch of an L — does not
+//! rectangle — for example one sitting in the notch of a U or an L — does not
 //! connect to that polygon's net. Rectangles stay on the exact rectangle
 //! paths below whenever both shapes are rectangles. Boundaries are closed
 //! sets: sharing an edge or a single corner counts as touching.
@@ -15,17 +15,15 @@
 //! shape it touches, so it bridges the layers it is drawn across. Diffusion is
 //! cut by gate shapes before the union: the channel under a gate is not a
 //! conductor, so the two sides of a MOSFET stay separate nets. When the
-//! diffusion or a gate is a polygon, the cut is an exact y-slab decomposition
-//! of diffusion-minus-gates into rational trapezoids; a path diffusion or
-//! path gate falls back to cutting the path's bounding rectangle (bounded
-//! case, documented in `build`). Resistor bodies and capacitor markers are
-//! devices, not conductors, so they never merge the nets they touch.
+//! diffusion or a gate is a polygon or rational-offset path (including all
+//! Manhattan paths), the cut is an exact y-slab decomposition into rational
+//! trapezoids. Resistor bodies and capacitor markers are devices, not
+//! conductors, so they never merge the nets they touch.
 //!
 //! P-type (`pdiffusion`) and n-type (`ndiffusion`) diode material is cut by
-//! the opposite material in exactly the same three ways (rectangle
-//! subtraction, the polygon slab decomposition, or the bounded path
-//! rectangle fallback), so the positive-area overlap of a p/n pair — the
-//! junction — belongs to neither conducting piece, and the exclusive
+//! the opposite material in the same exact way (rectangle subtraction or
+//! rational y-slab decomposition), so the positive-area overlap of a p/n pair
+//! — the junction — belongs to neither conducting piece, and the exclusive
 //! remainder of each shape keeps that shape's own net. A gate never cuts
 //! p/n material and a p/n shape is never MOSFET diffusion: the pairing is
 //! strictly `pdiffusion` × `ndiffusion`.
@@ -33,7 +31,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use icstudio_geometry::{Fraction, PathGeometry, Polygon, intersection_area};
+use icstudio_geometry::{Fraction, PathGeometry, PathSegment, Polygon, intersection_area};
 use icstudio_netlist::DeviceKind;
 use icstudio_project::{Geometry, Layout, Rect, Transform};
 
@@ -194,10 +192,11 @@ pub struct Extraction {
 ///
 /// Rectangles and polygons use the integer kernels in `icstudio-geometry`;
 /// paths keep their stroked footprint. Diffusion pieces cut from a polygon
-/// gate/diffusion pair are rational trapezoids from the y-slab decomposition
-/// in [`slab_diff_minus_gates`]. Every variant also carries its bounding
-/// rectangle separately (on [`FlatShape`] / [`Node`]) for ordering, messages,
-/// and the bounded rectangle fallbacks.
+/// or path gate/diffusion pair are rational trapezoids from the y-slab
+/// decomposition in [`slab_union_minus_cutters`]. Every variant also carries
+/// its integer enclosure rectangle separately (on [`FlatShape`] / [`Node`])
+/// solely as a sound spatial prefilter, for ordering, and for error messages;
+/// connectivity and geometry decisions never rely on bounding boxes alone.
 #[derive(Debug, Clone)]
 enum ExactGeom {
     Rect(Rect),
@@ -207,6 +206,33 @@ enum ExactGeom {
 }
 
 impl ExactGeom {
+    /// Tight integer enclosure of this geometry, for spatial prefiltering and
+    /// deterministic ordering.
+    fn bounds(&self) -> Result<Rect, LvsError> {
+        match self {
+            ExactGeom::Rect(rect) => Ok(*rect),
+            ExactGeom::Polygon(polygon) => {
+                let bounds = polygon.bounds();
+                Ok(Rect {
+                    min_x: bounds.min_x,
+                    min_y: bounds.min_y,
+                    max_x: bounds.max_x,
+                    max_y: bounds.max_y,
+                })
+            }
+            ExactGeom::Path(path) => {
+                let bounds = path.bounds().map_err(geom_err)?;
+                Ok(Rect {
+                    min_x: bounds.min_x,
+                    min_y: bounds.min_y,
+                    max_x: bounds.max_x,
+                    max_y: bounds.max_y,
+                })
+            }
+            ExactGeom::Rational(points) => Ok(rational_bounds_rect(points)),
+        }
+    }
+
     /// This geometry as an integer polygon, when it is a rectangle or a
     /// polygon with positive area. Degenerate rectangles (zero extent) have
     /// no polygon form and return `None`.
@@ -223,6 +249,55 @@ impl ExactGeom {
             }
             ExactGeom::Polygon(polygon) => Some(polygon.clone()),
             ExactGeom::Path(_) | ExactGeom::Rational(_) => None,
+        }
+    }
+
+    /// Exact rational polygon piece(s) representing this geometry, when every
+    /// piece has exact rational vertices (rectangles, polygons, rational pieces,
+    /// and all Manhattan / Pythagorean-diagonal paths). Returns `None` only
+    /// for degenerate zero-area shapes or paths containing an irrational
+    /// diagonal segment.
+    fn as_rational_pieces(&self) -> Option<Vec<Vec<(Fraction, Fraction)>>> {
+        match self {
+            ExactGeom::Rect(rect) => {
+                if rect.min_x >= rect.max_x || rect.min_y >= rect.max_y {
+                    return None;
+                }
+                Some(vec![vec![
+                    (
+                        Fraction::from_integer(rect.min_x),
+                        Fraction::from_integer(rect.min_y),
+                    ),
+                    (
+                        Fraction::from_integer(rect.max_x),
+                        Fraction::from_integer(rect.min_y),
+                    ),
+                    (
+                        Fraction::from_integer(rect.max_x),
+                        Fraction::from_integer(rect.max_y),
+                    ),
+                    (
+                        Fraction::from_integer(rect.min_x),
+                        Fraction::from_integer(rect.max_y),
+                    ),
+                ]])
+            }
+            ExactGeom::Polygon(polygon) => Some(vec![
+                polygon
+                    .points()
+                    .iter()
+                    .map(|&(x, y)| (Fraction::from_integer(x), Fraction::from_integer(y)))
+                    .collect(),
+            ]),
+            ExactGeom::Path(path) => {
+                let pieces: Option<Vec<Vec<(Fraction, Fraction)>>> = path
+                    .pieces()
+                    .iter()
+                    .map(|piece| piece.rational_vertices())
+                    .collect();
+                pieces.filter(|list| !list.is_empty())
+            }
+            ExactGeom::Rational(points) => (points.len() >= 3).then(|| vec![points.clone()]),
         }
     }
 
@@ -304,8 +379,8 @@ fn visit(
         let Some(spec) = deck.spec_index(shape.layer, shape.datatype) else {
             continue;
         };
-        let rect = map_rect(bounding_rect(&shape.geometry), chain)?;
         let geom = flatten_geometry(&shape.geometry, chain)?;
+        let rect = geom.bounds()?;
         out.push(FlatShape {
             spec,
             geom,
@@ -324,54 +399,12 @@ fn visit(
     Ok(())
 }
 
-/// Bounding rectangle of the drawn geometry in cell coordinates.
-fn bounding_rect(geometry: &Geometry) -> Rect {
-    match geometry {
-        Geometry::Rectangle(rect) => *rect,
-        Geometry::Path { points, width } => {
-            let (min_x, min_y, max_x, max_y) = bounds(points);
-            let low = width / 2;
-            let high = width - low;
-            Rect {
-                min_x: min_x.saturating_sub(low),
-                min_y: min_y.saturating_sub(low),
-                max_x: max_x.saturating_add(high),
-                max_y: max_y.saturating_add(high),
-            }
-        }
-        Geometry::Polygon(points) => {
-            let (min_x, min_y, max_x, max_y) = bounds(points);
-            Rect {
-                min_x,
-                min_y,
-                max_x,
-                max_y,
-            }
-        }
-    }
-}
-
-fn bounds(points: &[(i64, i64)]) -> (i64, i64, i64, i64) {
-    let mut iter = points.iter();
-    let Some(&(x, y)) = iter.next() else {
-        return (0, 0, 0, 0);
-    };
-    let (mut min_x, mut max_x, mut min_y, mut max_y) = (x, x, y, y);
-    for &(x, y) in iter {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    (min_x, min_y, max_x, max_y)
-}
-
 /// Exact flattened geometry of one drawn shape (no bounding reduction).
 ///
 /// Consecutive duplicate polygon vertices (accepted by the project model,
 /// rejected by `Polygon::new`) are dropped; a polygon that degenerates below
-/// three distinct consecutive vertices keeps its bounding rectangle, the
-/// only form left for it.
+/// three distinct consecutive vertices stays an exact rational vertex list
+/// (never inflated to a bounding box).
 fn flatten_geometry(
     geometry: &Geometry,
     chain: &[(Transform, (i64, i64))],
@@ -398,9 +431,14 @@ fn flatten_geometry(
             if mapped.first() == mapped.last() && mapped.len() > 1 {
                 mapped.pop();
             }
-            match Polygon::new(mapped) {
+            match Polygon::new(mapped.clone()) {
                 Ok(polygon) => Ok(ExactGeom::Polygon(polygon)),
-                Err(_) => Ok(ExactGeom::Rect(map_rect(bounding_rect(geometry), chain)?)),
+                Err(_) => Ok(ExactGeom::Rational(
+                    mapped
+                        .into_iter()
+                        .map(|(x, y)| (Fraction::from_integer(x), Fraction::from_integer(y)))
+                        .collect(),
+                )),
             }
         }
     }
@@ -560,27 +598,216 @@ fn touches_exact(a: &ExactGeom, b: &ExactGeom) -> Result<bool, LvsError> {
     }
 }
 
-/// Whether a rational diffusion piece touches a path footprint. Rational
-/// path pieces are tested exactly; a segment body whose offset is irrational
-/// has no rational vertices, so that combination falls back to the path
-/// against the piece's integer bounding rectangle (bounded case).
+/// Exact closed-set intersection between a rational diffusion piece and a
+/// path footprint, with zero bounding-box fallback (even for diagonal segments
+/// with irrational half-width offsets).
 fn rational_touches_path(
     piece: &[(Fraction, Fraction)],
     path: &PathGeometry,
 ) -> Result<bool, LvsError> {
-    let mut pieces = Vec::new();
     for part in path.pieces() {
         match part.rational_vertices() {
-            Some(vertices) => pieces.push(vertices),
+            Some(vertices) => {
+                if rational_polygons_intersect(piece, &vertices)? {
+                    return Ok(true);
+                }
+            }
             None => {
-                return path
-                    .intersects_rect(&project_rect(rational_bounds_rect(piece))?)
-                    .map_err(geom_err);
+                if let icstudio_geometry::PathPiece::Body(segment) = part
+                    && rational_polygon_touches_segment(piece, segment)?
+                {
+                    return Ok(true);
+                }
             }
         }
     }
-    for vertices in &pieces {
-        if rational_polygons_intersect(piece, vertices)? {
+    Ok(false)
+}
+
+/// Exact representation of `r + q * sqrt(radicand)` with `radicand >= 1`,
+/// used to test rational polygon intersection with a diagonal path segment.
+#[derive(Clone, Copy)]
+struct LinearSurd {
+    r: Fraction,
+    q: Fraction,
+}
+
+impl LinearSurd {
+    fn cmp_zero(self, radicand: i128) -> Result<Ordering, LvsError> {
+        let r_zero = self.r == Fraction::ZERO;
+        let q_zero = self.q == Fraction::ZERO;
+        if r_zero && q_zero {
+            return Ok(Ordering::Equal);
+        }
+        let r_neg = self.r.is_negative();
+        let q_neg = self.q.is_negative();
+        if (r_zero || !r_neg) && (q_zero || !q_neg) {
+            return Ok(Ordering::Greater);
+        }
+        if (r_zero || r_neg) && (q_zero || q_neg) {
+            return Ok(Ordering::Less);
+        }
+        // Opposite signs: compare r^2 against q^2 * radicand.
+        let r2 = self.r.mul(self.r).map_err(geom_err)?;
+        let q2_d = self
+            .q
+            .mul(self.q)
+            .map_err(geom_err)?
+            .mul(Fraction::from_i128(radicand))
+            .map_err(geom_err)?;
+        let mag = r2.cmp(&q2_d);
+        Ok(if r_neg { mag.reverse() } else { mag })
+    }
+
+    fn cmp(self, other: Self, radicand: i128) -> Result<Ordering, LvsError> {
+        let diff = LinearSurd {
+            r: self.r.sub(other.r).map_err(geom_err)?,
+            q: self.q.sub(other.q).map_err(geom_err)?,
+        };
+        diff.cmp_zero(radicand)
+    }
+}
+
+fn surd_interval_for_linear_inequality(
+    v0: Fraction,
+    v1: Fraction,
+    lo_surd: LinearSurd,
+    hi_surd: LinearSurd,
+    radicand: i128,
+) -> Result<Option<(LinearSurd, LinearSurd)>, LvsError> {
+    let dv = v1.sub(v0).map_err(geom_err)?;
+    if dv == Fraction::ZERO {
+        let p = LinearSurd {
+            r: v0,
+            q: Fraction::ZERO,
+        };
+        if p.cmp(lo_surd, radicand)? != Ordering::Less
+            && p.cmp(hi_surd, radicand)? != Ordering::Greater
+        {
+            return Ok(Some((
+                LinearSurd {
+                    r: Fraction::ZERO,
+                    q: Fraction::ZERO,
+                },
+                LinearSurd {
+                    r: Fraction::ONE,
+                    q: Fraction::ZERO,
+                },
+            )));
+        }
+        return Ok(None);
+    }
+    let scale = |bound: LinearSurd| -> Result<LinearSurd, LvsError> {
+        Ok(LinearSurd {
+            r: bound
+                .r
+                .sub(v0)
+                .map_err(geom_err)?
+                .div(dv)
+                .map_err(geom_err)?,
+            q: bound.q.div(dv).map_err(geom_err)?,
+        })
+    };
+    let t_a = scale(lo_surd)?;
+    let t_b = scale(hi_surd)?;
+    if dv.is_negative() {
+        Ok(Some((t_b, t_a)))
+    } else {
+        Ok(Some((t_a, t_b)))
+    }
+}
+
+/// Exact closed-set intersection between a rational polygon `piece` and a
+/// stroked path segment body quad `{|cross| <= w/2 * |d|, -w/2*|d| <= dot <= |d|^2 + w/2*|d|}`.
+fn rational_polygon_touches_segment(
+    piece: &[(Fraction, Fraction)],
+    segment: PathSegment,
+) -> Result<bool, LvsError> {
+    if piece.is_empty() {
+        return Ok(false);
+    }
+    let a = segment.start();
+    let b = segment.end();
+    let ra = rational_point(a);
+    let rb = rational_point(b);
+    if rational_contains(piece, ra)? || rational_contains(piece, rb)? {
+        return Ok(true);
+    }
+    for (p, q) in rational_edges(piece) {
+        if rational_segments_intersect(ra, rb, p, q)? {
+            return Ok(true);
+        }
+    }
+    let dx = Fraction::from_i128(i128::from(b.0) - i128::from(a.0));
+    let dy = Fraction::from_i128(i128::from(b.1) - i128::from(a.1));
+    let len_sq = i128::try_from(segment.length_squared().map_err(geom_err)?)
+        .map_err(|_| geom_err(icstudio_geometry::GeometryError::PolygonCoordinateOverflow))?;
+    let len_sq_frac = Fraction::from_i128(len_sq);
+    let half_w = Fraction::new(i128::from(segment.width()), 2).map_err(geom_err)?;
+    let cross_lo = LinearSurd {
+        r: Fraction::ZERO,
+        q: half_w.negate().map_err(geom_err)?,
+    };
+    let cross_hi = LinearSurd {
+        r: Fraction::ZERO,
+        q: half_w,
+    };
+    let dot_lo = cross_lo;
+    let dot_hi = LinearSurd {
+        r: len_sq_frac,
+        q: half_w,
+    };
+
+    let dot_cross = |pt: (Fraction, Fraction)| -> Result<(Fraction, Fraction), LvsError> {
+        let qx = pt.0.sub(ra.0).map_err(geom_err)?;
+        let qy = pt.1.sub(ra.1).map_err(geom_err)?;
+        let dot = dx
+            .mul(qx)
+            .map_err(geom_err)?
+            .add(dy.mul(qy).map_err(geom_err)?)
+            .map_err(geom_err)?;
+        let cross = dx
+            .mul(qy)
+            .map_err(geom_err)?
+            .sub(dy.mul(qx).map_err(geom_err)?)
+            .map_err(geom_err)?;
+        Ok((dot, cross))
+    };
+
+    for (p0, p1) in rational_edges(piece) {
+        let (d0, c0) = dot_cross(p0)?;
+        let (d1, c1) = dot_cross(p1)?;
+        let Some((tc_lo, tc_hi)) =
+            surd_interval_for_linear_inequality(c0, c1, cross_lo, cross_hi, len_sq)?
+        else {
+            continue;
+        };
+        let Some((td_lo, td_hi)) =
+            surd_interval_for_linear_inequality(d0, d1, dot_lo, dot_hi, len_sq)?
+        else {
+            continue;
+        };
+        let mut lo = LinearSurd {
+            r: Fraction::ZERO,
+            q: Fraction::ZERO,
+        };
+        let mut hi = LinearSurd {
+            r: Fraction::ONE,
+            q: Fraction::ZERO,
+        };
+        if tc_lo.cmp(lo, len_sq)? == Ordering::Greater {
+            lo = tc_lo;
+        }
+        if td_lo.cmp(lo, len_sq)? == Ordering::Greater {
+            lo = td_lo;
+        }
+        if tc_hi.cmp(hi, len_sq)? == Ordering::Less {
+            hi = tc_hi;
+        }
+        if td_hi.cmp(hi, len_sq)? == Ordering::Less {
+            hi = td_hi;
+        }
+        if lo.cmp(hi, len_sq)? != Ordering::Greater {
             return Ok(true);
         }
     }
@@ -819,141 +1046,70 @@ fn rational_point(point: (i64, i64)) -> (Fraction, Fraction) {
     )
 }
 
-/// Exact bounding box `(min_x, max_x, min_y, max_y)` of the filled
-/// intersection of two polygons. The vertices of the intersection region
-/// are original vertices inside the other polygon, edge–edge meeting
-/// points between the polygons, and self-meeting points of one polygon
-/// inside the other, so extrema over those candidates are exact.
-fn intersection_bounds(
-    a: &Polygon,
-    b: &Polygon,
-) -> Result<(Fraction, Fraction, Fraction, Fraction), LvsError> {
-    let mut candidates: Vec<(Fraction, Fraction)> = Vec::new();
-    for point in a.points() {
-        if b.contains_point(*point).map_err(geom_err)? {
-            candidates.push(rational_point(*point));
-        }
-    }
-    for point in b.points() {
-        if a.contains_point(*point).map_err(geom_err)? {
-            candidates.push(rational_point(*point));
-        }
-    }
-    for (p, q) in a.edges() {
-        for (r, s) in b.edges() {
-            if let Some(point) = segment_intersection_point(
-                rational_point(p),
-                rational_point(q),
-                rational_point(r),
-                rational_point(s),
-            )? {
-                candidates.push(point);
-            }
-        }
-    }
-    // Self-meeting points of either polygon lying in the other polygon are
-    // also vertices of the (even-odd) intersection region.
-    for (polygon, other) in [(a, b), (b, a)] {
-        let other_points: Vec<(Fraction, Fraction)> =
-            other.points().iter().map(|&p| rational_point(p)).collect();
-        let edges: Vec<Edge> = polygon.edges().collect();
-        for (index, &(p, q)) in edges.iter().enumerate() {
-            for &(r, s) in &edges[index + 1..] {
-                if let Some(point) = segment_intersection_point(
-                    rational_point(p),
-                    rational_point(q),
-                    rational_point(r),
-                    rational_point(s),
-                )? && rational_contains(&other_points, point)?
-                {
-                    candidates.push(point);
-                }
-            }
-        }
-    }
-    if candidates.is_empty() {
-        // Positive-area intersections always produce candidates above; this
-        // is only a defensive fallback for degenerate inputs.
-        let ab = a.bounds();
-        let bb = b.bounds();
-        return Ok((
-            Fraction::from_integer(ab.min_x.max(bb.min_x)),
-            Fraction::from_integer(ab.max_x.min(bb.max_x)),
-            Fraction::from_integer(ab.min_y.max(bb.min_y)),
-            Fraction::from_integer(ab.max_y.min(bb.max_y)),
-        ));
-    }
-    let mut min_x = candidates[0].0;
-    let mut max_x = candidates[0].0;
-    let mut min_y = candidates[0].1;
-    let mut max_y = candidates[0].1;
-    for point in &candidates[1..] {
-        min_x = min_x.min(point.0);
-        max_x = max_x.max(point.0);
-        min_y = min_y.min(point.1);
-        max_y = max_y.max(point.1);
-    }
-    Ok((min_x, max_x, min_y, max_y))
-}
+/// One closed-polygon boundary edge in exact rational coordinates.
+type RationalEdge = ((Fraction, Fraction), (Fraction, Fraction));
 
-/// One boundary edge as its two endpoints.
-type Edge = ((i64, i64), (i64, i64));
-
-/// One cross-section interval of a polygon inside a y-slab, bounded by the
-/// two non-horizontal edges that define its ends throughout the slab.
+/// One horizontal cross-section interval of a polygon union inside a y-slab,
+/// bounded by the two non-horizontal edges that define its ends throughout
+/// the slab.
 #[derive(Clone, Copy)]
-struct LineInterval {
-    left: Edge,
-    right: Edge,
+struct RationalInterval {
+    left: RationalEdge,
+    right: RationalEdge,
 }
 
-impl LineInterval {
+impl RationalInterval {
     fn x_left_at(&self, y: &Fraction) -> Result<Fraction, LvsError> {
-        edge_x_at(self.left, y)
+        edge_x_at_rational(self.left, y)
     }
 
     fn x_right_at(&self, y: &Fraction) -> Result<Fraction, LvsError> {
-        edge_x_at(self.right, y)
+        edge_x_at_rational(self.right, y)
     }
 }
 
 /// X-coordinate of the line through `edge` at height `y`, exact.
-fn edge_x_at(edge: Edge, y: &Fraction) -> Result<Fraction, LvsError> {
+fn edge_x_at_rational(edge: RationalEdge, y: &Fraction) -> Result<Fraction, LvsError> {
     let ((ax, ay), (bx, by)) = edge;
-    let slope = Fraction::new(
-        i128::from(bx) - i128::from(ax),
-        i128::from(by) - i128::from(ay),
-    )
-    .map_err(geom_err)?;
-    Fraction::from_integer(ax)
-        .add(
-            slope
-                .mul(y.sub(Fraction::from_integer(ay)).map_err(geom_err)?)
-                .map_err(geom_err)?,
-        )
+    let dy = by.sub(ay).map_err(geom_err)?;
+    let dx = bx.sub(ax).map_err(geom_err)?;
+    let slope = dx.div(dy).map_err(geom_err)?;
+    ax.add(slope.mul(y.sub(ay).map_err(geom_err)?).map_err(geom_err)?)
         .map_err(geom_err)
 }
 
-/// Slab boundaries: every vertex height and every edge–edge meeting height
-/// among `polygons`, so inside each open slab every crossing keeps its
-/// horizontal order and every interval identity is fixed.
-fn critical_ys(polygons: &[&Polygon]) -> Result<BTreeSet<Fraction>, LvsError> {
+fn rational_piece_edges(points: &[(Fraction, Fraction)]) -> Vec<RationalEdge> {
+    if points.len() < 3 {
+        return Vec::new();
+    }
+    (0..points.len())
+        .map(|i| (points[i], points[(i + 1) % points.len()]))
+        .collect()
+}
+
+/// Slab boundaries across multiple rational shapes (each represented as a
+/// union of rational polygon pieces): every vertex height and every
+/// edge-edge intersection height, so inside each open slab every crossing
+/// keeps its horizontal order and every interval identity is fixed.
+fn critical_ys_pieces(
+    shapes: &[&[Vec<(Fraction, Fraction)>]],
+) -> Result<BTreeSet<Fraction>, LvsError> {
     let mut ys = BTreeSet::new();
-    let mut edges: Vec<Edge> = Vec::new();
-    for polygon in polygons {
-        for point in polygon.points() {
-            ys.insert(Fraction::from_integer(point.1));
+    let mut edges: Vec<RationalEdge> = Vec::new();
+    for shape in shapes {
+        for piece in *shape {
+            if piece.len() < 3 {
+                continue;
+            }
+            for point in piece {
+                ys.insert(point.1);
+            }
+            edges.extend(rational_piece_edges(piece));
         }
-        edges.extend(polygon.edges());
     }
     for (index, &(p, q)) in edges.iter().enumerate() {
         for &(r, s) in &edges[index + 1..] {
-            if let Some(point) = segment_intersection_point(
-                rational_point(p),
-                rational_point(q),
-                rational_point(r),
-                rational_point(s),
-            )? {
+            if let Some(point) = segment_intersection_point(p, q, r, s)? {
                 ys.insert(point.1);
             }
         }
@@ -961,24 +1117,24 @@ fn critical_ys(polygons: &[&Polygon]) -> Result<BTreeSet<Fraction>, LvsError> {
     Ok(ys)
 }
 
-/// Even-odd cross-section intervals of `polygon` inside the slab
-/// `(y0, y1)`, evaluated at the interior height `ym`.
-fn slab_intervals(
-    polygon: &Polygon,
+/// Even-odd cross-section intervals of one rational polygon piece inside
+/// the open slab `(y0, y1)`, evaluated at interior height `ym`.
+fn slab_intervals_piece(
+    piece: &[(Fraction, Fraction)],
     y0: &Fraction,
     y1: &Fraction,
     ym: &Fraction,
-) -> Result<Vec<LineInterval>, LvsError> {
-    let mut crossings: Vec<(Fraction, Edge)> = Vec::new();
-    for edge in polygon.edges() {
+) -> Result<Vec<RationalInterval>, LvsError> {
+    let mut crossings: Vec<(Fraction, RationalEdge)> = Vec::new();
+    for edge in rational_piece_edges(piece) {
         let ((_, ay), (_, by)) = edge;
         if ay == by {
             continue;
         }
-        let low = Fraction::from_integer(ay.min(by));
-        let high = Fraction::from_integer(ay.max(by));
+        let low = ay.min(by);
+        let high = ay.max(by);
         if low.cmp(y0) != Ordering::Greater && high.cmp(y1) != Ordering::Less {
-            crossings.push((edge_x_at(edge, ym)?, edge));
+            crossings.push((edge_x_at_rational(edge, ym)?, edge));
         }
     }
     crossings.sort_by_key(|a| a.0);
@@ -986,7 +1142,7 @@ fn slab_intervals(
     for pair in crossings.as_chunks::<2>().0 {
         let width = pair[1].0.sub(pair[0].0).map_err(geom_err)?;
         if width.cmp(&Fraction::ZERO) == Ordering::Greater {
-            intervals.push(LineInterval {
+            intervals.push(RationalInterval {
                 left: pair[0].1,
                 right: pair[1].1,
             });
@@ -995,21 +1151,59 @@ fn slab_intervals(
     Ok(intervals)
 }
 
-/// Exact trapezoids of `diff` minus every cutter polygon (gates for MOSFET
-/// diffusion, opposite-material diffusion for a diode), by a y-slab sweep.
-///
-/// Slab boundaries are all vertex heights and edge–edge meeting heights of
-/// the diffusion and gates, so within a slab the diffusion and gate
-/// cross-sections keep a fixed interval structure and each remaining
-/// interval sweeps a trapezoid (possibly a triangle) of positive area.
-fn slab_diff_minus_gates(
-    diff: &Polygon,
-    gates: &[Polygon],
+/// Merges overlapping or abutting cross-section intervals within a single
+/// critical-y slab (ordered by midpoint `x`) into a sorted disjoint union.
+fn merge_slab_intervals(
+    mut cached: Vec<(Fraction, Fraction, RationalInterval)>,
+) -> Vec<RationalInterval> {
+    cached.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut union: Vec<(Fraction, Fraction, RationalInterval)> = Vec::new();
+    for (left_x, right_x, interval) in cached {
+        match union.last_mut() {
+            Some(last) if left_x.cmp(&last.1) != Ordering::Greater => {
+                if right_x.cmp(&last.1) == Ordering::Greater {
+                    last.1 = right_x;
+                    last.2.right = interval.right;
+                }
+            }
+            _ => union.push((left_x, right_x, interval)),
+        }
+    }
+    union.into_iter().map(|(_, _, iv)| iv).collect()
+}
+
+/// Merged horizontal cross-section intervals of a shape (possibly composed of
+/// multiple rational pieces such as a path's segments and corner squares) inside
+/// the open slab `(y0, y1)`.
+fn slab_shape_intervals(
+    pieces: &[Vec<(Fraction, Fraction)>],
+    y0: &Fraction,
+    y1: &Fraction,
+    ym: &Fraction,
+) -> Result<Vec<RationalInterval>, LvsError> {
+    let mut cached: Vec<(Fraction, Fraction, RationalInterval)> = Vec::new();
+    for piece in pieces {
+        for interval in slab_intervals_piece(piece, y0, y1, ym)? {
+            cached.push((interval.x_left_at(ym)?, interval.x_right_at(ym)?, interval));
+        }
+    }
+    Ok(merge_slab_intervals(cached))
+}
+
+/// Exact trapezoids of `diff_pieces` (one shape's union of rational polygon
+/// pieces) minus every cutter shape union (`cutters`), by an exact rational
+/// y-slab sweep.
+fn slab_union_minus_cutters(
+    diff_pieces: &[Vec<(Fraction, Fraction)>],
+    cutters: &[Vec<Vec<(Fraction, Fraction)>>],
 ) -> Result<Vec<Vec<(Fraction, Fraction)>>, LvsError> {
-    let mut polygons: Vec<&Polygon> = vec![diff];
-    polygons.extend(gates.iter());
-    let ys: Vec<Fraction> = critical_ys(&polygons)?.into_iter().collect();
-    let mut pieces = Vec::new();
+    let mut all_shapes: Vec<&[Vec<(Fraction, Fraction)>]> = Vec::with_capacity(1 + cutters.len());
+    all_shapes.push(diff_pieces);
+    for cutter in cutters {
+        all_shapes.push(cutter.as_slice());
+    }
+    let ys: Vec<Fraction> = critical_ys_pieces(&all_shapes)?.into_iter().collect();
+    let mut out = Vec::new();
     for slab in ys.windows(2) {
         let (y0, y1) = (&slab[0], &slab[1]);
         if y0.cmp(y1) != Ordering::Less {
@@ -1020,61 +1214,44 @@ fn slab_diff_minus_gates(
             .map_err(geom_err)?
             .div(Fraction::TWO)
             .map_err(geom_err)?;
-        let diff_intervals = slab_intervals(diff, y0, y1, &ym)?;
+        let diff_intervals = slab_shape_intervals(diff_pieces, y0, y1, &ym)?;
         if diff_intervals.is_empty() {
             continue;
         }
-        // Gate intervals merged into a sorted union at the slab midpoint.
-        let mut gate_cached: Vec<(Fraction, Fraction, LineInterval)> = Vec::new();
-        for gate in gates {
-            for interval in slab_intervals(gate, y0, y1, &ym)? {
-                gate_cached.push((
+        let mut cutter_cached: Vec<(Fraction, Fraction, RationalInterval)> = Vec::new();
+        for cutter in cutters {
+            for interval in slab_shape_intervals(cutter, y0, y1, &ym)? {
+                cutter_cached.push((
                     interval.x_left_at(&ym)?,
                     interval.x_right_at(&ym)?,
                     interval,
                 ));
             }
         }
-        gate_cached.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut gate_union: Vec<(Fraction, Fraction, LineInterval)> = Vec::new();
-        for (left_x, right_x, interval) in gate_cached {
-            match gate_union.last_mut() {
-                Some(last) if left_x.cmp(&last.1) != Ordering::Greater => {
-                    if right_x.cmp(&last.1) == Ordering::Greater {
-                        last.1 = right_x;
-                        last.2.right = interval.right;
-                    }
-                }
-                _ => gate_union.push((left_x, right_x, interval)),
-            }
-        }
-        let gate_intervals: Vec<LineInterval> = gate_union
-            .into_iter()
-            .map(|(_, _, interval)| interval)
-            .collect();
+        let cutter_intervals = merge_slab_intervals(cutter_cached);
 
         for diff_interval in diff_intervals {
             let mut current = vec![diff_interval];
-            for gate in &gate_intervals {
-                let (gate_left, gate_right) = (gate.x_left_at(&ym)?, gate.x_right_at(&ym)?);
+            for cutter in &cutter_intervals {
+                let (cut_left, cut_right) = (cutter.x_left_at(&ym)?, cutter.x_right_at(&ym)?);
                 let mut next = Vec::new();
                 for piece in current {
                     let (left, right) = (piece.x_left_at(&ym)?, piece.x_right_at(&ym)?);
-                    if gate_right.cmp(&left) != Ordering::Greater
-                        || gate_left.cmp(&right) != Ordering::Less
+                    if cut_right.cmp(&left) != Ordering::Greater
+                        || cut_left.cmp(&right) != Ordering::Less
                     {
                         next.push(piece);
                         continue;
                     }
-                    if gate_left.cmp(&left) == Ordering::Greater {
-                        next.push(LineInterval {
+                    if cut_left.cmp(&left) == Ordering::Greater {
+                        next.push(RationalInterval {
                             left: piece.left,
-                            right: gate.left,
+                            right: cutter.left,
                         });
                     }
-                    if right.cmp(&gate_right) == Ordering::Greater {
-                        next.push(LineInterval {
-                            left: gate.right,
+                    if right.cmp(&cut_right) == Ordering::Greater {
+                        next.push(RationalInterval {
+                            left: cutter.right,
                             right: piece.right,
                         });
                     }
@@ -1095,23 +1272,31 @@ fn slab_diff_minus_gates(
                     quad.pop();
                 }
                 if quad.len() >= 3 {
-                    pieces.push(quad);
+                    out.push(quad);
                 }
             }
         }
     }
-    Ok(pieces)
+    Ok(out)
 }
 
-/// Exact area of the common intersection of several polygons, by the same
-/// slab sweep (used for capacitor plate triples; two-polygon areas use
-/// `icstudio_geometry::intersection_area`).
-fn common_intersection_area(polygons: &[&Polygon]) -> Result<Fraction, LvsError> {
-    if polygons.is_empty() {
-        return Ok(Fraction::ZERO);
+/// Exact positive intersection area and exact rational bounding box
+/// `(min_x, max_x, min_y, max_y)` of the common intersection of `shapes`,
+/// where each shape is a union of rational polygon pieces (rectangles,
+/// polygons, rational trapezoids, or Manhattan/Pythagorean paths).
+///
+/// Returns `Ok(None)` when the common intersection has zero area.
+#[allow(clippy::type_complexity)]
+fn union_intersection_area_and_bounds(
+    shapes: &[&[Vec<(Fraction, Fraction)>]],
+) -> Result<Option<(Fraction, (Fraction, Fraction, Fraction, Fraction))>, LvsError> {
+    if shapes.is_empty() {
+        return Ok(None);
     }
-    let ys: Vec<Fraction> = critical_ys(polygons)?.into_iter().collect();
-    let mut total = Fraction::ZERO;
+    let ys: Vec<Fraction> = critical_ys_pieces(shapes)?.into_iter().collect();
+    let mut total_area = Fraction::ZERO;
+    let mut bounds: Option<(Fraction, Fraction, Fraction, Fraction)> = None;
+
     for slab in ys.windows(2) {
         let (y0, y1) = (&slab[0], &slab[1]);
         if y0.cmp(y1) != Ordering::Less {
@@ -1122,64 +1307,90 @@ fn common_intersection_area(polygons: &[&Polygon]) -> Result<Fraction, LvsError>
             .map_err(geom_err)?
             .div(Fraction::TWO)
             .map_err(geom_err)?;
-        let mut per_polygon: Vec<Vec<LineInterval>> = Vec::new();
-        for polygon in polygons {
-            per_polygon.push(slab_intervals(polygon, y0, y1, &ym)?);
-        }
-        let width0 = common_width_at(&per_polygon, y0)?;
-        let width1 = common_width_at(&per_polygon, y1)?;
-        let height = y1.sub(*y0).map_err(geom_err)?;
-        let summed = width0.add(width1).map_err(geom_err)?;
-        total = total
-            .add(
-                height
-                    .mul(summed)
-                    .map_err(geom_err)?
-                    .div(Fraction::TWO)
-                    .map_err(geom_err)?,
-            )
-            .map_err(geom_err)?;
-    }
-    Ok(total)
-}
 
-/// Total length of the common intersection of interval unions at height `y`.
-fn common_width_at(per_polygon: &[Vec<LineInterval>], y: &Fraction) -> Result<Fraction, LvsError> {
-    let mut current: Vec<(Fraction, Fraction)> = Vec::new();
-    for (index, intervals) in per_polygon.iter().enumerate() {
-        let mut evaluated: Vec<(Fraction, Fraction)> = Vec::new();
-        for interval in intervals {
-            let (left, right) = (interval.x_left_at(y)?, interval.x_right_at(y)?);
-            if right.cmp(&left) == Ordering::Greater {
-                evaluated.push((left, right));
-            }
-        }
-        if index == 0 {
-            current = evaluated;
-        } else {
-            let mut next = Vec::new();
-            for &(cl, cr) in &current {
-                for &(el, er) in &evaluated {
-                    let low = cl.max(el);
-                    let high = cr.min(er);
-                    if high.cmp(&low) == Ordering::Greater {
-                        next.push((low, high));
+        let mut common: Option<Vec<(Fraction, Fraction, RationalInterval)>> = None;
+        for shape in shapes {
+            let intervals = slab_shape_intervals(shape, y0, y1, &ym)?;
+            let mut next: Vec<(Fraction, Fraction, RationalInterval)> = Vec::new();
+            match common {
+                None => {
+                    for iv in intervals {
+                        next.push((iv.x_left_at(&ym)?, iv.x_right_at(&ym)?, iv));
+                    }
+                }
+                Some(prev) => {
+                    for (pl, pr, piv) in prev {
+                        for iv in &intervals {
+                            let (ql, qr) = (iv.x_left_at(&ym)?, iv.x_right_at(&ym)?);
+                            let (low_x, low_edge) = if pl.cmp(&ql) != Ordering::Less {
+                                (pl, piv.left)
+                            } else {
+                                (ql, iv.left)
+                            };
+                            let (high_x, high_edge) = if pr.cmp(&qr) != Ordering::Greater {
+                                (pr, piv.right)
+                            } else {
+                                (qr, iv.right)
+                            };
+                            if high_x.cmp(&low_x) == Ordering::Greater {
+                                next.push((
+                                    low_x,
+                                    high_x,
+                                    RationalInterval {
+                                        left: low_edge,
+                                        right: high_edge,
+                                    },
+                                ));
+                            }
+                        }
                     }
                 }
             }
-            current = next;
+            if next.is_empty() {
+                common = Some(Vec::new());
+                break;
+            }
+            common = Some(next);
         }
-        if current.is_empty() {
-            break;
+
+        let Some(intervals) = common else {
+            continue;
+        };
+        if intervals.is_empty() {
+            continue;
+        }
+        let height = y1.sub(*y0).map_err(geom_err)?;
+        for (_, _, iv) in intervals {
+            let x0_l = iv.x_left_at(y0)?;
+            let x0_r = iv.x_right_at(y0)?;
+            let x1_l = iv.x_left_at(y1)?;
+            let x1_r = iv.x_right_at(y1)?;
+            let w0 = x0_r.sub(x0_l).map_err(geom_err)?;
+            let w1 = x1_r.sub(x1_l).map_err(geom_err)?;
+            let area = height
+                .mul(w0.add(w1).map_err(geom_err)?)
+                .map_err(geom_err)?
+                .div(Fraction::TWO)
+                .map_err(geom_err)?;
+            if area.cmp(&Fraction::ZERO) != Ordering::Greater {
+                continue;
+            }
+            total_area = total_area.add(area).map_err(geom_err)?;
+            let seg_min_x = x0_l.min(x1_l);
+            let seg_max_x = x0_r.max(x1_r);
+            bounds = Some(match bounds {
+                None => (seg_min_x, seg_max_x, *y0, *y1),
+                Some((min_x, max_x, min_y, max_y)) => (
+                    min_x.min(seg_min_x),
+                    max_x.max(seg_max_x),
+                    min_y.min(*y0),
+                    max_y.max(*y1),
+                ),
+            });
         }
     }
-    let mut total = Fraction::ZERO;
-    for (left, right) in current {
-        total = total
-            .add(right.sub(left).map_err(geom_err)?)
-            .map_err(geom_err)?;
-    }
-    Ok(total)
+
+    Ok(bounds.map(|b| (total_area, b)))
 }
 
 /// Nearest integer to a non-negative exact rational, ties rounding up,
@@ -1198,21 +1409,30 @@ fn geom_bounds_fraction(
     bounds: Rect,
 ) -> (Fraction, Fraction, Fraction, Fraction) {
     match geom {
-        ExactGeom::Rational(points) => {
-            let rect = rational_bounds_rect(points);
-            // Tighten to the exact rational extrema of the piece itself.
-            let first = points.first().copied().unwrap_or((
-                Fraction::from_integer(rect.min_x),
-                Fraction::from_integer(rect.min_y),
-            ));
-            let (mut min_x, mut max_x, mut min_y, mut max_y) = (first.0, first.0, first.1, first.1);
-            for point in &points[1..] {
-                min_x = min_x.min(point.0);
-                max_x = max_x.max(point.0);
-                min_y = min_y.min(point.1);
-                max_y = max_y.max(point.1);
+        ExactGeom::Rational(points) => points_bounds_fraction(points, bounds),
+        ExactGeom::Path(_) => {
+            if let Some(pieces) = geom.as_rational_pieces() {
+                let mut extrema: Option<(Fraction, Fraction, Fraction, Fraction)> = None;
+                for piece in &pieces {
+                    for &(x, y) in piece {
+                        extrema = Some(match extrema {
+                            None => (x, x, y, y),
+                            Some((min_x, max_x, min_y, max_y)) => {
+                                (min_x.min(x), max_x.max(x), min_y.min(y), max_y.max(y))
+                            }
+                        });
+                    }
+                }
+                if let Some(b) = extrema {
+                    return b;
+                }
             }
-            (min_x, max_x, min_y, max_y)
+            (
+                Fraction::from_integer(bounds.min_x),
+                Fraction::from_integer(bounds.max_x),
+                Fraction::from_integer(bounds.min_y),
+                Fraction::from_integer(bounds.max_y),
+            )
         }
         _ => (
             Fraction::from_integer(bounds.min_x),
@@ -1221,6 +1441,24 @@ fn geom_bounds_fraction(
             Fraction::from_integer(bounds.max_y),
         ),
     }
+}
+
+fn points_bounds_fraction(
+    points: &[(Fraction, Fraction)],
+    fallback: Rect,
+) -> (Fraction, Fraction, Fraction, Fraction) {
+    let first = points.first().copied().unwrap_or((
+        Fraction::from_integer(fallback.min_x),
+        Fraction::from_integer(fallback.min_y),
+    ));
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (first.0, first.0, first.1, first.1);
+    for point in &points[1..] {
+        min_x = min_x.min(point.0);
+        max_x = max_x.max(point.0);
+        min_y = min_y.min(point.1);
+        max_y = max_y.max(point.1);
+    }
+    (min_x, max_x, min_y, max_y)
 }
 
 /// Disjoint-set forest with path compression and union by rank.
@@ -1329,44 +1567,21 @@ fn build(
     // capacitor markers are not connectivity nodes: a resistor is a device
     // between its end nets, not a short, and a capacitor marker is dielectric.
     //
-    // Cutting keeps the rectangle path when the cut shape and every cutter
-    // are rectangles. When either is a polygon (and none is a path), the cut
-    // is the exact slab decomposition of shape-minus-cutters. A path cut
-    // shape or path cutter falls back to cutting bounding rectangles — the
-    // bounded case for paths, whose footprint exactness is used for
-    // connectivity but not device splitting.
+    // Cutting keeps the rectangle path when the cut shape and its active
+    // cutters are rectangles. Any shape and cutters representable by exact
+    // rational polygon pieces (polygons, rectangles, Manhattan and Pythagorean
+    // paths) are split via the exact rational y-slab decomposition
+    // `slab_union_minus_cutters` after prefiltering cutters to those that
+    // actually touch and overlap the shape's bounds. Only an uncut path stays
+    // its intact `ExactGeom::Path` (preserving exact segment geometry even for
+    // irrational diagonals), and only an irrational diagonal path or cutter
+    // with positive bbox overlap & exact touching falls back to bounding-box
+    // cutting against active touching cutters.
     let mut nodes: Vec<Node> = Vec::new();
     let mut diff_pieces: Vec<Vec<usize>> = vec![Vec::new(); shapes.len()];
     let mut pdiff_pieces: Vec<Vec<usize>> = vec![Vec::new(); shapes.len()];
     let mut ndiff_pieces: Vec<Vec<usize>> = vec![Vec::new(); shapes.len()];
     let mut shape_node: Vec<Option<usize>> = vec![None; shapes.len()];
-    let gates_are_rect = gates
-        .iter()
-        .all(|&gate| matches!(shapes[gate].geom, ExactGeom::Rect(_)));
-    let gates_are_rect_or_polygon = gates.iter().all(|&gate| {
-        matches!(
-            shapes[gate].geom,
-            ExactGeom::Rect(_) | ExactGeom::Polygon(_)
-        )
-    });
-    let pdiffs_are_rect = pdiffs
-        .iter()
-        .all(|&shape| matches!(shapes[shape].geom, ExactGeom::Rect(_)));
-    let pdiffs_are_rect_or_polygon = pdiffs.iter().all(|&shape| {
-        matches!(
-            shapes[shape].geom,
-            ExactGeom::Rect(_) | ExactGeom::Polygon(_)
-        )
-    });
-    let ndiffs_are_rect = ndiffs
-        .iter()
-        .all(|&shape| matches!(shapes[shape].geom, ExactGeom::Rect(_)));
-    let ndiffs_are_rect_or_polygon = ndiffs.iter().all(|&shape| {
-        matches!(
-            shapes[shape].geom,
-            ExactGeom::Rect(_) | ExactGeom::Polygon(_)
-        )
-    });
     for (index, shape) in shapes.iter().enumerate() {
         match role_of(index) {
             Role::Label | Role::Resistor | Role::Capacitor => {}
@@ -1375,35 +1590,28 @@ fn build(
                 // the opposite material, leaving only its exclusive region
                 // as conducting pieces. The junction overlap is removed
                 // from both materials, so it can join neither net.
-                let (cutters, cutters_are_rect, cutters_are_rect_or_polygon, out_pieces) =
-                    match role_of(index) {
-                        Role::PDiffusion => (
-                            ndiffs.as_slice(),
-                            ndiffs_are_rect,
-                            ndiffs_are_rect_or_polygon,
-                            &mut pdiff_pieces[index],
-                        ),
-                        Role::NDiffusion => (
-                            pdiffs.as_slice(),
-                            pdiffs_are_rect,
-                            pdiffs_are_rect_or_polygon,
-                            &mut ndiff_pieces[index],
-                        ),
-                        _ => (
-                            gates.as_slice(),
-                            gates_are_rect,
-                            gates_are_rect_or_polygon,
-                            &mut diff_pieces[index],
-                        ),
-                    };
-                let diff_is_rect_or_polygon =
-                    matches!(shape.geom, ExactGeom::Rect(_) | ExactGeom::Polygon(_));
-                if matches!(shape.geom, ExactGeom::Rect(_)) && cutters_are_rect {
+                let (cutters, out_pieces) = match role_of(index) {
+                    Role::PDiffusion => (ndiffs.as_slice(), &mut pdiff_pieces[index]),
+                    Role::NDiffusion => (pdiffs.as_slice(), &mut ndiff_pieces[index]),
+                    _ => (gates.as_slice(), &mut diff_pieces[index]),
+                };
+                let mut active_cutters = Vec::new();
+                for &cutter in cutters {
+                    if overlap(shape.rect, shapes[cutter].rect).is_some()
+                        && touches_exact(&shape.geom, &shapes[cutter].geom)?
+                    {
+                        active_cutters.push(cutter);
+                    }
+                }
+                let active_are_rect = active_cutters
+                    .iter()
+                    .all(|&cutter| matches!(shapes[cutter].geom, ExactGeom::Rect(_)));
+                if matches!(shape.geom, ExactGeom::Rect(_)) && active_are_rect {
                     let mut pieces = vec![shape.rect];
-                    for cutter in cutters {
+                    for cutter in active_cutters {
                         pieces = pieces
                             .into_iter()
-                            .flat_map(|piece| subtract(piece, shapes[*cutter].rect))
+                            .flat_map(|piece| subtract(piece, shapes[cutter].rect))
                             .collect();
                     }
                     for piece in pieces {
@@ -1415,31 +1623,27 @@ fn build(
                         });
                         out_pieces.push(node);
                     }
-                } else if diff_is_rect_or_polygon && cutters_are_rect_or_polygon {
-                    let (Some(diff_polygon), Some(mut cutter_polygons)) = (
-                        shape.geom.as_polygon(),
-                        cutters
-                            .iter()
-                            .map(|&cutter| shapes[cutter].geom.as_polygon())
-                            .collect::<Option<Vec<_>>>(),
-                    ) else {
-                        // Degenerate (zero-area) cut shape or cutter
-                        // rectangle: no polygon form, and no device (channel
-                        // or junction) can form either.
-                        continue;
-                    };
-                    // Only cutters whose bounding box overlaps the cut
-                    // shape's bounding box with positive area can cut it;
-                    // keeping the rest out of the sweep is a pure prefilter.
-                    let diff_bounds = diff_polygon.bounds();
-                    cutter_polygons.retain(|cutter| {
-                        let cutter_bounds = cutter.bounds();
-                        cutter_bounds.min_x.max(diff_bounds.min_x)
-                            < cutter_bounds.max_x.min(diff_bounds.max_x)
-                            && cutter_bounds.min_y.max(diff_bounds.min_y)
-                                < cutter_bounds.max_y.min(diff_bounds.max_y)
+                } else if active_cutters.is_empty()
+                    && matches!(
+                        shape.geom,
+                        ExactGeom::Rect(_) | ExactGeom::Polygon(_) | ExactGeom::Path(_)
+                    )
+                {
+                    let node = nodes.len();
+                    nodes.push(Node {
+                        spec: shape.spec,
+                        geom: shape.geom.clone(),
+                        rect: shape.rect,
                     });
-                    for piece in slab_diff_minus_gates(&diff_polygon, &cutter_polygons)? {
+                    out_pieces.push(node);
+                } else if let (Some(diff_rat), Some(cutter_rats)) = (
+                    shape.geom.as_rational_pieces(),
+                    active_cutters
+                        .iter()
+                        .map(|&cutter| shapes[cutter].geom.as_rational_pieces())
+                        .collect::<Option<Vec<_>>>(),
+                ) {
+                    for piece in slab_union_minus_cutters(&diff_rat, &cutter_rats)? {
                         let node = nodes.len();
                         nodes.push(Node {
                             spec: shape.spec,
@@ -1448,14 +1652,21 @@ fn build(
                         });
                         out_pieces.push(node);
                     }
+                } else if matches!(shape.geom, ExactGeom::Rational(_))
+                    || shape.rect.min_x >= shape.rect.max_x
+                    || shape.rect.min_y >= shape.rect.max_y
+                {
+                    // Degenerate zero-area shape: produces no conducting piece.
+                    continue;
                 } else {
-                    // Bounded path case: cut the bounding rectangle by the
-                    // cutter bounding rectangles, as before exact paths.
+                    // Irrational non-Pythagorean diagonal path with at least
+                    // one intersecting cutter: cut bounding rectangle only by
+                    // cutters that passed `touches_exact`.
                     let mut pieces = vec![shape.rect];
-                    for cutter in cutters {
+                    for cutter in active_cutters {
                         pieces = pieces
                             .into_iter()
-                            .flat_map(|piece| subtract(piece, shapes[*cutter].rect))
+                            .flat_map(|piece| subtract(piece, shapes[cutter].rect))
                             .collect();
                     }
                     for piece in pieces {
@@ -1611,14 +1822,13 @@ fn build(
 
     // MOSFET recognition: a gate crossing a diffusion shape.
     //
-    // Rectangle pairs keep the exact rectangle overlap. When either shape
-    // is a polygon (and neither is a path), the channel is the exact
-    // gate∩diffusion region: `W` is its exact extent along the wide axis
-    // and `L` is its exact intersection area divided by `W` (the mean
-    // channel length along the thin axis), both quantized to the nearest
-    // database unit. For a rectangular overlap this reduces to the
-    // rectangle extents. A path gate or diffusion falls back to the
-    // bounding-rectangle overlap (bounded case, as in diffusion cutting).
+    // Rectangle pairs keep the exact rectangle overlap. Pairs of rectangles,
+    // polygons, or Manhattan/Pythagorean paths compute the exact channel
+    // `gate ∩ diffusion` region via the rational slab sweep: `W` is its exact
+    // extent along the wide axis and `L` is its exact intersection area
+    // divided by `W`, quantized to the nearest database unit. Only an
+    // irrational diagonal path pair uses bounding-box channel extent, and even
+    // then only after `touches_exact` confirms true contact.
     let mut seeds: Vec<DeviceSeed> = Vec::new();
     for &gate in &gates {
         for &diff in &diffs {
@@ -1626,8 +1836,6 @@ fn build(
             let diff_shape = &shapes[diff];
             let both_rect = matches!(gate_shape.geom, ExactGeom::Rect(_))
                 && matches!(diff_shape.geom, ExactGeom::Rect(_));
-            let rect_or_polygon =
-                |geom: &ExactGeom| matches!(geom, ExactGeom::Rect(_) | ExactGeom::Polygon(_));
             if both_rect {
                 let Some(channel) = overlap(gate_shape.rect, diff_shape.rect) else {
                     continue;
@@ -1674,25 +1882,23 @@ fn build(
                     width,
                     length,
                 });
-            } else if rect_or_polygon(&gate_shape.geom) && rect_or_polygon(&diff_shape.geom) {
-                // Prefilter: a positive-area intersection needs a
-                // positive-area bounding-box overlap.
-                if overlap(gate_shape.rect, diff_shape.rect).is_none() {
+            } else if let (Some(gate_pieces), Some(diff_rat_pieces)) = (
+                gate_shape.geom.as_rational_pieces(),
+                diff_shape.geom.as_rational_pieces(),
+            ) {
+                // Prefilter: a positive-area intersection requires overlapping
+                // bounds and exact geometric contact.
+                if overlap(gate_shape.rect, diff_shape.rect).is_none()
+                    || !touches_exact(&gate_shape.geom, &diff_shape.geom)?
+                {
                     continue;
                 }
-                let (Some(gate_polygon), Some(diff_polygon)) =
-                    (gate_shape.geom.as_polygon(), diff_shape.geom.as_polygon())
+                let Some((area_fraction, bounds)) =
+                    union_intersection_area_and_bounds(&[&gate_pieces, &diff_rat_pieces])?
                 else {
                     continue;
                 };
-                let area = intersection_area(&gate_polygon, &diff_polygon).map_err(geom_err)?;
-                if area.is_zero() {
-                    continue;
-                }
-                let area_fraction =
-                    Fraction::new(area.numerator(), area.denominator()).map_err(geom_err)?;
-                let (min_x, max_x, min_y, max_y) =
-                    intersection_bounds(&gate_polygon, &diff_polygon)?;
+                let (min_x, max_x, min_y, max_y) = bounds;
                 let extent_x = max_x.sub(min_x).map_err(geom_err)?;
                 let extent_y = max_y.sub(min_y).map_err(geom_err)?;
                 if extent_x.cmp(&Fraction::ZERO) != Ordering::Greater
@@ -1711,7 +1917,6 @@ fn build(
                     max_x: max_x.ceil(),
                     max_y: max_y.ceil(),
                 };
-                let bounds = (min_x, max_x, min_y, max_y);
                 let Some(first) = side_net_exact(
                     &diff_pieces[diff],
                     &nodes,
@@ -1749,10 +1954,14 @@ fn build(
                     length,
                 });
             } else {
-                // Bounded path case: bounding-rectangle overlap, as before.
+                // Irrational non-Pythagorean diagonal path pair: require exact
+                // geometric touching before forming a channel from bounds.
                 let Some(channel) = overlap(gate_shape.rect, diff_shape.rect) else {
                     continue;
                 };
+                if !touches_exact(&gate_shape.geom, &diff_shape.geom)? {
+                    continue;
+                }
                 let extent_x = channel.max_x - channel.min_x;
                 let extent_y = channel.max_y - channel.min_y;
                 let split_x = extent_x <= extent_y;
@@ -2016,16 +2225,26 @@ fn build(
             let Some(junction) = overlap(p_shape.rect, n_shape.rect) else {
                 continue;
             };
-            // Exact for rectangle/polygon pairs; bounding-rectangle
-            // fallback when a path is involved (bounded case, as above).
             if exact_overlap_area(&p_shape.geom, &n_shape.geom, p_shape.rect, n_shape.rect)?
                 .is_none()
             {
                 continue;
             }
             let (Some(anode), Some(cathode)) = (
-                exclusive_net(&pdiff_pieces[pdiff], &nodes, &net_of_node, junction),
-                exclusive_net(&ndiff_pieces[ndiff], &nodes, &net_of_node, junction),
+                exclusive_net(
+                    &pdiff_pieces[pdiff],
+                    &nodes,
+                    &net_of_node,
+                    junction,
+                    &n_shape.geom,
+                )?,
+                exclusive_net(
+                    &ndiff_pieces[ndiff],
+                    &nodes,
+                    &net_of_node,
+                    junction,
+                    &p_shape.geom,
+                )?,
             ) else {
                 continue;
             };
@@ -2132,15 +2351,20 @@ fn end_net(
     Ok(best.map(|(_, _, net)| net))
 }
 
-/// Positive exact overlap area of two geometries, when both are rectangles
-/// or polygons. Otherwise the bounded fallback is the positive-area
-/// bounding-rectangle overlap.
+/// Positive exact overlap area of two geometries when both decompose into
+/// rational polygon pieces (rectangles, polygons, rational trapezoids, and
+/// Manhattan/Pythagorean paths). When an irrational diagonal path is involved,
+/// requires exact geometric touching first before taking the bounded rectangle
+/// overlap.
 fn exact_overlap_area(
     a: &ExactGeom,
     b: &ExactGeom,
     a_rect: Rect,
     b_rect: Rect,
 ) -> Result<Option<Fraction>, LvsError> {
+    if !touches_exact(a, b)? {
+        return Ok(None);
+    }
     if let (Some(pa), Some(pb)) = (a.as_polygon(), b.as_polygon()) {
         let area = intersection_area(&pa, &pb).map_err(geom_err)?;
         if area.is_zero() {
@@ -2150,11 +2374,15 @@ fn exact_overlap_area(
             Fraction::new(area.numerator(), area.denominator()).map_err(geom_err)?,
         ));
     }
+    if let (Some(pa), Some(pb)) = (a.as_rational_pieces(), b.as_rational_pieces()) {
+        return Ok(union_intersection_area_and_bounds(&[&pa, &pb])?.map(|(area, _)| area));
+    }
     Ok(overlap(a_rect, b_rect).map(|rect| Fraction::from_i128(rect_area(rect))))
 }
 
-/// Exact area common to two plates and a marker, when all three are
-/// rectangles or polygons; otherwise the bounding-rectangle triple overlap.
+/// Exact area common to two plates and a marker when all three decompose into
+/// rational polygon pieces; otherwise gated on exact pairwise touching before
+/// the bounded rectangle triple overlap.
 fn triple_overlap_area(
     a: &ExactGeom,
     b: &ExactGeom,
@@ -2163,9 +2391,15 @@ fn triple_overlap_area(
     b_rect: Rect,
     marker_rect: Rect,
 ) -> Result<Option<Fraction>, LvsError> {
-    if let (Some(pa), Some(pb), Some(pm)) = (a.as_polygon(), b.as_polygon(), marker.as_polygon()) {
-        let area = common_intersection_area(&[&pa, &pb, &pm])?;
-        return Ok((area.cmp(&Fraction::ZERO) == Ordering::Greater).then_some(area));
+    if !touches_exact(a, marker)? || !touches_exact(b, marker)? || !touches_exact(a, b)? {
+        return Ok(None);
+    }
+    if let (Some(pa), Some(pb), Some(pm)) = (
+        a.as_rational_pieces(),
+        b.as_rational_pieces(),
+        marker.as_rational_pieces(),
+    ) {
+        return Ok(union_intersection_area_and_bounds(&[&pa, &pb, &pm])?.map(|(area, _)| area));
     }
     let Some(plate_overlap) = overlap(a_rect, b_rect) else {
         return Ok(None);
@@ -2176,14 +2410,44 @@ fn triple_overlap_area(
     Ok(Some(Fraction::from_i128(rect_area(area_rect))))
 }
 
-/// Exact filled area of a shape: rectangle area, polygon shoelace area, or
-/// (bounded path case) its bounding-rectangle area.
+/// Exact filled area of a shape: rectangle area, polygon shoelace area,
+/// rational shoelace area, or path exact union area (falling back to bounds
+/// only for irrational non-Pythagorean diagonal paths).
 fn shape_area_fraction(geom: &ExactGeom, bounds: Rect) -> Result<Fraction, LvsError> {
     match geom {
+        ExactGeom::Rect(rect) => Ok(Fraction::from_i128(rect_area(*rect))),
         ExactGeom::Polygon(polygon) => {
             Fraction::new(polygon.abs_area2().map_err(geom_err)?, 2).map_err(geom_err)
         }
-        _ => Ok(Fraction::from_i128(rect_area(bounds))),
+        ExactGeom::Path(path) => {
+            if let Some(area) = path.area().map_err(geom_err)?.as_fraction() {
+                Ok(area)
+            } else {
+                Ok(Fraction::from_i128(rect_area(bounds)))
+            }
+        }
+        ExactGeom::Rational(points) => {
+            if points.len() < 3 {
+                return Ok(Fraction::ZERO);
+            }
+            let mut doubled = Fraction::ZERO;
+            for i in 0..points.len() {
+                let (x0, y0) = points[i];
+                let (x1, y1) = points[(i + 1) % points.len()];
+                let term = x0
+                    .mul(y1)
+                    .map_err(geom_err)?
+                    .sub(x1.mul(y0).map_err(geom_err)?)
+                    .map_err(geom_err)?;
+                doubled = doubled.add(term).map_err(geom_err)?;
+            }
+            let abs_doubled = if doubled.is_negative() {
+                Fraction::ZERO.sub(doubled).map_err(geom_err)?
+            } else {
+                doubled
+            };
+            abs_doubled.div(Fraction::TWO).map_err(geom_err)
+        }
     }
 }
 
@@ -2199,27 +2463,25 @@ fn rect_area(rect: Rect) -> i128 {
 }
 
 /// The single net of a cut shape's exclusive pieces participating in one
-/// junction, when they all resolve to one net. Participating pieces are
-/// those touching the junction rectangle (the positive-area overlap of
-/// the two shapes' bounding rectangles): every piece genuinely adjacent
-/// to the junction touches that rectangle, so the slice is a superset of
-/// the true participants and a multi-net slice vetoes fail-safe. `None`
-/// when no piece participates or the participating pieces sit on
-/// several distinct nets (ambiguous terminal; see diode recognition in
-/// `build`).
+/// junction, when they all resolve to one net. Participating pieces must touch
+/// both `junction` (prefilter) and `opposite_geom` (exact geometry contact) so
+/// a non-touching piece sitting inside a concave bounding-box notch never
+/// participates falsely.
 fn exclusive_net(
     pieces: &[usize],
     nodes: &[Node],
     net_of_node: &[usize],
     junction: Rect,
-) -> Option<usize> {
+    opposite_geom: &ExactGeom,
+) -> Result<Option<usize>, LvsError> {
     let mut nets = BTreeSet::new();
     for &piece in pieces {
-        if touches(nodes[piece].rect, junction) {
+        if touches(nodes[piece].rect, junction) && touches_exact(&nodes[piece].geom, opposite_geom)?
+        {
             nets.insert(net_of_node[piece]);
         }
     }
-    (nets.len() == 1).then(|| *nets.iter().next().expect("one net"))
+    Ok((nets.len() == 1).then(|| *nets.iter().next().expect("one net")))
 }
 
 fn side_net(

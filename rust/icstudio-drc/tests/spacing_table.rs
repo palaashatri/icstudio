@@ -350,10 +350,9 @@ fn diagonal_and_corner_pairs_have_no_run_and_are_skipped() {
 }
 
 #[test]
-fn polygon_and_path_pairs_are_skipped_rects_only() {
-    let deck = table_deck(&[("BASE", 0, 0, 140)]);
-    // Rect wire (height 200) with a rectangular polygon 100 above it: a
-    // rectangle pair would flag (100 < 140), the polygon pair is skipped.
+fn orthogonal_polygon_and_path_pairs_are_checked_while_non_orthogonal_are_skipped() {
+    let deck = table_deck(&[("BASE", 0, 0, 140), ("WIDE", 0, 3000, 280)]);
+    // Rect wire (height 200) with an orthogonal polygon 100 above it: flags BASE (100 < 140).
     let with_polygon = layout(
         "P",
         vec![
@@ -362,7 +361,9 @@ fn polygon_and_path_pairs_are_skipped_rects_only() {
         ],
     );
     let report = run(&with_polygon, &deck).unwrap();
-    assert!(report.violations.is_empty(), "{:?}", report.violations);
+    assert_eq!(report.violations.len(), 1, "{:?}", report.violations);
+    assert_eq!(report.violations[0].rule, "BASE");
+
     // Same with a horizontal path (width 200, footprint y 300..500).
     let with_path = layout(
         "H",
@@ -372,7 +373,99 @@ fn polygon_and_path_pairs_are_skipped_rects_only() {
         ],
     );
     let report = run(&with_path, &deck).unwrap();
+    assert_eq!(report.violations.len(), 1, "{:?}", report.violations);
+    assert_eq!(report.violations[0].rule, "BASE");
+
+    // Non-orthogonal polygon / diagonal path remain skipped cleanly.
+    let non_ortho_poly = layout(
+        "NP",
+        vec![
+            rect_shape(1, 0, 0, 0, 5000, 200),
+            polygon_shape(1, 0, &[(0, 300), (5000, 300), (2500, 500)]),
+        ],
+    );
+    assert!(run(&non_ortho_poly, &deck).unwrap().violations.is_empty());
+
+    let diagonal_path = layout(
+        "DP",
+        vec![
+            rect_shape(1, 0, 0, 0, 5000, 200),
+            path_shape(1, 0, &[(0, 350), (5000, 450)], 200),
+        ],
+    );
+    assert!(run(&diagonal_path, &deck).unwrap().violations.is_empty());
+}
+
+#[test]
+fn spacing_table_merges_abutting_paths_and_polygons_for_width_and_run() {
+    let deck = table_deck(&[
+        ("T.0.0", 0, 0, 140),
+        ("T.0.1", 0, 3000, 280),
+        ("T.1.0", 2500, 0, 170),
+        ("T.1.1", 2500, 3000, 340),
+    ]);
+    // Two abutting 1750-wide paths form a 3500-wide wire (y: 0..3500) facing
+    // a 200-wide polygon (y: 3750..3950, gap 250) over run 5000 -> T.1.1 (340).
+    let merged_paths = layout(
+        "MP",
+        vec![
+            path_shape(1, 0, &[(0, 875), (5000, 875)], 1750),
+            path_shape(1, 0, &[(0, 2625), (5000, 2625)], 1750),
+            polygon_shape(1, 0, &[(0, 3750), (5000, 3750), (5000, 3950), (0, 3950)]),
+        ],
+    );
+    let report = run(&merged_paths, &deck).unwrap();
+    assert_eq!(report.violations.len(), 1, "{:?}", report.violations);
+    assert_eq!(report.violations[0].rule, "T.1.1");
+    assert!(
+        report.violations[0]
+            .message
+            .contains("gap 250 DBU is below required 340 DBU"),
+        "{}",
+        report.violations[0].message
+    );
+
+    // An L-bent 200-wide path running parallel to a 200-wide rect at gap 200
+    // must NOT use the L-path's 5200 bbox height as wire width: width=200 < 3000
+    // -> T.1.0 (170), so gap 200 passes.
+    let bent_path = layout(
+        "BL",
+        vec![
+            path_shape(1, 0, &[(0, 0), (5000, 0), (5000, 5000)], 200),
+            rect_shape(1, 0, 0, 300, 4000, 500),
+        ],
+    );
+    let report = run(&bent_path, &deck).unwrap();
     assert!(report.violations.is_empty(), "{:?}", report.violations);
+}
+
+#[test]
+fn spacing_table_uses_euclidean_gap_when_stepped_corner_is_closer() {
+    let deck = table_deck(&[("BASE", 0, 0, 140)]);
+    // Wire A has horizontal arm [0,5000]x[0,200] (gap 200 to B=[0,4950]x[400,600])
+    // plus a protruding corner [5000,5100]x[0,350]: Euclidean distance to B is
+    // sqrt(50^2 + 50^2) = 70.71 < 140 while the facing gap is 200 >= 140.
+    let stepped = layout(
+        "STEP",
+        vec![
+            polygon_shape(
+                1,
+                0,
+                &[
+                    (0, 0),
+                    (5100, 0),
+                    (5100, 350),
+                    (5000, 350),
+                    (5000, 200),
+                    (0, 200),
+                ],
+            ),
+            rect_shape(1, 0, 0, 400, 4950, 600),
+        ],
+    );
+    let report = run(&stepped, &deck).unwrap();
+    assert_eq!(report.violations.len(), 1, "{:?}", report.violations);
+    assert_eq!(report.violations[0].rule, "BASE");
 }
 
 #[test]
@@ -606,4 +699,36 @@ fn new_kinds_round_trip_through_report_json() {
     assert!(json.contains("\"kind\":\"min_area\""), "{json}");
     let parsed = icstudio_drc::DrcReport::from_json(&json).unwrap();
     assert_eq!(parsed, report);
+}
+
+#[test]
+fn min_area_merges_abutting_paths_and_rect_polygon_components() {
+    // Two abutting 60 x 1000 paths (centerlines 1000 - 60 = 940 long so end caps
+    // land at 0..1000) form a 120 x 1000 wire of union area 120000.
+    let paths = vec![
+        path_shape(1, 0, &[(30, 30), (970, 30)], 60),
+        path_shape(1, 0, &[(30, 90), (970, 90)], 60),
+    ];
+    assert!(
+        run(&layout("MP", paths.clone()), &min_area_deck(120000))
+            .unwrap()
+            .violations
+            .is_empty()
+    );
+    let report = run(&layout("MP", paths), &min_area_deck(120001)).unwrap();
+    assert_eq!(report.violations.len(), 1);
+
+    // A 60 x 1000 rect abutting a 60 x 1000 polygon merges to area 120000.
+    let mixed = vec![
+        rect_shape(1, 0, 0, 0, 1000, 60),
+        polygon_shape(1, 0, &[(0, 60), (1000, 60), (1000, 120), (0, 120)]),
+    ];
+    assert!(
+        run(&layout("MX", mixed.clone()), &min_area_deck(120000))
+            .unwrap()
+            .violations
+            .is_empty()
+    );
+    let report = run(&layout("MX", mixed), &min_area_deck(120001)).unwrap();
+    assert_eq!(report.violations.len(), 1);
 }

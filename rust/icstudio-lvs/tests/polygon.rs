@@ -322,3 +322,179 @@ fn diagonal_polygon_gate_extracts_exact_overlap_width_and_splits_diffusion() {
     assert_eq!(device.width_dbu, Some(100));
     assert_eq!(device.length_dbu, Some(10));
 }
+
+#[test]
+fn concave_u_shaped_polygon_enclosing_separate_metal_island_keeps_distinct_nets() {
+    // Concave U-shaped metal polygon spanning 0..100 x 0..100 with an open
+    // notch x=20..80, y=20..100, and a separate metal island sitting strictly
+    // inside that bounding-box notch.
+    let u_metal = polygon_shape(
+        METAL,
+        &[
+            (0, 0),
+            (100, 0),
+            (100, 100),
+            (80, 100),
+            (80, 20),
+            (20, 20),
+            (20, 100),
+            (0, 100),
+        ],
+    );
+    let notch_islands = [
+        rect_shape(METAL, 40, 40, 60, 80),
+        polygon_shape(METAL, &[(35, 35), (65, 35), (65, 85), (35, 85)]),
+        path_shape(METAL, &[(50, 40), (50, 80)], 20),
+    ];
+    for island in notch_islands {
+        let extraction = extract(
+            &layout(vec![
+                u_metal.clone(),
+                island,
+                rect_shape(LABEL_A, 45, 50, 55, 60),
+            ]),
+            &deck(),
+        )
+        .unwrap();
+        assert!(
+            extraction.conflicts.is_empty(),
+            "notch island must not conflict: {:?}",
+            extraction.conflicts
+        );
+        assert_eq!(
+            extraction.nets.len(),
+            2,
+            "U polygon and enclosed notch island must stay on distinct nets: {:?}",
+            extraction.nets
+        );
+        let a_net = extraction
+            .nets
+            .iter()
+            .find(|net| net.name == "a")
+            .expect("label 'a' names the island net");
+        assert!(a_net.labelled);
+        assert_eq!(a_net.shapes, 1);
+    }
+}
+
+#[test]
+fn u_shaped_path_gate_enclosing_diff_island_does_not_cut_or_extract_mosfet() {
+    // U-shaped polysilicon path enclosing an isolated diffusion island inside
+    // its bounding-box notch (and touching neither side of the diffusion).
+    let u_gate = path_shape(POLY, &[(10, 100), (10, 10), (110, 10), (110, 100)], 20);
+    let extraction = extract(
+        &layout(vec![
+            u_gate,
+            rect_shape(DIFF, 40, 40, 80, 80),
+            path_shape(DIFF, &[(40, 40), (80, 80)], 10),
+        ]),
+        &deck(),
+    )
+    .unwrap();
+    assert!(
+        extraction.devices.is_empty(),
+        "isolated diffusion inside U-path notch must not form a MOSFET: {:?}",
+        extraction.devices
+    );
+}
+
+#[test]
+fn bent_path_gate_extracts_exact_mosfet_width_and_length_not_bbox() {
+    // Bent L-shaped gate path of width 10: horizontal bar y=50..60 crosses the
+    // diffusion (0..100, 0..120), then bends upward at x=120 well to the right
+    // of diffusion. Bounding-box overlap would claim L=120 instead of exact L=10.
+    let gate = path_shape(POLY, &[(-20, 55), (120, 55), (120, 140)], 10);
+    let device = single_mosfet(&layout(vec![
+        gate,
+        rect_shape(DIFF, 0, 0, 100, 120),
+        rect_shape(VIA, 10, 10, 20, 20),
+        rect_shape(VIA, 10, 100, 20, 110),
+        rect_shape(VIA, 117, 130, 123, 136),
+    ]));
+    assert!(device.id.starts_with('M'));
+    assert_eq!(device.width_dbu, Some(100));
+    assert_eq!(device.length_dbu, Some(10));
+}
+
+#[test]
+fn capacitor_with_u_notch_plate_and_path_plate_uses_exact_overlap() {
+    let cap_deck = RuleDeck::compile(
+        "ICSTUDIO_LVS\t1\n\
+         conductor\tM1\t10\t0\n\
+         conductor\tM2\t11\t0\n\
+         capacitor\tCMIM\t12\t0\t1.0\n\
+         label\tplus\t14\t0\n\
+         label\tminus\t15\t0\n",
+    )
+    .unwrap();
+    let u_plate = polygon_shape(
+        10,
+        &[
+            (0, 0),
+            (100, 0),
+            (100, 100),
+            (80, 100),
+            (80, 20),
+            (20, 20),
+            (20, 100),
+            (0, 100),
+        ],
+    );
+    // Top plate (M2) and marker (CMIM) sit strictly inside M1's U-notch:
+    // bounding boxes overlap heavily, but exact triple overlap is empty and
+    // marker touches only M2 -> zero capacitors.
+    let no_cap = extract(
+        &layout(vec![
+            u_plate.clone(),
+            rect_shape(11, 30, 30, 70, 90),
+            rect_shape(12, 35, 35, 65, 85),
+        ]),
+        &cap_deck,
+    )
+    .unwrap();
+    assert!(
+        no_cap.devices.is_empty(),
+        "notch-enclosed capacitor must not falsely couple to U plate: {:?}",
+        no_cap.devices
+    );
+
+    // Bent path plate overlapping a rect plate only on its 20um x 50um arm
+    // (1000 um^2 at 1um=1000 DBU -> 1000 fF = 1e-12 F), not its full bbox.
+    let with_cap = extract(
+        &Layout {
+            name: "path_cap".to_string(),
+            dbu_in_meters: 1e-6,
+            top: "TOP".to_string(),
+            cells: [(
+                "TOP".to_string(),
+                LayoutCell {
+                    name: "TOP".to_string(),
+                    shapes: vec![
+                        path_shape(10, &[(0, 10), (100, 10), (100, 100)], 20),
+                        rect_shape(11, 0, 0, 50, 80),
+                        rect_shape(12, 0, 0, 120, 120),
+                        rect_shape(14, 5, 5, 10, 10),
+                        rect_shape(15, 5, 60, 10, 70),
+                    ],
+                    instances: Vec::new(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+        &cap_deck,
+    )
+    .unwrap();
+    assert_eq!(with_cap.devices.len(), 1);
+    let cap = &with_cap.devices[0];
+    assert!(cap.id.starts_with('C'));
+    assert_eq!(cap.model.as_deref(), Some("CMIM"));
+    // Path horizontal arm spans x=-10..110, y=0..20, overlapping rect 0..50 x 0..80
+    // on exact area 50 * 20 = 1000 um^2 -> 1000 fF = 1e-12 F (not 50*80 = 4000 fF).
+    let expected = 1000.0 * 1e-15;
+    let actual = cap.value.expect("cap value");
+    assert!(
+        (actual - expected).abs() < 1e-18,
+        "expected exact overlap capacitance {expected}, got {actual}"
+    );
+}
