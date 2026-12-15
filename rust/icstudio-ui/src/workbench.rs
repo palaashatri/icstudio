@@ -34370,9 +34370,10 @@ impl Workbench {
             return;
         };
         let (width, height) = self.schematic_canvas_size();
-        let padding = space.xxl;
-        let available_width = (width - 2.0 * padding).max(1.0);
-        let available_height = (height - 2.0 * padding).max(1.0);
+        let padding_x = space.xxl + 32.0;
+        let padding_y = space.xxl;
+        let available_width = (width - 2.0 * padding_x).max(1.0);
+        let available_height = (height - 2.0 * padding_y).max(1.0);
         let span_x = bounds.width.max(1.0);
         let span_y = bounds.height.max(1.0);
         let zoom = (available_width / span_x)
@@ -35306,17 +35307,15 @@ impl Workbench {
         self.effective_active_tab() == Some(DocumentTab::Waveform)
     }
 
-    /// Window-space origin of the waveform plot: the canvas origin plus the
-    /// waveform panel padding. Like [`Self::canvas_origin`] this is exact
-    /// token arithmetic because the shell layout is fixed.
+    /// Window-space origin of the waveform plot: canvas origin + panel padding + left Y gutter.
     fn waveform_plot_origin(&self) -> (f32, f32) {
         let (x, y) = self.canvas_origin();
-        (x + space.lg, y + space.lg)
+        (x + space.lg + WAVEFORM_Y_GUTTER, y + space.lg)
     }
 
     /// Dynamic plot size inside `waveform_panel`, filling the live centre canvas cleanly.
     fn waveform_plot_size(&self) -> (f32, f32) {
-        let width = (self.canvas_size.0 - 2.0 * space.lg).max(320.0);
+        let width = (self.canvas_size.0 - 2.0 * space.lg - WAVEFORM_Y_GUTTER).max(320.0);
         let height = (self.canvas_size.1 * 0.56).clamp(260.0, 440.0);
         (width, height)
     }
@@ -40831,15 +40830,31 @@ fn fitted_viewport_for_cell_with_size(layout: &Layout, cell: &str, size: (f32, f
     }
 }
 
-/// Synchronizes gpui-component's `primary` button tokens with ICStudio's active EDA palette
+/// Width of the left Y-axis tick gutter outside the waveform plot box.
+const WAVEFORM_Y_GUTTER: f32 = 48.0;
+
+/// Synchronizes gpui-component's `primary` color and button tokens with ICStudio's active EDA palette
 /// so primary actions render in crisp accent blue instead of stark `#FFFFFF` in Dark mode.
 fn sync_component_primary_colors(cx: &mut gpui_kit::App) {
     let palette = ds::active_palette();
-    let colors = &mut gpui_kit::component::Theme::global_mut(cx).colors;
-    colors.primary = ink(palette.accent).into();
-    colors.primary_hover = ink(palette.accent_hover).into();
-    colors.primary_active = ink(palette.accent_hover).into();
-    colors.primary_foreground = ink(palette.on_accent).into();
+    let accent: gpui_kit::Hsla = ink(palette.accent).into();
+    let hover: gpui_kit::Hsla = ink(palette.accent_hover).into();
+    let fg: gpui_kit::Hsla = ink(palette.on_accent).into();
+    let theme = gpui_kit::component::Theme::global_mut(cx);
+    theme.colors.primary = accent;
+    theme.colors.primary_hover = hover;
+    theme.colors.primary_active = hover;
+    theme.colors.primary_foreground = fg;
+    theme.colors.button_primary = accent;
+    theme.colors.button_primary_hover = hover;
+    theme.colors.button_primary_active = hover;
+    theme.colors.button_primary_foreground = fg;
+    theme.tokens.primary.background = accent.into();
+    theme.tokens.primary_hover.background = hover.into();
+    theme.tokens.primary_active.background = hover.into();
+    theme.tokens.button_primary.background = accent.into();
+    theme.tokens.button_primary_hover.background = hover.into();
+    theme.tokens.button_primary_active.background = hover.into();
 }
 
 fn parse_u16(field: &str, text: &str) -> Result<u16, String> {
@@ -51357,10 +51372,12 @@ fn link_current_controls(
     let (kind, name) = current;
     div()
         .flex()
-        .flex_row()
-        .items_center()
+        .flex_col()
+        .items_start()
         .gap(gpui_kit::px(space.xs))
-        .pl(gpui_kit::px(space.xs + 3.0 * space.lg))
+        .w_full()
+        .min_w(gpui_kit::px(space.zero))
+        .pl(gpui_kit::px(space.xs + 2.0 * space.lg))
         .pr(gpui_kit::px(space.xs))
         .child(
             Button::new("hierarchy-link-current-design")
@@ -51379,10 +51396,12 @@ fn link_current_controls(
                 )),
         )
         .child(
-            Label::new(format!("current: {} {name}", kind.as_str()))
-                .id("hierarchy-link-current-design-name")
-                .text_size(gpui_kit::px(type_.caption))
-                .text_color(ink(palette.muted)),
+            div().w_full().min_w(gpui_kit::px(space.zero)).child(
+                Label::new(format!("current: {} {name}", kind.as_str()))
+                    .id("hierarchy-link-current-design-name")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            ),
         )
 }
 
@@ -53515,7 +53534,8 @@ fn marker_row(
         .min_w(gpui_kit::px(space.zero))
         .overflow_hidden()
         .gap(gpui_kit::px(space.xs))
-        .h(gpui_kit::px(metrics.row_height))
+        .min_h(gpui_kit::px(metrics.row_height))
+        .py(gpui_kit::px(space.xs))
         .px(gpui_kit::px(space.xs))
         .rounded(gpui_kit::px(radii.md))
         .cursor_pointer()
@@ -54059,7 +54079,8 @@ fn review_row(
         .flex_row()
         .items_center()
         .gap(gpui_kit::px(space.xs))
-        .h(gpui_kit::px(metrics.row_height))
+        .min_h(gpui_kit::px(metrics.row_height))
+        .py(gpui_kit::px(space.xs))
         .px(gpui_kit::px(space.xs))
         .rounded(gpui_kit::px(radii.md))
         .cursor_pointer()
@@ -58033,7 +58054,7 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         .flex_col()
         .gap(gpui_kit::px(space.md))
         .p(gpui_kit::px(space.lg))
-        .child(waveform_plot(view, plot_size, cx))
+        .child(waveform_plot_row(view, plot_size, cx))
         .child(waveform_cursor_strip(view))
         .child(waveform_controls(view, stats.is_some(), cx));
     if let Some(stats) = stats {
@@ -58983,6 +59004,58 @@ fn waveform_controls(
 /// their primary trace. In every other mode (Strips, log scale, or any
 /// overlay) family rendering falls back to the primary run alone, and
 /// cursors and measurements always operate on the primary run.
+/// Plot row combining a dedicated left Y-axis tick gutter outside the plot border
+/// with the responsive waveform plot canvas on its right.
+fn waveform_plot_row(
+    view: &WaveformView,
+    plot_size: (f32, f32),
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let palette = ds::active_palette();
+    let (width, height) = plot_size;
+    let cartesian = !view.in_eye_mode()
+        && !view.in_phase_mode()
+        && !view.in_histogram_mode()
+        && !view.in_smith_mode();
+    let mut y_gutter = div()
+        .id("waveform-y-gutter")
+        .relative()
+        .flex_shrink_0()
+        .w(gpui_kit::px(WAVEFORM_Y_GUTTER))
+        .h(gpui_kit::px(height));
+    if cartesian {
+        let grid = view.grid(width, height, 5);
+        for (index, line) in grid.y_lines.iter().enumerate() {
+            if line.major && !line.label.is_empty() {
+                y_gutter = y_gutter.child(
+                    div()
+                        .absolute()
+                        .left(gpui_kit::px(space.zero))
+                        .w(gpui_kit::px(WAVEFORM_Y_GUTTER - space.xs))
+                        .top(gpui_kit::px(
+                            (line.coord - 7.0).clamp(space.zero, (height - 15.0).max(space.zero)),
+                        ))
+                        .flex()
+                        .justify_end()
+                        .child(
+                            Label::new(line.label.clone())
+                                .id(format!("waveform-tick-y-{index}"))
+                                .whitespace_nowrap()
+                                .text_size(gpui_kit::px(type_.caption))
+                                .text_color(ink(palette.muted)),
+                        ),
+                );
+            }
+        }
+    }
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .child(y_gutter)
+        .child(waveform_plot(view, plot_size, cx))
+}
+
 fn waveform_plot(
     view: &WaveformView,
     plot_size: (f32, f32),
@@ -59161,23 +59234,6 @@ fn waveform_plot(
                         },
                     )),
             );
-            if line.major && !line.label.is_empty() {
-                plot = plot.child(
-                    Label::new(line.label.clone())
-                        .id(format!("waveform-tick-y-{index}"))
-                        .whitespace_nowrap()
-                        .px(gpui_kit::px(2.0))
-                        .bg(wash(palette.canvas, 0xCC))
-                        .absolute()
-                        .left(gpui_kit::px(space.hairline))
-                        .top(gpui_kit::px((line.coord - 13.0).clamp(
-                            space.hairline,
-                            (height - PLOT_PADDING - 15.0).max(space.hairline),
-                        )))
-                        .text_size(gpui_kit::px(type_.caption))
-                        .text_color(ink(palette.muted)),
-                );
-            }
         }
     }
 
@@ -143008,10 +143064,16 @@ END LIBRARY
                 window.try_find("palette-hint").is_none(),
                 "empty workbench should not display 'no editable schematic'"
             );
+            let theme = gpui_kit::component::Theme::global(cx);
             assert_eq!(
-                gpui_kit::component::Theme::global(cx).colors.primary,
+                theme.colors.primary,
                 gpui_kit::Hsla::from(ink(ds::DARK_PALETTE.accent)),
                 "Dark theme primary buttons must use accent color"
+            );
+            assert_eq!(
+                theme.tokens.button_primary.background,
+                gpui_kit::Hsla::from(ink(ds::DARK_PALETTE.accent)).into(),
+                "Dark theme primary button tokens must use accent color"
             );
         })
         .unwrap();
