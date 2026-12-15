@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::codec::SymbolCodec;
 use super::ir::{Symbol, SymbolError};
+use crate::file_lock::FileLock;
 use crate::ir::validate_name;
 
 /// Project-directory store for durable symbols.
@@ -235,49 +236,6 @@ impl SymbolStore {
     }
 }
 
-/// Cross-process exclusive lock built from an atomically created lock file.
-///
-/// `std` exposes no portable file locking and the crates forbid `unsafe`, so
-/// the lock is a `create_new` sentinel: whoever creates it owns the critical
-/// section and removes it on drop.
-struct FileLock {
-    path: PathBuf,
-}
-
-const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(1);
-
-impl FileLock {
-    fn acquire(path: PathBuf) -> std::io::Result<Self> {
-        let deadline = std::time::Instant::now() + LOCK_TIMEOUT;
-        loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(FileLock { path }),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            format!("timed out waiting for lock {}", path.display()),
-                        ));
-                    }
-                    std::thread::sleep(LOCK_POLL);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 /// The symbol naming rules plus file-name safety (no path separators).
 fn validate_store_name(name: &str) -> Result<(), SymbolError> {
     validate_name("symbol", name).map_err(|error| SymbolError(error.0))?;
@@ -287,4 +245,111 @@ fn validate_store_name(name: &str) -> Result<(), SymbolError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use super::super::ir::{PinDirection, PinShape, Symbol, SymbolPin};
+    use super::{SymbolSaveError, SymbolStore};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "icstudio-symbol-race-{}-{}",
+            std::process::id(),
+            TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn seeded_delay(seed: u64, index: u64) -> std::time::Duration {
+        let mut value = seed
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(index.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        value ^= value >> 12;
+        value ^= value << 25;
+        value ^= value >> 27;
+        value = value.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        std::time::Duration::from_micros((value % 400) * 5)
+    }
+
+    #[test]
+    fn concurrent_symbol_saves_have_exactly_one_winner() {
+        for seed in 0..8u64 {
+            let root = unique_temp();
+            let barrier = Arc::new(Barrier::new(2));
+            let mut results = Vec::new();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for index in 0..2u64 {
+                    let root = root.clone();
+                    let barrier = Arc::clone(&barrier);
+                    handles.push(scope.spawn(move || {
+                        std::thread::sleep(seeded_delay(seed, index));
+                        barrier.wait();
+                        let proposal = Symbol::new("cell")
+                            .unwrap()
+                            .with_pin(
+                                SymbolPin::new(
+                                    format!("p{index}"),
+                                    PinDirection::Input,
+                                    (0, 0),
+                                    50,
+                                    PinShape::Line,
+                                )
+                                .unwrap(),
+                            )
+                            .unwrap();
+                        let outcome = SymbolStore::save_with_report(&root, 0, &proposal);
+                        (index, outcome)
+                    }));
+                }
+                for handle in handles {
+                    results.push(handle.join().expect("writer thread"));
+                }
+            });
+
+            let winners: Vec<_> = results
+                .iter()
+                .filter(|(_, outcome)| outcome.is_ok())
+                .collect();
+            let losers: Vec<_> = results
+                .iter()
+                .filter(|(_, outcome)| outcome.is_err())
+                .collect();
+            assert_eq!(winners.len(), 1, "seed {seed}: exactly one save must win");
+            assert_eq!(losers.len(), 1, "seed {seed}: exactly one save must lose");
+
+            let winner = winners[0].1.as_ref().expect("winner value");
+            assert_eq!(winner.revision(), 1, "seed {seed}");
+            match &losers[0].1 {
+                Err(SymbolSaveError::Conflict(conflict)) => {
+                    assert_eq!(conflict.expected(), 0, "seed {seed}");
+                    assert_eq!(conflict.current(), 1, "seed {seed}");
+                    assert!(
+                        conflict
+                            .message()
+                            .starts_with("revision conflict: expected 0, current 1"),
+                        "seed {seed}: {}",
+                        conflict.message()
+                    );
+                }
+                other => panic!("seed {seed}: expected a conflict, got {other:?}"),
+            }
+
+            assert_eq!(
+                &SymbolStore::open(&root, "cell").unwrap(),
+                winner,
+                "seed {seed}: stored symbol must match the winner's state"
+            );
+
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
 }

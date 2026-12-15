@@ -1142,29 +1142,93 @@ fn bsim_threshold_crossing_swing_is_refused_at_the_harmonic_cap() {
     assert!(message.contains("(raise H)"), "{message}");
 }
 
-/// Gate 5 (bit-identical single tone): the `k_s = 1` path is
-/// unchanged by the commensurate generalization (phase
-/// `1.0 * omega0 * delay` is exact, blocks `(2k_s-1, 2k_s) = (1, 2)`),
-/// so the recorded single-tone fixtures must reproduce the exact
-/// pre-generalization bit patterns captured from the code before
-/// the generalization (RC H=5 Conservative and diode-detector H=5
-/// Liberal; newton counts, residual/tail ratios, and sampled trace
-/// values asserted by `to_bits`).
+/// Gate 5 (single-tone commensurate regression + same-process determinism):
+/// the `k_s = 1` path preserves the single-tone HB solution (`phase
+/// 1.0 * omega0 * delay`, blocks `(2k_s-1, 2k_s) = (1, 2)`). Cross-platform
+/// FMA/libm differences can shift IEEE-754 low bits between macOS/aarch64
+/// and Linux/Windows x86_64, so recorded reference values are checked within
+/// a tight tolerance (`rel <= 1e-9` or `abs <= 1e-12`), while two runs in the
+/// same process are asserted bit-identical via `.to_bits()`.
 #[test]
 fn single_tone_fixtures_bit_identical_after_commensurate_generalization() {
-    let (circuit, period) = rc_sine();
-    let sol = circuit
-        .harmonic_balance(&hb_options(period, 5), AccuracyMode::Conservative)
-        .unwrap();
-    println!(
-        "gate5 rc5: newton={} residual_bits={:016x} tail_bits={:016x}",
-        sol.newton_iterations,
-        sol.residual_ratio.to_bits(),
-        sol.tail_ratio.to_bits()
-    );
-    assert_eq!(sol.newton_iterations, 1);
-    assert_eq!(sol.residual_ratio.to_bits(), 0x0000_0000_0000_0000);
-    assert_eq!(sol.tail_ratio.to_bits(), 0x0000_0000_0000_0000);
+    const ABS_TOL: f64 = 1.0e-12;
+    const REL_TOL: f64 = 1.0e-9;
+    let check_fixture = |label: &str,
+                         circuit: Circuit,
+                         period: f64,
+                         mode: AccuracyMode,
+                         expected_newton: usize,
+                         expected_residual_bits: u64,
+                         expected_tail_bits: u64,
+                         expected_samples: &[(&str, usize, u64)]| {
+        let within_tol = |actual: f64, expected: f64| -> bool {
+            (actual - expected).abs() <= ABS_TOL.max(REL_TOL * expected.abs())
+        };
+        let options = hb_options(period, 5);
+        let sol = circuit.harmonic_balance(&options, mode).unwrap();
+        let sol_repeat = circuit.harmonic_balance(&options, mode).unwrap();
+        println!(
+            "gate5 {label}: newton={} residual={:e} (bits={:016x}) tail={:e} (bits={:016x})",
+            sol.newton_iterations,
+            sol.residual_ratio,
+            sol.residual_ratio.to_bits(),
+            sol.tail_ratio,
+            sol.tail_ratio.to_bits()
+        );
+        assert_eq!(sol.newton_iterations, expected_newton, "{label} newton");
+        assert_eq!(
+            sol_repeat.newton_iterations, sol.newton_iterations,
+            "{label} repeat newton"
+        );
+        let expected_residual = f64::from_bits(expected_residual_bits);
+        let expected_tail = f64::from_bits(expected_tail_bits);
+        assert!(
+            within_tol(sol.residual_ratio, expected_residual),
+            "{label} residual_ratio={:e} vs {expected_residual:e} outside tolerance",
+            sol.residual_ratio
+        );
+        assert!(
+            within_tol(sol.tail_ratio, expected_tail),
+            "{label} tail_ratio={:e} vs {expected_tail:e} outside tolerance",
+            sol.tail_ratio
+        );
+        assert_eq!(
+            sol_repeat.residual_ratio.to_bits(),
+            sol.residual_ratio.to_bits(),
+            "{label} residual_ratio must be deterministic in-process"
+        );
+        assert_eq!(
+            sol_repeat.tail_ratio.to_bits(),
+            sol.tail_ratio.to_bits(),
+            "{label} tail_ratio must be deterministic in-process"
+        );
+        for &(node, index, bits) in expected_samples {
+            let actual = sol.trace(node).unwrap()[index];
+            let expected = f64::from_bits(bits);
+            println!(
+                "gate5 {label} {node}[{index}] actual={actual:e} ({:016x}) expected={expected:e} ({bits:016x})",
+                actual.to_bits()
+            );
+            assert!(
+                within_tol(actual, expected),
+                "{label} {node}[{index}]={actual:e} vs expected={expected:e} outside tol"
+            );
+        }
+        for node in ["in", "out"] {
+            let a = sol.trace(node).unwrap();
+            let b = sol_repeat.trace(node).unwrap();
+            assert_eq!(a.len(), b.len(), "{label} {node} length");
+            for (index, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+                assert_eq!(
+                    va.to_bits(),
+                    vb.to_bits(),
+                    "{label} {node}[{index}] not deterministic in-process"
+                );
+            }
+        }
+    };
+
+    let (rc_circuit, rc_period) = rc_sine();
     let rc_expected: [(&str, usize, u64); 12] = [
         ("in", 0, 0x0000_0000_0000_0000),
         ("in", 1, 0x3fc8_3962_80a0_ac90),
@@ -1179,25 +1243,18 @@ fn single_tone_fixtures_bit_identical_after_commensurate_generalization() {
         ("out", 32, 0xbfe2_bd27_2d6c_8fe0),
         ("out", 33, 0xbfdf_ffff_ff76_8fa3),
     ];
-    for (node, index, bits) in rc_expected {
-        let actual = sol.trace(node).unwrap()[index].to_bits();
-        println!("gate5 rc5 {node}[{index}] bits={actual:016x} expected={bits:016x}");
-        assert_eq!(actual, bits, "rc5 {node}[{index}] not bit-identical");
-    }
-
-    let (circuit, period) = diode_detector();
-    let sol = circuit
-        .harmonic_balance(&hb_options(period, 5), AccuracyMode::Liberal)
-        .unwrap();
-    println!(
-        "gate5 diode5: newton={} residual_bits={:016x} tail_bits={:016x}",
-        sol.newton_iterations,
-        sol.residual_ratio.to_bits(),
-        sol.tail_ratio.to_bits()
+    check_fixture(
+        "rc5",
+        rc_circuit,
+        rc_period,
+        AccuracyMode::Conservative,
+        1,
+        0x0000_0000_0000_0000,
+        0x0000_0000_0000_0000,
+        &rc_expected,
     );
-    assert_eq!(sol.newton_iterations, 7);
-    assert_eq!(sol.residual_ratio.to_bits(), 0x3f43_1d61_489c_e64f);
-    assert_eq!(sol.tail_ratio.to_bits(), 0x3fea_a5d4_8a9d_9038);
+
+    let (diode_circuit, diode_period) = diode_detector();
     let diode_expected: [(&str, usize, u64); 8] = [
         ("in", 0, 0x3ff0_0000_0000_0000),
         ("in", 10, 0x3ff4_8937_8db5_262a),
@@ -1208,11 +1265,16 @@ fn single_tone_fixtures_bit_identical_after_commensurate_generalization() {
         ("out", 31, 0x3fda_3588_de3b_0a83),
         ("out", 33, 0x3fdd_3b81_7c62_0b3f),
     ];
-    for (node, index, bits) in diode_expected {
-        let actual = sol.trace(node).unwrap()[index].to_bits();
-        println!("gate5 diode5 {node}[{index}] bits={actual:016x} expected={bits:016x}");
-        assert_eq!(actual, bits, "diode5 {node}[{index}] not bit-identical");
-    }
+    check_fixture(
+        "diode5",
+        diode_circuit,
+        diode_period,
+        AccuracyMode::Liberal,
+        7,
+        0x3f43_1d61_489c_e64f,
+        0x3fea_a5d4_8a9d_9038,
+        &diode_expected,
+    );
 }
 
 /// Two-tone linear RC fixture (gate 1): `fc = 1 kHz` is the HB

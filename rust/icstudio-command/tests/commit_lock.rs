@@ -32,25 +32,36 @@ fn lock_path(root: &Path) -> PathBuf {
     root.join(".icstudio").join("commit.lock")
 }
 
+fn owner_path(root: &Path) -> PathBuf {
+    root.join(".icstudio").join("commit.lock.owner")
+}
+
 #[test]
 fn public_helper_writes_pid_content_and_release_keeps_file() {
     let root = tmpdir("public");
     let path = lock_path(&root);
+    let owner = owner_path(&root);
 
     let guard = project_commit_lock(&root).unwrap();
+    assert_eq!(guard.path(), path.as_path());
+    assert_eq!(guard.owner_path(), owner.as_path());
     assert!(
         path.exists(),
         "acquire must create the commit.lock sentinel"
     );
+    assert!(
+        owner.exists(),
+        "acquire must create the unlocked commit.lock.owner sidecar"
+    );
 
-    let content = std::fs::read_to_string(&path).unwrap();
+    let content = std::fs::read_to_string(guard.owner_path()).unwrap();
     assert!(
         content.starts_with(&format!("pid={}\n", std::process::id())),
-        "lock file must carry the owner pid, got {content:?}"
+        "owner sidecar must carry the owner pid, got {content:?}"
     );
     assert!(
         content.contains("\nacquired="),
-        "lock file must carry the acquisition timestamp, got {content:?}"
+        "owner sidecar must carry the acquisition timestamp, got {content:?}"
     );
 
     drop(guard);
@@ -71,8 +82,10 @@ fn public_helper_creates_state_directory() {
     let root = tmpdir("mkdir");
     assert!(!root.join(".icstudio").exists());
 
-    let _guard = project_commit_lock(&root).unwrap();
+    let guard = project_commit_lock(&root).unwrap();
     assert!(lock_path(&root).exists());
+    assert!(guard.owner_path().exists());
+    drop(guard);
 
     let _ = std::fs::remove_dir_all(&root);
 }

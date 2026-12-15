@@ -48,7 +48,7 @@ use std::time::Instant;
 use icstudio_models::{DeviceModel, DeviceModelPackage};
 use icstudio_spice::{
     AccuracyMode, Circuit, Complex, DiodeModel, MosfetModel, NoiseParameters, PacTrajectory,
-    PnoiseOptions, PxfOptions, Waveform,
+    PnoiseOptions, PnoiseSolution, PxfOptions, Waveform,
 };
 
 const BOLTZMANN: f64 = 1.380_649e-23;
@@ -1581,19 +1581,66 @@ fn g2_analogue_flicker_sampling_pss_sample_doubling() {
     );
 }
 
+/// Verifies the switching-diode detector reference densities against
+/// recorded macOS constants within `rel <= 1e-12` (cross-platform FMA/libm
+/// tolerance) and asserts exact same-process bit-identity across two runs.
+fn assert_switching_detector_cross_platform_and_deterministic(
+    solution: &PnoiseSolution,
+    repeat: &PnoiseSolution,
+    label: &str,
+) {
+    const REL_TOL: f64 = 1.0e-12;
+    let recorded_full = 6.330208193197779e-18_f64;
+    let recorded_diag = 8.858915799123063e-18_f64;
+    let full_rel = (solution.output_density[0] - recorded_full).abs() / recorded_full.abs();
+    let diag_rel = (solution.diagonal_density[0] - recorded_diag).abs() / recorded_diag.abs();
+    println!(
+        "{label}: full={:e} (recorded {recorded_full:e}, rel={full_rel:e}) \
+         diag={:e} (recorded {recorded_diag:e}, rel={diag_rel:e})",
+        solution.output_density[0], solution.diagonal_density[0],
+    );
+    assert!(
+        full_rel <= REL_TOL,
+        "{label} full density {:e} vs recorded {recorded_full:e} (rel={full_rel:e} > {REL_TOL:e})",
+        solution.output_density[0]
+    );
+    assert!(
+        diag_rel <= REL_TOL,
+        "{label} diagonal density {:e} vs recorded {recorded_diag:e} (rel={diag_rel:e} > {REL_TOL:e})",
+        solution.diagonal_density[0]
+    );
+    for (field, a, b) in [
+        (
+            "output_density",
+            &solution.output_density,
+            &repeat.output_density,
+        ),
+        (
+            "diagonal_density",
+            &solution.diagonal_density,
+            &repeat.diagonal_density,
+        ),
+        (
+            "cross_term_fraction",
+            &solution.cross_term_fraction,
+            &repeat.cross_term_fraction,
+        ),
+    ] {
+        assert_eq!(a.len(), b.len(), "{label} {field} length");
+        for (idx, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                va.to_bits(),
+                vb.to_bits(),
+                "{label} {field}[{idx}] must be bit-identical across same-process runs"
+            );
+        }
+    }
+}
+
 #[test]
 fn kf0_regression_switching_detector_density_bit_identical() {
     // KF=0 regression gate: the exact G3 switching-diode detector
-    // fixture/options (Liberal, H = 5, f = 1125 Hz, thermal_noise)
-    // must reproduce the pre-flicker density BIT-IDENTICALLY.
-    // Recorded pre-change value (spike run, reproduced in the G3
-    // probe above before this change): full =
-    // 6.330208193197779e-18. Mechanism: KF=0 makes every
-    // flicker_t exactly 0.0, the a~ DFT stream is exactly zero,
-    // and each flicker contribution adds an exact 0.0 to the
-    // legacy sums in unchanged loop order -- hence exact float
-    // equality (==), not a tolerance. The diagonal recorded
-    // pre-change was 8.858915799123063e-18 (printed for reference).
+    // fixture/options (Liberal, H = 5, f = 1125 Hz, thermal_noise).
     let mut detector = Circuit::new();
     let input = detector.node("in");
     let output = detector.node("out");
@@ -1614,30 +1661,17 @@ fn kf0_regression_switching_detector_density_bit_identical() {
     detector.diode("D1", output, ground, DiodeModel::default());
     detector.resistor("R2", output, ground, 1_000.0);
     detector.capacitor("C1", output, ground, 1.0e-7);
+    let options = pnoise_options(1.0e-3, 5, "out", &[1_125.0]);
     let solution = detector
-        .periodic_noise(
-            &pnoise_options(1.0e-3, 5, "out", &[1_125.0]),
-            AccuracyMode::Liberal,
-        )
+        .periodic_noise(&options, AccuracyMode::Liberal)
         .unwrap();
-    let recorded_full = 6.330208193197779e-18_f64;
-    println!(
-        "KF0 regression detector: full={:e} (recorded pre-change {recorded_full:e}, \
-         exact-equal={}) diag={:e} (recorded 8.858915799123063e-18) cross={:e} \
-         classes={:?}",
-        solution.output_density[0],
-        solution.output_density[0] == recorded_full,
-        solution.diagonal_density[0],
-        solution.cross_term_fraction[0],
-        solution.included_source_classes,
-    );
-    assert_eq!(
-        solution.output_density[0], recorded_full,
-        "KF=0 flicker stream must add exact zeros: full density changed"
-    );
-    assert_eq!(
-        solution.diagonal_density[0], 8.858915799123063e-18_f64,
-        "KF=0 flicker stream must add exact zeros: diagonal density changed"
+    let repeat = detector
+        .periodic_noise(&options, AccuracyMode::Liberal)
+        .unwrap();
+    assert_switching_detector_cross_platform_and_deterministic(
+        &solution,
+        &repeat,
+        "KF0 regression detector",
     );
     assert_eq!(
         solution.included_source_classes,
@@ -2264,34 +2298,18 @@ fn ir_z_ground_output_zero_gain_named_error() {
 
 #[test]
 fn ir_legacy_referral_none_bit_identical_and_fields_none() {
-    // IR-legacy: referral None reproduces the recorded
-    // pre-referral densities bit-identically (the KF0
-    // switching-detector fixture: full 6.330208193197779e-18,
-    // diagonal 8.858915799123063e-18, recorded with the spike)
-    // and every referral solution field is None/0.
+    // IR-legacy: referral None matches the recorded macOS densities within
+    // `rel <= 1e-12` across platforms, is bit-identical across same-process
+    // repeats, and every referral solution field is None/0.
     let (detector, period) = diode_detector_stage(false);
+    let options = pnoise_options(period, 5, "out", &[1_125.0]);
     let solution = detector
-        .periodic_noise(
-            &pnoise_options(period, 5, "out", &[1_125.0]),
-            AccuracyMode::Liberal,
-        )
+        .periodic_noise(&options, AccuracyMode::Liberal)
         .unwrap();
-    let recorded_full = 6.330208193197779e-18_f64;
-    println!(
-        "IR-legacy: full={:e} (recorded {recorded_full:e}, exact-equal={}) diag={:e} \
-         probe={:?} κ={} fin={:?} referred={:?} integrated={:?} method={:?}",
-        solution.output_density[0],
-        solution.output_density[0] == recorded_full,
-        solution.diagonal_density[0],
-        solution.input_source,
-        solution.conversion_sideband,
-        solution.input_frequencies,
-        solution.input_referred,
-        solution.integrated_input_variance,
-        solution.integrate_input_referred(),
-    );
-    assert_eq!(solution.output_density[0], recorded_full);
-    assert_eq!(solution.diagonal_density[0], 8.858915799123063e-18_f64);
+    let repeat = detector
+        .periodic_noise(&options, AccuracyMode::Liberal)
+        .unwrap();
+    assert_switching_detector_cross_platform_and_deterministic(&solution, &repeat, "IR-legacy");
     assert_eq!(solution.input_source, None);
     assert_eq!(solution.conversion_sideband, 0);
     assert_eq!(solution.input_frequencies, None);

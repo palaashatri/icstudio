@@ -1536,6 +1536,10 @@ fn journal_path(root: &Path) -> PathBuf {
 
 /// Name of the exclusive commit lock inside `.icstudio`.
 const COMMIT_LOCK_FILE: &str = "commit.lock";
+/// Unlocked diagnostic sidecar carrying the current/last lock owner's
+/// `pid=` and `acquired=` metadata without hitting Windows mandatory
+/// `LockFileEx` read errors (`os error 33`) on `commit.lock`.
+const COMMIT_LOCK_OWNER_FILE: &str = "commit.lock.owner";
 
 /// How long a writer waits for the commit lock before reporting
 /// failure (see [`project_commit_lock`]).
@@ -1571,18 +1575,23 @@ const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 /// itself is a permanent fixture: it exists forever after the
 /// first acquire.
 ///
-/// * Content: on acquisition the file is written with the owner's
-///   diagnostic identity, one fact per line:
-///   `pid=<process id>` then `acquired=<unix seconds>.<9-digit
-///   nanoseconds>` (the acquisition time as a Unix timestamp, e.g.
-///   `pid=12345` / `acquired=1700000000.123456789`). The content
-///   is diagnostic only — humans debugging a stuck project — and
-///   is truncated and rewritten on every acquisition; acquire
-///   never parses it and never probes pid liveness. A legacy
-///   file left by a `create_new`-era binary (empty, or carrying
-///   a dead pid) is therefore just the same persistent lock
-///   file: it is acquired as soon as no live holder has it
-///   flocked, and its content is rewritten.
+/// * Content: `commit.lock` itself is never written or read while
+///   locked, because on Windows `File::try_lock` takes a mandatory
+///   `LockFileEx` byte-range lock that causes second-handle reads of
+///   the locked file to fail with `ERROR_LOCK_VIOLATION` (`os error 33`).
+///   Instead, on acquisition the unlocked diagnostic sidecar
+///   `<root>/.icstudio/commit.lock.owner` is updated in place (while
+///   holding the OS lock) with the owner's diagnostic identity, one
+///   fact per line: `pid=<process id>` then
+///   `acquired=<unix seconds>.<9-digit nanoseconds>` (e.g.
+///   `pid=12345` / `acquired=1700000000.123456789`). The content is
+///   diagnostic only — humans debugging a stuck project — and is
+///   truncated and rewritten on every acquisition; acquire never parses
+///   it and never probes pid liveness. A legacy `commit.lock` file
+///   left by a `create_new`-era binary (empty, or carrying a dead pid)
+///   is therefore just the same persistent lock file: it is acquired
+///   as soon as no live holder has it locked, and `commit.lock.owner`
+///   is updated with the new owner.
 /// * Contention: a contender whose `try_lock` reports
 ///   `WouldBlock` polls every 1 ms until a 30-second budget
 ///   expires, then fails with the existing timeout error
@@ -1650,6 +1659,7 @@ fn commit_lock_with_timeout(
 #[derive(Debug)]
 pub struct ProjectCommitLock {
     path: PathBuf,
+    owner_path: PathBuf,
     file: std::fs::File,
 }
 
@@ -1659,39 +1669,39 @@ impl ProjectCommitLock {
         &self.path
     }
 
+    /// Path of the unlocked `commit.lock.owner` diagnostic sidecar
+    /// written while holding the OS lock.
+    pub fn owner_path(&self) -> &Path {
+        &self.owner_path
+    }
+
     fn acquire_with_timeout(path: PathBuf, poll_timeout: std::time::Duration) -> io::Result<Self> {
-        use std::io::{Seek, SeekFrom, Write};
+        let owner_path = path.with_file_name(COMMIT_LOCK_OWNER_FILE);
 
         // Persistent lock file: read+write+create, never
         // `create_new`, and never unlinked (see the protocol
         // docs on `project_commit_lock`).
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
-            // Not truncated at open: truncation happens only
-            // after the flock is held, so a contender can never
-            // clobber the holder's diagnostic content.
             .truncate(false)
             .open(&path)?;
         let deadline = std::time::Instant::now() + poll_timeout;
         loop {
             match file.try_lock() {
                 Ok(()) => {
-                    // Truncate and rewrite the diagnostic
-                    // content. A write error fails closed: the
-                    // file is dropped (closing it releases the
-                    // flock) and the error is returned.
+                    // Write diagnostic owner metadata to the unlocked
+                    // sidecar while holding the OS lock. A write error
+                    // fails closed: `file` is dropped (closing it
+                    // releases the OS lock) and the error is returned.
                     let content = lock_file_content();
-                    let write_result = (|| -> io::Result<()> {
-                        file.seek(SeekFrom::Start(0))?;
-                        file.set_len(0)?;
-                        file.write_all(content.as_bytes())?;
-                        file.flush()?;
-                        Ok(())
-                    })();
-                    write_result?;
-                    return Ok(ProjectCommitLock { path, file });
+                    write_owner_sidecar(&owner_path, &content)?;
+                    return Ok(ProjectCommitLock {
+                        path,
+                        owner_path,
+                        file,
+                    });
                 }
                 Err(std::fs::TryLockError::Error(error)) => return Err(error),
                 Err(would_block) => {
@@ -1712,7 +1722,26 @@ impl ProjectCommitLock {
     }
 }
 
-/// Content written to the lock file on acquisition: owner pid and
+/// Updates the unlocked diagnostic sidecar file in place while the OS
+/// lock on `commit.lock` is held. Keeping the sidecar persistent (never
+/// unlinked) avoids Windows delete-pending `PermissionDenied` errors
+/// across back-to-back acquisitions.
+fn write_owner_sidecar(owner_path: &Path, content: &str) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut owner_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(owner_path)?;
+    owner_file.seek(SeekFrom::Start(0))?;
+    owner_file.set_len(0)?;
+    owner_file.write_all(content.as_bytes())?;
+    owner_file.flush()?;
+    Ok(())
+}
+
+/// Content written to the owner sidecar on acquisition: owner pid and
 /// acquisition time as a Unix timestamp (seconds and nanoseconds),
 /// one per line. Diagnostic only; see [`project_commit_lock`].
 fn lock_file_content() -> String {
@@ -1820,8 +1849,18 @@ mod tests {
         root.join(STATE_DIRECTORY).join(COMMIT_LOCK_FILE)
     }
 
+    fn owner_path(root: &Path) -> PathBuf {
+        root.join(STATE_DIRECTORY).join(COMMIT_LOCK_OWNER_FILE)
+    }
+
     fn precreate_lock(root: &Path, content: &str) -> PathBuf {
         let path = lock_path(root);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn precreate_owner(root: &Path, content: &str) -> PathBuf {
+        let path = owner_path(root);
         std::fs::write(&path, content).unwrap();
         path
     }
@@ -1834,11 +1873,14 @@ mod tests {
     fn acquire_writes_pid_and_timestamp_and_release_keeps_file() {
         let root = tmpdir("content");
         let path = lock_path(&root);
+        let owner = owner_path(&root);
         let guard = commit_lock_with_timeout(&root, Duration::from_secs(5)).unwrap();
         assert_eq!(guard.path(), path.as_path());
+        assert_eq!(guard.owner_path(), owner.as_path());
         assert!(path.exists());
+        assert!(owner.exists());
 
-        let content = std::fs::read_to_string(&path).unwrap();
+        let content = std::fs::read_to_string(&owner).unwrap();
         let mut lines = content.lines();
         assert_eq!(lines.next(), Some(expected_pid_line().as_str()));
         let acquired = lines.next().unwrap_or_default();
@@ -1868,13 +1910,14 @@ mod tests {
     fn fresh_lock_second_acquirer_times_out_named() {
         let root = tmpdir("fresh");
         let path = lock_path(&root);
+        let owner = owner_path(&root);
         let holder = commit_lock_with_timeout(&root, Duration::from_secs(5)).unwrap();
-        let holder_content = std::fs::read_to_string(&path).unwrap();
+        let holder_content = std::fs::read_to_string(&owner).unwrap();
 
         // A held flock cannot be taken by a second open, even in
         // the same process: the contender fails fast on its small
         // poll budget with the preserved timeout wording, and the
-        // holder's content is untouched.
+        // holder's sidecar content is untouched.
         let error = commit_lock_with_timeout(&root, Duration::from_millis(50)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         let message = error.to_string();
@@ -1884,9 +1927,9 @@ mod tests {
         );
         assert!(message.contains("(last error: "), "{message}");
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            std::fs::read_to_string(&owner).unwrap(),
             holder_content,
-            "held lock must not be rewritten by a contender"
+            "held lock sidecar must not be rewritten by a contender"
         );
 
         // After the holder releases, the same contender parameters
@@ -1903,9 +1946,11 @@ mod tests {
     fn legacy_pid_lock_file_is_reusable_and_rewritten() {
         let root = tmpdir("legacy-pid");
         // A crashed old binary's leftover: pid content from a dead
-        // process, with no live flock on the file. Acquire must
-        // succeed immediately and rewrite the diagnostic content.
+        // process in commit.lock and/or commit.lock.owner, with no
+        // live flock on commit.lock. Acquire must succeed immediately
+        // and rewrite the diagnostic sidecar content.
         let path = precreate_lock(&root, "pid=999999\nacquired=0.000000000\n");
+        let owner = precreate_owner(&root, "pid=999999\nacquired=0.000000000\n");
 
         let started = std::time::Instant::now();
         let guard = commit_lock_with_timeout(&root, Duration::from_secs(5)).unwrap();
@@ -1914,7 +1959,7 @@ mod tests {
             "legacy pid lock file must acquire immediately, took {:?}",
             started.elapsed()
         );
-        let content = std::fs::read_to_string(&path).unwrap();
+        let content = std::fs::read_to_string(&owner).unwrap();
         assert_ne!(content, "pid=999999\nacquired=0.000000000\n");
         assert!(
             content.starts_with(&format!("{}\n", expected_pid_line())),
@@ -1932,8 +1977,9 @@ mod tests {
         // Old binaries left an empty lock file behind on crash.
         // Acquire never parses the content, so an empty file is
         // just the persistent lock file: acquire immediately and
-        // rewrite the diagnostic content.
+        // write the diagnostic sidecar content.
         let path = precreate_lock(&root, "");
+        let owner = owner_path(&root);
 
         let started = std::time::Instant::now();
         let guard = commit_lock_with_timeout(&root, Duration::from_secs(5)).unwrap();
@@ -1942,7 +1988,7 @@ mod tests {
             "legacy empty lock file must acquire immediately, took {:?}",
             started.elapsed()
         );
-        let content = std::fs::read_to_string(&path).unwrap();
+        let content = std::fs::read_to_string(&owner).unwrap();
         assert!(
             content.starts_with(&format!("{}\n", expected_pid_line())),
             "{content:?}"
@@ -1957,6 +2003,7 @@ mod tests {
     fn holder_paused_in_thread_contention_times_out_named_then_acquires_after_release() {
         let root = tmpdir("paused-holder");
         let path = lock_path(&root);
+        let owner = owner_path(&root);
         let holder_root = root.clone();
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -1969,11 +2016,11 @@ mod tests {
             drop(guard);
         });
         acquired_rx.recv().unwrap();
-        let holder_content = std::fs::read_to_string(&path).unwrap();
+        let holder_content = std::fs::read_to_string(&owner).unwrap();
 
         // While the holder thread is paused holding the lock, a
         // contender must time out named (never displace it) and
-        // leave the holder's content unchanged.
+        // leave the holder's sidecar content unchanged.
         let error = commit_lock_with_timeout(&root, Duration::from_millis(50)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         let message = error.to_string();
@@ -1983,7 +2030,7 @@ mod tests {
         );
         assert!(message.contains("(last error: "), "{message}");
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            std::fs::read_to_string(&owner).unwrap(),
             holder_content,
             "paused holder must not be displaced or rewritten"
         );
@@ -2015,6 +2062,7 @@ mod tests {
 
         let root = tmpdir("child-death");
         let path = lock_path(&root);
+        let owner = owner_path(&root);
         let exe = std::env::current_exe().unwrap();
         let mut child = std::process::Command::new(exe)
             .arg("child_holder_death_releases_lock_immediately")
@@ -2028,7 +2076,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut acquired = false;
         while std::time::Instant::now() < deadline {
-            if let Ok(content) = std::fs::read_to_string(&path)
+            if let Ok(content) = std::fs::read_to_string(&owner)
                 && content.starts_with(&format!("pid={child_pid}\n"))
             {
                 acquired = true;
@@ -2041,6 +2089,10 @@ mod tests {
             let _ = child.wait();
             panic!("child {child_pid} did not acquire the lock within 5s");
         }
+        assert!(
+            path.exists(),
+            "commit.lock must exist while child holds lock"
+        );
 
         child.kill().unwrap();
         child.wait().unwrap();
@@ -2051,6 +2103,11 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "acquire after child death must be immediate (<5s), took {:?}",
             started.elapsed()
+        );
+        let content = std::fs::read_to_string(&owner).unwrap();
+        assert!(
+            content.starts_with(&format!("{}\n", expected_pid_line())),
+            "{content:?}"
         );
         assert!(path.exists());
         drop(guard);
@@ -2099,11 +2156,14 @@ mod tests {
     #[test]
     fn public_helper_acquires_writes_content_and_release_keeps_file() {
         let root = tmpdir("public");
-        let path = lock_path(&normalize_abs(&root));
+        let normalized = normalize_abs(&root);
+        let path = lock_path(&normalized);
+        let owner = owner_path(&normalized);
 
         let guard = project_commit_lock(&root).unwrap();
         assert_eq!(guard.path(), path.as_path());
-        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(guard.owner_path(), owner.as_path());
+        let content = std::fs::read_to_string(&owner).unwrap();
         assert!(
             content.starts_with(&format!("{}\n", expected_pid_line())),
             "{content:?}"
