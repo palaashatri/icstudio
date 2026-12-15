@@ -34620,19 +34620,17 @@ impl Workbench {
     }
 
     /// Height of the palette-hint sub-row under the toolbar: one row
-    /// while no editable schematic session exists, zero in the editable
-    /// state (where the toolbar row is unchanged). [`canvas_origin`] and
-    /// the canvas-size computation in `Render` both subtract/add this so
-    /// the sub-row's height cost lands only in the hint state.
+    /// when a read-only schematic is open without an editing session,
+    /// zero at empty startup or in editable/other views.
     fn palette_hint_height(&self) -> f32 {
         if self
             .schematic
             .as_ref()
-            .is_some_and(|canvas| canvas.session.is_some())
+            .is_some_and(|canvas| canvas.session.is_none())
         {
-            space.zero
-        } else {
             metrics.row_height
+        } else {
+            space.zero
         }
     }
 
@@ -35316,12 +35314,20 @@ impl Workbench {
         (x + space.lg, y + space.lg)
     }
 
+    /// Dynamic plot size inside `waveform_panel`, filling the live centre canvas cleanly.
+    fn waveform_plot_size(&self) -> (f32, f32) {
+        let width = (self.canvas_size.0 - 2.0 * space.lg).max(320.0);
+        let height = (self.canvas_size.1 * 0.56).clamp(260.0, 440.0);
+        (width, height)
+    }
+
     /// Engineering X under a window position on the waveform plot.
     fn waveform_x_at(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> Option<f64> {
         let view = self.waveform.as_ref()?;
         let (origin_x, _) = self.waveform_plot_origin();
         let local_x = f32::from(position.x) - origin_x;
-        view.x_at_plot(local_x, metrics.waveform_width)
+        let (plot_width, _) = self.waveform_plot_size();
+        view.x_at_plot(local_x, plot_width)
     }
 
     /// Starts a cursor drag at `position`: the nearest cursor becomes active
@@ -40443,6 +40449,7 @@ impl Workbench {
             ds::ThemeMode::Light => gpui_kit::component::ThemeMode::Light,
         };
         gpui_kit::component::Theme::change(component_mode, Some(window), cx);
+        sync_component_primary_colors(cx);
     }
 
     /// Status-bar description of the solver.
@@ -40824,6 +40831,17 @@ fn fitted_viewport_for_cell_with_size(layout: &Layout, cell: &str, size: (f32, f
     }
 }
 
+/// Synchronizes gpui-component's `primary` button tokens with ICStudio's active EDA palette
+/// so primary actions render in crisp accent blue instead of stark `#FFFFFF` in Dark mode.
+fn sync_component_primary_colors(cx: &mut gpui_kit::App) {
+    let palette = ds::active_palette();
+    let colors = &mut gpui_kit::component::Theme::global_mut(cx).colors;
+    colors.primary = ink(palette.accent).into();
+    colors.primary_hover = ink(palette.accent_hover).into();
+    colors.primary_active = ink(palette.accent_hover).into();
+    colors.primary_foreground = ink(palette.on_accent).into();
+}
+
 fn parse_u16(field: &str, text: &str) -> Result<u16, String> {
     text.trim()
         .parse::<u16>()
@@ -40921,6 +40939,7 @@ fn record_error(slot: &mut Option<String>, error: SchematicError) -> SchematicEr
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.set_theme_mode(self.theme_mode);
+        sync_component_primary_colors(cx);
         let palette = ds::active_palette();
         self.ensure_form(window, cx);
         self.ensure_parameter_def_fields(window, cx);
@@ -41053,6 +41072,7 @@ impl Render for Workbench {
                     draw_tool,
                     hierarchy: self.hierarchy_mode,
                     editable_schematic,
+                    show_palette_hint: self.palette_hint_height() > space.zero,
                     can_undo,
                     can_redo,
                     drc_count,
@@ -41117,6 +41137,7 @@ impl Render for Workbench {
                     waveform_expr_error: self.waveform_expr_error.as_deref(),
                     waveform_family_error: self.waveform_family_error.as_deref(),
                     waveform_stats: self.waveform_stats.as_ref(),
+                    waveform_plot_size: self.waveform_plot_size(),
                     project_open: self.project_root.is_some(),
                     wire_drag: self.wire_drag.clone(),
                     wire_creation_preview: self.pending_wire_preview(),
@@ -41781,6 +41802,7 @@ struct ToolbarModel {
     draw_tool: Option<DrawTool>,
     hierarchy: HierarchyMode,
     editable_schematic: bool,
+    show_palette_hint: bool,
     can_undo: bool,
     can_redo: bool,
     drc_count: Option<usize>,
@@ -41917,6 +41939,7 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
         draw_tool,
         hierarchy,
         editable_schematic,
+        show_palette_hint,
         can_undo,
         can_redo,
         drc_count,
@@ -42318,7 +42341,7 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
     // non-editable state; the editable state renders the bar alone,
     // byte-identical in height to before.
     let mut shell = div().flex().flex_col().child(bar);
-    if !editable_schematic {
+    if show_palette_hint {
         shell = shell.child(palette_hint_row());
     }
     shell
@@ -53488,6 +53511,9 @@ fn marker_row(
         .flex()
         .flex_row()
         .items_center()
+        .w_full()
+        .min_w(gpui_kit::px(space.zero))
+        .overflow_hidden()
         .gap(gpui_kit::px(space.xs))
         .h(gpui_kit::px(metrics.row_height))
         .px(gpui_kit::px(space.xs))
@@ -53495,6 +53521,7 @@ fn marker_row(
         .cursor_pointer()
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -53507,16 +53534,22 @@ fn marker_row(
                 .child(severity_glyph(marker.severity)),
         )
         .child(
-            Label::new(text)
-                .id(format!("drc-marker-row-{index}-label"))
-                .text_size(gpui_kit::px(type_.caption))
-                .text_color(ink(palette.text)),
-        )
-        .child(div().flex_grow(1.0));
+            div()
+                .flex_1()
+                .min_w(gpui_kit::px(space.zero))
+                .overflow_hidden()
+                .child(
+                    Label::new(text)
+                        .id(format!("drc-marker-row-{index}-label"))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.text)),
+                ),
+        );
     for (shown, text) in [(tags.important, "important"), (tags.waived, "waived")] {
         if shown {
             row = row.child(
                 Label::new(text)
+                    .flex_shrink_0()
                     .text_size(gpui_kit::px(type_.caption))
                     .text_color(ink(palette.warning)),
             );
@@ -54102,6 +54135,7 @@ fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> 
         .flex()
         .flex_row()
         .items_end()
+        .flex_shrink_0()
         .gap(gpui_kit::px(space.hairline))
         .px(gpui_kit::px(if dock == Dock::Bottom {
             space.md
@@ -54273,15 +54307,20 @@ fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> 
         Dock::Left => panel
             .w(gpui_kit::px(metrics.sidebar_width))
             .h_full()
+            .min_h(gpui_kit::px(space.zero))
+            .overflow_hidden()
             .border_r(gpui_kit::px(space.hairline))
             .border_color(ink(palette.border)),
         Dock::Right => panel
             .w(gpui_kit::px(metrics.inspector_width))
             .h_full()
+            .min_h(gpui_kit::px(space.zero))
+            .overflow_hidden()
             .border_l(gpui_kit::px(space.hairline))
             .border_color(ink(palette.border)),
         Dock::Bottom => panel
             .w_full()
+            .flex_shrink_0()
             .h(gpui_kit::px(if collapsed {
                 metrics.tab_height + space.xs
             } else {
@@ -54300,6 +54339,7 @@ fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> 
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .flex_shrink_0()
                 .h(gpui_kit::px(space.xxl + space.half))
                 .px(gpui_kit::px(space.sm))
                 .bg(ink(palette.panel))
@@ -54317,8 +54357,14 @@ fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> 
         panel = panel.child(dock_content(workbench, dock, cx));
     }
     if dock == Dock::Left {
-        panel = panel.child(highlight_legend(&workbench.highlights, cx));
-        panel = panel.child(workspace_controls(workbench, cx));
+        panel = panel.child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .child(highlight_legend(&workbench.highlights, cx))
+                .child(workspace_controls(workbench, cx)),
+        );
     }
     panel
 }
@@ -54334,7 +54380,8 @@ fn dock_content(
         .id(format!("dock-{}-content", dock.as_str()))
         .flex()
         .flex_col()
-        .flex_grow(1.0)
+        .flex_1()
+        .min_h(gpui_kit::px(space.zero))
         .overflow_y_scroll();
     match active {
         Some(PanelKind::Hierarchy) => {
@@ -55610,6 +55657,8 @@ struct CanvasPanels<'a> {
     /// Last successful waveform statistics readout, shown under the
     /// waveform controls (`None` until "Stats" succeeds).
     waveform_stats: Option<&'a WaveformStatsReadout>,
+    /// Live `(width, height)` for the waveform plot container.
+    waveform_plot_size: (f32, f32),
     /// Whether a project root is open (automatic VCD persist applies).
     project_open: bool,
     /// Press-drag-release wire gesture in progress, for its preview.
@@ -55634,6 +55683,17 @@ struct CanvasPanels<'a> {
     last_error: Option<&'a str>,
 }
 
+fn truncated_tab_title(title: &str) -> String {
+    const MAX_TAB_CHARS: usize = 16;
+    let count = title.chars().count();
+    if count <= MAX_TAB_CHARS {
+        title.to_string()
+    } else {
+        let prefix: String = title.chars().take(MAX_TAB_CHARS - 1).collect();
+        format!("{prefix}\u{2026}")
+    }
+}
+
 /// Top bar of open center document tabs (`SCH`, `LAY`, `SYM`, `WAV`) plus `[Split]`.
 #[inline(never)]
 fn doc_tab_bar(
@@ -55644,26 +55704,21 @@ fn doc_tab_bar(
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let palette = ds::active_palette();
-    let mut bar = div()
-        .id("doc-tab-bar")
-        .test_support()
-        .role(Role::TabList)
-        .aria_label("Open design tabs")
+    let mut tab_strip = div()
+        .id("doc-tab-strip")
         .flex()
         .flex_row()
         .items_center()
-        .gap(gpui_kit::px(space.xs))
-        .h(gpui_kit::px(metrics.doc_tab_bar_height))
-        .px(gpui_kit::px(space.sm))
-        .bg(ink(palette.panel))
-        .border_b(gpui_kit::px(space.hairline))
-        .border_color(ink(palette.border))
-        .overflow_hidden();
+        .flex_1()
+        .min_w(gpui_kit::px(space.zero))
+        .overflow_x_scroll()
+        .gap(gpui_kit::px(space.xs));
 
     for (tab, title) in tabs {
         let tab = *tab;
         let selected = active_tab == Some(tab)
             || (split_active && matches!(tab, DocumentTab::Schematic | DocumentTab::Layout));
+        let display_title = truncated_tab_title(title);
         let pill_bg = match tab {
             DocumentTab::Schematic => palette.accent_soft,
             DocumentTab::Layout => palette.selection,
@@ -55686,6 +55741,7 @@ fn doc_tab_bar(
             .flex()
             .flex_row()
             .items_center()
+            .flex_shrink_0()
             .gap(gpui_kit::px(space.xs))
             .h(gpui_kit::px(metrics.row_height + space.xs))
             .px(gpui_kit::px(space.sm))
@@ -55713,7 +55769,8 @@ fn doc_tab_bar(
                     .child(tab.badge()),
             )
             .child(
-                Label::new(title.clone())
+                Label::new(display_title)
+                    .whitespace_nowrap()
                     .text_size(gpui_kit::px(type_.label))
                     .font_weight(if selected {
                         type_.weight_semibold.into()
@@ -55760,10 +55817,27 @@ fn doc_tab_bar(
             item.border_color(ink(palette.panel))
                 .hover(|style| style.bg(ink(palette.hover)))
         };
-        bar = bar.child(item);
+        tab_strip = tab_strip.child(item);
     }
 
-    bar = bar.child(div().flex_grow(1.0));
+    let mut bar = div()
+        .id("doc-tab-bar")
+        .test_support()
+        .role(Role::TabList)
+        .aria_label("Open design tabs")
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(gpui_kit::px(space.xs))
+        .h(gpui_kit::px(metrics.doc_tab_bar_height))
+        .px(gpui_kit::px(space.sm))
+        .bg(ink(palette.panel))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .overflow_hidden()
+        .child(tab_strip);
+
     if split_available {
         bar = bar.child(
             div()
@@ -55773,6 +55847,7 @@ fn doc_tab_bar(
                 .aria_label("Toggle Schematic and Layout split view")
                 .aria_selected(split_active)
                 .tab_index(0)
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .h(gpui_kit::px(metrics.row_height_compact))
@@ -55827,7 +55902,8 @@ fn canvas_error_banner(error: &str, cx: &mut Context<Workbench>) -> impl IntoEle
         .items_center()
         .justify_between()
         .gap(gpui_kit::px(space.sm))
-        .h(gpui_kit::px(metrics.doc_tab_bar_height))
+        .min_h(gpui_kit::px(metrics.doc_tab_bar_height))
+        .py(gpui_kit::px(space.xs))
         .px(gpui_kit::px(space.md))
         .bg(wash(palette.error, ds::alpha::LIGHT))
         .border_b(gpui_kit::px(space.hairline))
@@ -55840,9 +55916,9 @@ fn canvas_error_banner(error: &str, cx: &mut Context<Workbench>) -> impl IntoEle
                 .gap(gpui_kit::px(space.xs))
                 .flex_1()
                 .min_w(gpui_kit::px(space.zero))
-                .overflow_hidden()
                 .child(
                     div()
+                        .flex_shrink_0()
                         .px(gpui_kit::px(space.xs))
                         .rounded(gpui_kit::px(radii.sm))
                         .bg(ink(palette.error))
@@ -55852,27 +55928,31 @@ fn canvas_error_banner(error: &str, cx: &mut Context<Workbench>) -> impl IntoEle
                         .child("!"),
                 )
                 .child(
-                    Label::new(error.to_string())
-                        .id("canvas-error-text")
-                        .text_size(gpui_kit::px(type_.label))
-                        .text_color(ink(palette.error)),
+                    div().flex_1().min_w(gpui_kit::px(space.zero)).child(
+                        Label::new(error.to_string())
+                            .id("canvas-error-text")
+                            .text_size(gpui_kit::px(type_.label))
+                            .text_color(ink(palette.error)),
+                    ),
                 ),
         )
         .child(
-            Button::new("canvas-error-dismiss")
-                .label("\u{00d7}")
-                .small()
-                .compact()
-                .tooltip("Dismiss error banner")
-                .on_click(cx.listener(
-                    |this: &mut Workbench,
-                     _: &ClickEvent,
-                     _: &mut Window,
-                     cx: &mut Context<Workbench>| {
-                        this.last_error = None;
-                        cx.notify();
-                    },
-                )),
+            div().flex_shrink_0().child(
+                Button::new("canvas-error-dismiss")
+                    .label("\u{00d7}")
+                    .small()
+                    .compact()
+                    .tooltip("Dismiss error banner")
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         _: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            this.last_error = None;
+                            cx.notify();
+                        },
+                    )),
+            ),
         )
 }
 
@@ -55915,6 +55995,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         waveform_expr_error,
         waveform_family_error,
         waveform_stats,
+        waveform_plot_size,
         project_open,
         wire_drag,
         wire_creation_preview,
@@ -56369,6 +56450,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                         expr_error: waveform_expr_error,
                         family_error: waveform_family_error,
                         stats: waveform_stats,
+                        plot_size: waveform_plot_size,
                         project_open,
                     },
                     cx,
@@ -57915,6 +57997,7 @@ struct WaveformPanels<'a> {
     expr_error: Option<&'a str>,
     family_error: Option<&'a str>,
     stats: Option<&'a WaveformStatsReadout>,
+    plot_size: (f32, f32),
     project_open: bool,
 }
 
@@ -57939,6 +58022,7 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         expr_error,
         family_error,
         stats,
+        plot_size,
         project_open,
     } = panels;
     // The statistics readout sits directly under the controls row and
@@ -57949,7 +58033,7 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         .flex_col()
         .gap(gpui_kit::px(space.md))
         .p(gpui_kit::px(space.lg))
-        .child(waveform_plot(view, cx))
+        .child(waveform_plot(view, plot_size, cx))
         .child(waveform_cursor_strip(view))
         .child(waveform_controls(view, stats.is_some(), cx));
     if let Some(stats) = stats {
@@ -58899,10 +58983,13 @@ fn waveform_controls(
 /// their primary trace. In every other mode (Strips, log scale, or any
 /// overlay) family rendering falls back to the primary run alone, and
 /// cursors and measurements always operate on the primary run.
-fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
+fn waveform_plot(
+    view: &WaveformView,
+    plot_size: (f32, f32),
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
     let palette = ds::active_palette();
-    let width = metrics.waveform_width;
-    let height = metrics.waveform_height;
+    let (width, height) = plot_size;
     let eye = view.in_eye_mode();
     let phase_mode = view.in_phase_mode();
     let histogram_mode = view.in_histogram_mode();
@@ -59043,8 +59130,13 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
                 plot = plot.child(
                     Label::new(line.label.clone())
                         .id(format!("waveform-tick-x-{index}"))
+                        .whitespace_nowrap()
                         .absolute()
-                        .left(gpui_kit::px(line.coord + space.hairline))
+                        .left(gpui_kit::px(
+                            line.coord
+                                .max(PLOT_PADDING + space.hairline)
+                                .min((width - 48.0).max(PLOT_PADDING)),
+                        ))
                         .top(gpui_kit::px(height - PLOT_PADDING + space.hairline))
                         .text_size(gpui_kit::px(type_.caption))
                         .text_color(ink(palette.muted)),
@@ -59073,9 +59165,15 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
                 plot = plot.child(
                     Label::new(line.label.clone())
                         .id(format!("waveform-tick-y-{index}"))
+                        .whitespace_nowrap()
+                        .px(gpui_kit::px(2.0))
+                        .bg(wash(palette.canvas, 0xCC))
                         .absolute()
-                        .left(gpui_kit::px(space.xs))
-                        .top(gpui_kit::px((line.coord - space.sm).max(0.0)))
+                        .left(gpui_kit::px(space.hairline))
+                        .top(gpui_kit::px((line.coord - 13.0).clamp(
+                            space.hairline,
+                            (height - PLOT_PADDING - 15.0).max(space.hairline),
+                        )))
                         .text_size(gpui_kit::px(type_.caption))
                         .text_color(ink(palette.muted)),
                 );
@@ -59651,6 +59749,7 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
                 .child(
                     Label::new(waveform_strip_label(strip, view.scale_mode(), unit, true))
                         .id(format!("waveform-strip-{}-max", strip.signal))
+                        .whitespace_nowrap()
                         .absolute()
                         .left(gpui_kit::px(label_left))
                         .top(gpui_kit::px(y_pixel(strip.y_max)))
@@ -59660,6 +59759,7 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
                 .child(
                     Label::new(waveform_strip_label(strip, view.scale_mode(), unit, false))
                         .id(format!("waveform-strip-{}-min", strip.signal))
+                        .whitespace_nowrap()
                         .absolute()
                         .left(gpui_kit::px(label_left))
                         .top(gpui_kit::px(
@@ -59709,6 +59809,7 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
         plot = plot.child(
             Label::new(format!("{} {}", id.label(), metric(x)))
                 .id(format!("waveform-cursor-label-{}", id.key()))
+                .whitespace_nowrap()
                 .absolute()
                 .left(gpui_kit::px((px + space.xs).min(width - 72.0)))
                 .top(gpui_kit::px(
@@ -60427,6 +60528,7 @@ fn instance_box(
             .child(
                 Label::new(name.clone())
                     .id(format!("schematic-instance-{name}-title"))
+                    .whitespace_nowrap()
                     .font_weight(type_.weight_semibold.into())
                     .text_size(gpui_kit::px(type_.label)),
             ),
@@ -60455,6 +60557,7 @@ fn instance_box(
                 .child(
                     Label::new(subtitle)
                         .id(format!("schematic-instance-{name}-model"))
+                        .whitespace_nowrap()
                         .text_size(gpui_kit::px(type_.caption))
                         .text_color(ink(palette.muted)),
                 ),
@@ -60636,6 +60739,7 @@ fn pin_annotation(
             instance.name(),
             pin.index()
         ))
+        .whitespace_nowrap()
         .absolute()
         .left(gpui_kit::px(x))
         .top(gpui_kit::px(y))
@@ -63686,37 +63790,52 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     if let Some(error) = last_error {
         panel = panel.child(
             div()
-                .m(gpui_kit::px(space.md))
-                .p(gpui_kit::px(space.sm))
-                .rounded(gpui_kit::px(radii.md))
-                .border(gpui_kit::px(space.hairline))
-                .border_color(ink(palette.error))
-                .bg(wash(palette.error, ds::alpha::FAINT))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(gpui_kit::px(space.xs))
+                .w_full()
+                .min_w(gpui_kit::px(space.zero))
+                .px(gpui_kit::px(space.md))
+                .pt(gpui_kit::px(space.md))
                 .child(
-                    Label::new(format!("error: {error}"))
-                        .id("inspector-error")
-                        .text_size(gpui_kit::px(type_.label))
-                        .text_color(ink(palette.error)),
-                )
-                .child(
-                    Button::new("inspector-error-dismiss")
-                        .label("Dismiss")
-                        .compact()
-                        .tooltip("Clear this message")
-                        .on_click(cx.listener(
-                            |this: &mut Workbench,
-                             _: &ClickEvent,
-                             _: &mut Window,
-                             cx: &mut Context<Workbench>| {
-                                this.last_error = None;
-                                cx.notify();
-                            },
-                        )),
+                    div()
+                        .w_full()
+                        .min_w(gpui_kit::px(space.zero))
+                        .p(gpui_kit::px(space.sm))
+                        .rounded(gpui_kit::px(radii.md))
+                        .border(gpui_kit::px(space.hairline))
+                        .border_color(ink(palette.error))
+                        .bg(wash(palette.error, ds::alpha::FAINT))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(gpui_kit::px(space.xs))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(gpui_kit::px(space.zero))
+                                .child(
+                                    Label::new(format!("error: {error}"))
+                                        .id("inspector-error")
+                                        .text_size(gpui_kit::px(type_.label))
+                                        .text_color(ink(palette.error)),
+                                ),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new("inspector-error-dismiss")
+                                    .label("Dismiss")
+                                    .compact()
+                                    .tooltip("Clear this message")
+                                    .on_click(cx.listener(
+                                        |this: &mut Workbench,
+                                         _: &ClickEvent,
+                                         _: &mut Window,
+                                         cx: &mut Context<Workbench>| {
+                                            this.last_error = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                            ),
+                        ),
                 ),
         );
     }
@@ -66932,9 +67051,12 @@ mod tests {
         let (window, _content) = open_waveform_window(cx, linear_waveform_results());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            let bounds = window.find("waveform-plot").bounds();
+            let mid_x = f32::from(bounds.size.width) * 0.5;
+            let mid_y = f32::from(bounds.size.height) * 0.5;
             // Engineering x = 1.5: snap rounds to the nearest sample, and a
             // tie picks the lower index (1).
-            window.click_at("waveform-plot", point(px(260.0), px(160.0)), cx);
+            window.click_at("waveform-plot", point(px(mid_x), px(mid_y)), cx);
             assert_eq!(window.find("waveform-cursor-a-x").value(), Some("A 1"));
             let row = window
                 .find("waveform-readout-v(in)")
@@ -66945,7 +67067,7 @@ mod tests {
 
             // Free placement keeps the pointer X and interpolates the value.
             window.click("waveform-cursor-snap", cx);
-            window.click_at("waveform-plot", point(px(260.0), px(160.0)), cx);
+            window.click_at("waveform-plot", point(px(mid_x), px(mid_y)), cx);
             assert_eq!(window.find("waveform-cursor-a-x").value(), Some("A 1.5"));
             let row = window
                 .find("waveform-readout-v(in)")
@@ -66955,16 +67077,29 @@ mod tests {
             assert!(row.contains("A 15*"), "interpolated value marked: {row}");
 
             // Dragging the plot tracks the pointer to the release position.
-            let bounds = window.find("waveform-plot").bounds();
-            let from = point(bounds.origin.x + px(100.0), bounds.origin.y + px(160.0));
-            let to = point(bounds.origin.x + px(300.0), bounds.origin.y + px(160.0));
+            let inner_w = (f32::from(bounds.size.width) - 2.0 * PLOT_PADDING).max(1.0);
+            let from = point(
+                bounds.origin.x + px(PLOT_PADDING + inner_w * 0.16),
+                bounds.origin.y + px(mid_y),
+            );
+            let to = point(
+                bounds.origin.x + px(PLOT_PADDING + inner_w * 0.58),
+                bounds.origin.y + px(mid_y),
+            );
             window.drag(from, to, cx);
             let label = window
                 .find("waveform-cursor-a-x")
                 .value()
                 .expect("cursor label")
                 .to_string();
-            assert!(label.starts_with("A 1.73"), "{label}");
+            let dragged_x: f64 = label
+                .strip_prefix("A ")
+                .and_then(|rest| rest.parse().ok())
+                .unwrap_or_else(|| panic!("expected numeric A readout, got {label}"));
+            assert!(
+                dragged_x > 1.65 && dragged_x < 1.85,
+                "expected dragged x around ~1.74, got {label}"
+            );
         })
         .unwrap();
     }
@@ -142865,13 +143000,50 @@ END LIBRARY
     #[gpui_kit::test]
     fn window_at_1024x700_has_zero_toolbar_dock_and_status_overlap(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        // Empty startup hides the "no editable schematic" sub-row and styles primary buttons in accent blue.
+        let (empty_window, _) = open_workbench(cx, Workbench::new(None, None));
+        cx.update_window(empty_window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("palette-hint").is_none(),
+                "empty workbench should not display 'no editable schematic'"
+            );
+            assert_eq!(
+                gpui_kit::component::Theme::global(cx).colors.primary,
+                gpui_kit::Hsla::from(ink(ds::DARK_PALETTE.accent)),
+                "Dark theme primary buttons must use accent color"
+            );
+        })
+        .unwrap();
+
         let root = root_with_fixture();
-        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        LayoutStore::save_at(root.path(), 0, &fixture_layout()).expect("save layout");
+        let results = icstudio_results::ResultSet::new(
+            icstudio_results::RunManifest {
+                run_id: "inverter_pulse-tran-021dd8e9".to_string(),
+                project_id: "0123456789abcdef0123456789abcdef".to_string(),
+                project_revision: 1,
+                analysis: "transient".to_string(),
+                input_hash: "wave".to_string(),
+                solver: "icstudio-reference".to_string(),
+                solver_version: "0.1.0".to_string(),
+            },
+            [icstudio_results::Signal {
+                name: "v(out)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 1e-8, 2e-8],
+                values: vec![0.0, 0.9, 1.8],
+            }],
+        )
+        .expect("long-name results");
+        let workbench = Workbench::open_schematic(root.path(), "amp")
+            .expect("open schematic")
+            .with_results(results);
         let component_mode = match workbench.theme_mode() {
             ds::ThemeMode::Dark => gpui_kit::component::ThemeMode::Dark,
             ds::ThemeMode::Light => gpui_kit::component::ThemeMode::Light,
         };
-        let (window, _content) = cx.update(|cx| {
+        let (window, content) = cx.update(|cx| {
             gpui_kit::component::Theme::change(component_mode, None, cx);
             gpui_kit::open_window(
                 WindowOptions {
@@ -142904,13 +143076,40 @@ END LIBRARY
             window.render_frame(cx);
             assert!(window.find("toolbar-overflow-menu").visible());
             assert!(window.find("hierarchy-mode-toggle").visible());
+            window.click("toolbar-overflow", cx);
 
+            // Dock tab strip stays pinned cleanly below the LEFT header.
             let dock_bounds = window.find("dock-left").bounds();
             let tabs_bounds = window.find("sidebar-tabs").bounds();
             assert!(
                 tabs_bounds.origin.x + tabs_bounds.size.width
                     <= dock_bounds.origin.x + dock_bounds.size.width,
                 "sidebar tabs overflowed dock-left: tabs={tabs_bounds:?}, dock={dock_bounds:?}"
+            );
+            assert!(
+                tabs_bounds.origin.y >= dock_bounds.origin.y + px(space.xxl),
+                "sidebar tabs collided with LEFT header: tabs={tabs_bounds:?}, dock={dock_bounds:?}"
+            );
+
+            // Responsive waveform plot fits cleanly inside the ~484px centre pane at 1024px.
+            window.click("doc-tab-waveform", cx);
+            window.render_frame(cx);
+            let plot_bounds = window.find("waveform-plot").bounds();
+            let right_dock_left = window.find("dock-right").bounds().origin.x;
+            assert!(
+                plot_bounds.origin.x + plot_bounds.size.width <= right_dock_left,
+                "waveform plot overflowed right edge at 1024px: {plot_bounds:?} vs dock_right={right_dock_left:?}"
+            );
+
+            // Open 3rd design tab (Layout) alongside Schematic + long-named Waveform -> [Split] never clips.
+            window.click("sidebar-tab-hierarchy", cx);
+            window.click("hierarchy-layout-chip", cx);
+            window.render_frame(cx);
+            let split_bounds = window.find("doc-tab-split").bounds();
+            assert!(window.find("doc-tab-split").visible());
+            assert!(
+                split_bounds.origin.x + split_bounds.size.width <= right_dock_left,
+                "[Split] clipped at 1024px with 3 tabs: {split_bounds:?} vs dock_right={right_dock_left:?}"
             );
 
             let mode_bounds = window.find("status-mode").bounds();
@@ -142928,6 +143127,7 @@ END LIBRARY
                 zoom_bounds.origin.x + zoom_bounds.size.width <= max_width,
                 "status-zoom exceeded 1024px: {zoom_bounds:?}"
             );
+            let _ = content;
         })
         .unwrap();
     }
