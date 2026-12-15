@@ -186,12 +186,12 @@ fn adaptive_tolerances_follow_the_accuracy_mode() {
 fn adaptive_tran_on_the_rc_fixture_counts_steps_and_matches_fixed_final() {
     let root = rc_project();
     // tau = 1 ms, edge at 1 ms: step 10 us, stop 1 ms + 5 tau.
-    let fixed = run_simulation(&root, &SimulationRequest::tran("rc", 1e-5, 6e-3)).unwrap();
-    let adaptive = run_simulation(
+    let fixed = run_simulation(
         &root,
-        &SimulationRequest::tran("rc", 1e-5, 6e-3).with_adaptive(true),
+        &SimulationRequest::tran("rc", 1e-5, 6e-3).with_adaptive(false),
     )
     .unwrap();
+    let adaptive = run_simulation(&root, &SimulationRequest::tran("rc", 1e-5, 6e-3)).unwrap();
     println!(
         "fixed points={} adaptive={:?}",
         fixed.sweep().unwrap().points,
@@ -209,7 +209,7 @@ fn adaptive_tran_on_the_rc_fixture_counts_steps_and_matches_fixed_final() {
     assert!(counters.min_step <= counters.max_step);
     assert!(counters.max_step > 0.0);
     let json = adaptive.to_json();
-    assert!(json.contains("\"solver\":\"dense\""), "{json}");
+    assert!(json.contains("\"solver\":\"sparse-lu\""), "{json}");
     assert!(json.contains("\"adaptive\":{\"accepted\":"), "{json}");
     assert!(json.contains("\"rejected\":"), "{json}");
     assert!(json.contains("\"minStep\":"), "{json}");
@@ -274,13 +274,16 @@ fn adaptive_on_a_non_tran_analysis_is_a_request_error() {
 }
 
 #[test]
-fn request_defaults_are_dense_and_fixed_step() {
-    let request = SimulationRequest::op("inverter");
-    assert_eq!(request.solver, SolverKind::Dense);
-    assert!(!request.adaptive);
-    let request = SimulationRequest::tran("inverter", 1e-11, 1e-9)
+fn request_defaults_are_sparse_lu_and_adaptive_for_tran() {
+    let op_request = SimulationRequest::op("inverter");
+    assert_eq!(op_request.solver, SolverKind::SparseLu);
+    assert!(!op_request.adaptive);
+    let tran_default = SimulationRequest::tran("inverter", 1e-11, 1e-9);
+    assert_eq!(tran_default.solver, SolverKind::SparseLu);
+    assert!(tran_default.adaptive);
+    let request = tran_default
         .with_solver(SolverKind::Sparse)
-        .with_adaptive(true);
+        .with_adaptive(false);
     assert_eq!(request.solver, SolverKind::Sparse);
-    assert!(request.adaptive);
+    assert!(!request.adaptive);
 }

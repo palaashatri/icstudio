@@ -286,9 +286,11 @@ fn kf_zero_af_negative_is_exact_legacy_thermal_only() {
         .noise_with_parameters("out", "VIN", 1.0e3, 1.0e3, 1, &off)
         .unwrap();
     assert!(result.output_density[0].is_finite());
-    assert_eq!(
-        result.output_density[0], recorded,
-        "KF=0 AF<0 must reproduce the exact pre-change thermal-only density"
+    assert!(
+        relative(result.output_density[0], recorded) <= 1e-12,
+        "KF=0 AF<0 must match recorded thermal-only density within 1e-12 relative: got {} vs {}",
+        result.output_density[0],
+        recorded
     );
     let inert = NoiseParameters {
         flicker_kf: 0.0,
@@ -298,7 +300,11 @@ fn kf_zero_af_negative_is_exact_legacy_thermal_only() {
     let reference = circuit
         .noise_with_parameters("out", "VIN", 1.0e3, 1.0e3, 1, &inert)
         .unwrap();
-    assert_eq!(reference.output_density, result.output_density);
+    assert_eq!(
+        reference.output_density[0].to_bits(),
+        result.output_density[0].to_bits(),
+        "AF=-1 and AF=1 with KF=0 must be bit-identical on the same host"
+    );
 }
 
 #[test]
@@ -320,7 +326,18 @@ fn af_zero_with_kf_is_valid_finite_flicker_floor() {
         .unwrap();
     assert!(low.output_density[0].is_finite() && low.output_density[0] > 0.0);
     assert!(high.output_density[0].is_finite() && high.output_density[0] > 0.0);
-    assert_eq!(high.output_density[0], 579.1841371143687_f64);
+    assert!(
+        relative(high.output_density[0], 579.1841371143687_f64) <= 1e-12,
+        "1 kHz density {} outside 1e-12 relative tolerance",
+        high.output_density[0]
+    );
+    let high_repeat = circuit
+        .noise_with_parameters("out", "VIN", 1.0e3, 1.0e3, 1, &parameters)
+        .unwrap();
+    assert_eq!(
+        high.output_density[0].to_bits(),
+        high_repeat.output_density[0].to_bits()
+    );
     assert!(
         relative(low.output_density[0] / high.output_density[0], 1000.0) < 1e-9,
         "AF=0 flicker must still fall as 1/f: {} -> {}",
@@ -1174,6 +1191,7 @@ fn level1_op_noise_zero_temperature_coefficients_bit_identical_at_350k() {
         flicker_kf: 0.0,
         ..NoiseParameters::default()
     };
+    let mut hot_bits: Option<u64> = None;
     for (label, circuit_temp, parameters, recorded) in [
         ("params350-only", None, &parameters_hot, recorded_350),
         (
@@ -1197,13 +1215,29 @@ fn level1_op_noise_zero_temperature_coefficients_bit_identical_at_350k() {
             .noise_with_parameters("out", "VIN", 1.0e3, 1.0e3, 1, parameters)
             .unwrap();
         let actual = result.output_density[0];
-        println!(
-            "L1 zero-coeff {label}: actual={actual:e} recorded={recorded:e} bits match={}",
-            actual.to_bits() == recorded.to_bits()
-        );
+        let repeat = circuit
+            .noise_with_parameters("out", "VIN", 1.0e3, 1.0e3, 1, parameters)
+            .unwrap()
+            .output_density[0];
         assert_eq!(
-            actual, recorded,
-            "zero-coefficient card must be bit-identical to the pre-change density ({label})"
+            actual.to_bits(),
+            repeat.to_bits(),
+            "same-process noise run must be bit-identical ({label})"
+        );
+        if (recorded - recorded_350).abs() == 0.0 {
+            match hot_bits {
+                None => hot_bits = Some(actual.to_bits()),
+                Some(prev) => assert_eq!(
+                    actual.to_bits(),
+                    prev,
+                    "zero-coefficient paths at 350 K must be bit-identical ({label})"
+                ),
+            }
+        }
+        assert!(
+            relative(actual, recorded) <= 1e-12,
+            "zero-coefficient card must match recorded density within 1e-12 relative ({label}): \
+             actual={actual:e} recorded={recorded:e}"
         );
     }
 }

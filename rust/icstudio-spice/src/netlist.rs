@@ -13,6 +13,7 @@
 //! see its documentation for the (exact) precedence and bounds.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use icstudio_models::{Bsim4Subset, DeviceModel, DeviceModelPackage};
 use icstudio_netlist::{DeviceKind, Instance, Netlist};
@@ -472,6 +473,7 @@ fn check_instance_parameters(instance: &Instance) -> Result<(), SimError> {
         DeviceKind::VoltageSource | DeviceKind::CurrentSource => &["waveform", "ac", "acphase"],
         DeviceKind::Resistor | DeviceKind::Capacitor | DeviceKind::Subcircuit => &[],
     };
+    let mut seen_folded: BTreeMap<String, &str> = BTreeMap::new();
     for key in instance.parameters.keys() {
         if !allowed.iter().any(|name| key.eq_ignore_ascii_case(name)) {
             let allowed_text = if allowed.is_empty() {
@@ -481,6 +483,14 @@ fn check_instance_parameters(instance: &Instance) -> Result<(), SimError> {
             };
             return Err(SimError(format!(
                 "instance '{}' ({}) has unknown parameter '{key}'; allowed parameters are: {allowed_text}",
+                instance.name,
+                instance.kind.canonical_name()
+            )));
+        }
+        let folded = key.to_ascii_lowercase();
+        if let Some(first) = seen_folded.insert(folded, key.as_str()) {
+            return Err(SimError(format!(
+                "instance '{}' ({}) has duplicate parameter '{key}' (already set as '{first}')",
                 instance.name,
                 instance.kind.canonical_name()
             )));
@@ -1236,9 +1246,7 @@ pub fn parse_bsim4_model_card(line: &str) -> Result<(String, Bsim4Subset), SimEr
                 }
             }
             "VERSION" => {
-                return Err(SimError(format!(
-                    "unsupported VERSION={raw} in BSIM4 model '{name}': the BSIM4-subset card declares no BSIM4 version and is not BSIM4-conformant, so no VERSION value can be accepted for it; omit VERSION"
-                )));
+                validate_bsim4_version(&name, raw)?;
             }
             "TNOM" => {
                 let value = bsim4_model_value(&name, key, raw)?;
@@ -1644,6 +1652,490 @@ pub fn parse_diode_model_card(line: &str) -> Result<(String, DiodeModel), SimErr
         )));
     }
     Ok((name, model))
+}
+
+/// Validates a BSIM4 `VERSION` parameter (`4.0..=4.8`, such as `4.5`, `4.5.0`,
+/// or `4.8.2`), rejecting non-BSIM4 versions such as `3.1`, negative numbers,
+/// or non-numeric strings.
+fn validate_bsim4_version(model_name: &str, raw: &str) -> Result<(), SimError> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if !(2..=3).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(SimError(format!(
+            "unsupported VERSION={raw} in BSIM4 model '{model_name}': expected a BSIM4 version in 4.0..=4.8 (such as 4.5, 4.5.0, or 4.8.2)"
+        )));
+    }
+    let Ok(major) = parts[0].parse::<u32>() else {
+        return Err(SimError(format!(
+            "unsupported VERSION={raw} in BSIM4 model '{model_name}': expected a BSIM4 version in 4.0..=4.8"
+        )));
+    };
+    let Ok(minor) = parts[1].parse::<u32>() else {
+        return Err(SimError(format!(
+            "unsupported VERSION={raw} in BSIM4 model '{model_name}': expected a BSIM4 version in 4.0..=4.8"
+        )));
+    };
+    if major != 4 || minor > 8 || (parts.len() == 3 && parts[2].parse::<u32>().is_err()) {
+        return Err(SimError(format!(
+            "unsupported VERSION={raw} in BSIM4 model '{model_name}': expected a BSIM4 version in 4.0..=4.8 (such as 4.5, 4.5.0, or 4.8.2)"
+        )));
+    }
+    Ok(())
+}
+
+/// Extracted `.model` cards from a SPICE deck alongside the cleaned circuit
+/// text with claimed `.model` cards (and their `+` continuations) blanked so
+/// original line numbers are preserved for downstream structural errors.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExtractedModels {
+    pub cleaned_text: String,
+    pub diodes: BTreeMap<String, DiodeModel>,
+    pub level1: BTreeMap<String, MosfetModel>,
+    pub bsim4: BTreeMap<String, Bsim4Subset>,
+}
+
+/// Expands `.lib <file> <section>` and `.include <file>` directives in SPICE
+/// deck text.
+///
+/// Paths are resolved relative to `base_dir` (when provided). Only the lines
+/// inside `.lib <section> ... .endl` (case-insensitive section match, e.g.
+/// `tt`, `ff`, `ss`, `fs`, `sf`) are included from a library file, with nested
+/// `.lib` / `.include` calls expanded recursively up to depth 16 and guarded
+/// against cycles.
+pub fn expand_lib_directives(text: &str, base_dir: Option<&Path>) -> Result<String, SimError> {
+    let mut stack: Vec<PathBuf> = Vec::new();
+    let mut output = Vec::new();
+    expand_lines_into(text, base_dir, &mut stack, &mut output)?;
+    Ok(output.join("\n"))
+}
+
+fn expand_lines_into(
+    text: &str,
+    base_dir: Option<&Path>,
+    stack: &mut Vec<PathBuf>,
+    output: &mut Vec<String>,
+) -> Result<(), SimError> {
+    const MAX_LIB_DEPTH: usize = 16;
+    if stack.len() > MAX_LIB_DEPTH {
+        return Err(SimError(format!(
+            ".lib include depth exceeded {MAX_LIB_DEPTH} levels"
+        )));
+    }
+    for raw in text.lines() {
+        let code = raw.split(';').next().unwrap_or_default().trim();
+        if code.is_empty() || code.starts_with('*') {
+            output.push(raw.to_string());
+            continue;
+        }
+        let tokens = tokenize_directive(code);
+        if tokens.is_empty() {
+            output.push(raw.to_string());
+            continue;
+        }
+        if tokens[0].eq_ignore_ascii_case(".endl") {
+            return Err(SimError(
+                "unexpected '.endl' outside a '.lib' section".to_string(),
+            ));
+        }
+        if tokens[0].eq_ignore_ascii_case(".lib") {
+            if tokens.len() != 3 {
+                return Err(SimError(format!(
+                    ".lib directive requires '.lib <file> <section>', got '{code}'"
+                )));
+            }
+            let file_path = resolve_directive_path(base_dir, &tokens[1]);
+            let section_lines = read_lib_section(&file_path, &tokens[2], stack)?;
+            let child_base = file_path.parent();
+            let canonical = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+            stack.push(canonical);
+            let res = expand_lines_into(&section_lines.join("\n"), child_base, stack, output);
+            stack.pop();
+            res?;
+            continue;
+        }
+        if tokens[0].eq_ignore_ascii_case(".include") {
+            if tokens.len() != 2 {
+                return Err(SimError(format!(
+                    ".include directive requires '.include <file>', got '{code}'"
+                )));
+            }
+            let file_path = resolve_directive_path(base_dir, &tokens[1]);
+            let canonical = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+            if stack.contains(&canonical) {
+                return Err(SimError(format!(
+                    "cyclic .include directive referencing '{}'",
+                    file_path.display()
+                )));
+            }
+            let content = std::fs::read_to_string(&file_path).map_err(|error| {
+                SimError(format!(
+                    "cannot read .include file '{}': {error}",
+                    file_path.display()
+                ))
+            })?;
+            let child_base = file_path.parent();
+            stack.push(canonical);
+            let res = expand_lines_into(&content, child_base, stack, output);
+            stack.pop();
+            res?;
+            continue;
+        }
+        output.push(raw.to_string());
+    }
+    Ok(())
+}
+
+fn resolve_directive_path(base_dir: Option<&Path>, raw_path: &str) -> PathBuf {
+    let candidate = Path::new(raw_path);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else if let Some(dir) = base_dir {
+        dir.join(candidate)
+    } else {
+        candidate.to_path_buf()
+    }
+}
+
+fn read_lib_section(
+    path: &Path,
+    target_section: &str,
+    stack: &[PathBuf],
+) -> Result<Vec<String>, SimError> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if stack.contains(&canonical) {
+        return Err(SimError(format!(
+            "cyclic .lib directive referencing '{}'",
+            path.display()
+        )));
+    }
+    let content = std::fs::read_to_string(path).map_err(|error| {
+        SimError(format!(
+            "cannot read .lib file '{}': {error}",
+            path.display()
+        ))
+    })?;
+    let mut sections_seen: Vec<String> = Vec::new();
+    let mut block_depth = 0usize;
+    let mut in_target = false;
+    let mut found = false;
+    let mut collected = Vec::new();
+
+    for raw in content.lines() {
+        let code = raw.split(';').next().unwrap_or_default().trim();
+        let tokens = if code.is_empty() || code.starts_with('*') {
+            Vec::new()
+        } else {
+            tokenize_directive(code)
+        };
+        if block_depth == 0 {
+            if tokens
+                .first()
+                .is_some_and(|head| head.eq_ignore_ascii_case(".lib"))
+                && tokens.len() == 2
+            {
+                let sec = &tokens[1];
+                sections_seen.push(sec.clone());
+                block_depth = 1;
+                if sec.eq_ignore_ascii_case(target_section) {
+                    in_target = true;
+                    found = true;
+                }
+            }
+            continue;
+        }
+        if tokens
+            .first()
+            .is_some_and(|head| head.eq_ignore_ascii_case(".endl"))
+        {
+            block_depth -= 1;
+            if block_depth == 0 {
+                in_target = false;
+            }
+            continue;
+        }
+        if tokens
+            .first()
+            .is_some_and(|head| head.eq_ignore_ascii_case(".lib"))
+            && tokens.len() == 2
+        {
+            block_depth += 1;
+            if in_target {
+                collected.push(raw.to_string());
+            }
+            continue;
+        }
+        if in_target {
+            collected.push(raw.to_string());
+        }
+    }
+
+    if block_depth > 0 {
+        return Err(SimError(format!(
+            "unterminated .lib section in '{}'",
+            path.display()
+        )));
+    }
+    if !found {
+        let available = if sections_seen.is_empty() {
+            "none".to_string()
+        } else {
+            sections_seen.join(", ")
+        };
+        return Err(SimError(format!(
+            "unknown .lib section '{target_section}' in '{}'; available: {available}",
+            path.display()
+        )));
+    }
+    Ok(collected)
+}
+
+fn tokenize_directive(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            let quote = chars.next().unwrap();
+            let mut token = String::new();
+            for ch in chars.by_ref() {
+                if ch == quote {
+                    break;
+                }
+                token.push(ch);
+            }
+            tokens.push(token);
+            continue;
+        }
+        let mut token = String::new();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_whitespace() {
+                break;
+            }
+            token.push(ch);
+            chars.next();
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
+/// Extracts diode (`D`), Level-1 (`NMOS`/`PMOS`), and BSIM4 (`NMOS`/`PMOS`
+/// with `LEVEL=54`) `.model` cards (including physical `+` continuation lines)
+/// from SPICE deck text, blanking claimed lines so structural line numbers
+/// are preserved.
+pub fn extract_deck_models(text: &str) -> Result<ExtractedModels, SimError> {
+    let physical: Vec<&str> = text.lines().collect();
+    let mut cleaned: Vec<String> = Vec::with_capacity(physical.len());
+    let mut diodes = BTreeMap::new();
+    let mut level1 = BTreeMap::new();
+    let mut bsim4 = BTreeMap::new();
+    let mut index = 0usize;
+
+    while index < physical.len() {
+        let raw = physical[index];
+        let code = raw.split(';').next().unwrap_or_default();
+        let trimmed = code.trim();
+        let Some(card_kind) = classify_model_header(trimmed) else {
+            cleaned.push(raw.to_string());
+            index += 1;
+            continue;
+        };
+
+        // Gather the logical `.model` card and any physical `+` continuation lines
+        // (skipping intervening blank/`*` comment lines only if another `+`
+        // continuation line follows them).
+        let mut block = vec![code.to_string()];
+        let mut end = index + 1;
+        while end < physical.len() {
+            let mut probe = end;
+            while probe < physical.len() {
+                let probe_code = physical[probe].split(';').next().unwrap_or_default().trim();
+                if probe_code.is_empty() || probe_code.starts_with('*') {
+                    probe += 1;
+                    continue;
+                }
+                break;
+            }
+            if probe < physical.len() {
+                let probe_code = physical[probe].split(';').next().unwrap_or_default().trim();
+                if probe_code.starts_with('+') {
+                    for line in physical.iter().take(probe + 1).skip(end) {
+                        block.push(line.split(';').next().unwrap_or_default().to_string());
+                    }
+                    end = probe + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let joined_for_detect = join_continuation_lines(&block);
+        match card_kind {
+            ModelCardKind::Diode => {
+                let (name, card) = parse_diode_model_card(&joined_for_detect)?;
+                if diodes.insert(name.clone(), card).is_some() {
+                    return Err(SimError(format!("duplicate diode model '{name}'")));
+                }
+            }
+            ModelCardKind::Mosfet => {
+                if has_level_54(&joined_for_detect) {
+                    let logical_multiline = block.join("\n");
+                    let (name, card) = parse_bsim4_model_card(&logical_multiline)?;
+                    if bsim4.insert(name.clone(), card).is_some() {
+                        return Err(SimError(format!("duplicate BSIM4 model '{name}'")));
+                    }
+                } else {
+                    let (name, card) = parse_level1_model_card(&joined_for_detect)?;
+                    if level1.insert(name.clone(), card).is_some() {
+                        return Err(SimError(format!("duplicate level-1 model '{name}'")));
+                    }
+                }
+            }
+        }
+        for _ in index..end {
+            cleaned.push(String::new());
+        }
+        index = end;
+    }
+
+    Ok(ExtractedModels {
+        cleaned_text: cleaned.join("\n"),
+        diodes,
+        level1,
+        bsim4,
+    })
+}
+
+/// Folds extracted `.model` cards into `models`, refusing collisions with any
+/// existing model name in `models`.
+pub fn merge_extracted_models(
+    mut models: DeviceModelPackage,
+    extracted: &ExtractedModels,
+) -> Result<DeviceModelPackage, SimError> {
+    for (name, card) in &extracted.diodes {
+        if models.models.contains_key(name) {
+            return Err(SimError(format!(
+                "diode model '{name}' collides with an existing model in model package '{}'",
+                models.name
+            )));
+        }
+        models
+            .models
+            .insert(name.clone(), DeviceModel::Diode(*card));
+    }
+    for (name, card) in &extracted.level1 {
+        if models.models.contains_key(name) {
+            return Err(SimError(format!(
+                "level-1 model '{name}' collides with an existing model in model package '{}'",
+                models.name
+            )));
+        }
+        models
+            .models
+            .insert(name.clone(), DeviceModel::Level1(*card));
+    }
+    for (name, card) in &extracted.bsim4 {
+        if models.models.contains_key(name) {
+            return Err(SimError(format!(
+                "BSIM4 model '{name}' collides with an existing model in model package '{}'",
+                models.name
+            )));
+        }
+        models
+            .models
+            .insert(name.clone(), DeviceModel::Bsim4(*card));
+    }
+    Ok(models)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelCardKind {
+    Diode,
+    Mosfet,
+}
+
+fn classify_model_header(trimmed: &str) -> Option<ModelCardKind> {
+    if trimmed.starts_with('*') {
+        return None;
+    }
+    let normalized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c == '(' || c == ')' || c == ',' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut tokens = normalized.split_whitespace();
+    if !tokens
+        .next()
+        .is_some_and(|head| head.eq_ignore_ascii_case(".model"))
+    {
+        return None;
+    }
+    let _name = tokens.next()?;
+    let model_type = tokens.next()?;
+    if model_type.eq_ignore_ascii_case("D") {
+        Some(ModelCardKind::Diode)
+    } else if model_type.eq_ignore_ascii_case("NMOS") || model_type.eq_ignore_ascii_case("PMOS") {
+        Some(ModelCardKind::Mosfet)
+    } else {
+        None
+    }
+}
+
+fn join_continuation_lines(lines: &[String]) -> String {
+    let mut joined = String::new();
+    for raw in lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('*') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('+') {
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(rest.trim_start());
+        } else {
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(trimmed);
+        }
+    }
+    joined
+}
+
+fn has_level_54(logical: &str) -> bool {
+    let normalized: String = logical
+        .chars()
+        .map(|c| {
+            if c == '(' || c == ')' || c == ',' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let spaced_eq = normalized.replace('=', " = ");
+    let tokens: Vec<&str> = spaced_eq.split_whitespace().collect();
+    let mut i = 3usize;
+    while i + 2 < tokens.len() {
+        if tokens[i].eq_ignore_ascii_case("LEVEL") && tokens[i + 1] == "=" {
+            return tokens[i + 2] == "54";
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -2160,5 +2652,155 @@ mod tests {
         let vd_verilog_a = circuit.operating_point().unwrap().voltage("out").unwrap();
         check(vd_verilog_a, "from_netlist_with_verilog_a");
         assert_eq!(vd_verilog_a, vd_package);
+    }
+
+    #[test]
+    fn bsim4_version_4_0_to_4_8_parses_and_simulates_sky130_inverter() {
+        for version in ["4.0", "4.5", "4.5.0", "4.8", "4.8.2"] {
+            let deck = format!(
+                "sky130 inv\n\
+                 .model sky_n nmos (LEVEL=54 VERSION={version} VTH0=0.45 U0=400 TOXE=4.15n K1=0.5)\n\
+                 .model sky_p pmos (LEVEL=54 VERSION={version} VTH0=-0.45 U0=200 TOXE=4.15n K1=0.5)\n\
+                 .subckt inv out in 0\n\
+                 VDD vdd 0 1.8\n\
+                 VIN in 0 0\n\
+                 MP out in vdd vdd sky_p w=2u l=0.15u\n\
+                 MN out in 0 0 sky_n w=1u l=0.15u\n\
+                 CL out 0 10f\n\
+                 .ends inv\n"
+            );
+            let extracted = extract_deck_models(&deck).unwrap();
+            assert_eq!(extracted.bsim4.len(), 2, "version {version}");
+            let netlist = icstudio_netlist::SpiceParser::parse(&extracted.cleaned_text).unwrap();
+            let pkg =
+                merge_extracted_models(DeviceModelPackage::open_demo_level1(), &extracted).unwrap();
+            let mut circuit = from_netlist_with_model_package(&netlist, &pkg).unwrap();
+            let op_low_in = circuit.operating_point().unwrap();
+            assert!(
+                op_low_in.voltage("out").unwrap() > 1.6,
+                "version {version} V(in)=0 => out={}",
+                op_low_in.voltage("out").unwrap()
+            );
+            circuit.set_named_source_dc("VIN", 1.8).unwrap();
+            let op_high_in = circuit.operating_point().unwrap();
+            assert!(
+                op_high_in.voltage("out").unwrap() < 0.2,
+                "version {version} V(in)=1.8 => out={}",
+                op_high_in.voltage("out").unwrap()
+            );
+        }
+
+        for bad_version in ["3.1", "-4.5", "4.9", "5.0", "abc"] {
+            let err = parse_bsim4_model_card(&format!(
+                ".model bad nmos LEVEL=54 VERSION={bad_version} VTH0=0.45"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(&format!("VERSION={bad_version}")),
+                "{bad_version}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn lib_directive_loads_process_corners_tt_ff_ss_fs_sf_and_rejects_bad_sections() {
+        let dir = std::env::temp_dir().join(format!("icstudio-lib-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_file = dir.join("corners.lib");
+        std::fs::write(
+            &lib_file,
+            "* Corner library\n\
+             .lib tt\n\
+             .model ncorner NMOS (LEVEL=54 VERSION=4.5 VTH0=0.45 U0=400)\n\
+             .model pcorner PMOS (LEVEL=54 VERSION=4.5 VTH0=-0.45 U0=200)\n\
+             .endl tt\n\
+             .lib ff\n\
+             .model ncorner NMOS (LEVEL=54 VERSION=4.5 VTH0=0.35 U0=480)\n\
+             .model pcorner PMOS (LEVEL=54 VERSION=4.5 VTH0=-0.35 U0=240)\n\
+             .endl ff\n\
+             .lib ss\n\
+             .model ncorner NMOS (LEVEL=54 VERSION=4.5 VTH0=0.55 U0=320)\n\
+             .model pcorner PMOS (LEVEL=54 VERSION=4.5 VTH0=-0.55 U0=160)\n\
+             .endl ss\n\
+             .lib fs\n\
+             .model ncorner NMOS (LEVEL=54 VERSION=4.5 VTH0=0.35 U0=480)\n\
+             .model pcorner PMOS (LEVEL=54 VERSION=4.5 VTH0=-0.55 U0=160)\n\
+             .endl fs\n\
+             .lib sf\n\
+             .model ncorner NMOS (LEVEL=54 VERSION=4.5 VTH0=0.55 U0=320)\n\
+             .model pcorner PMOS (LEVEL=54 VERSION=4.5 VTH0=-0.35 U0=240)\n\
+             .endl sf\n",
+        )
+        .unwrap();
+
+        let mut vouts = BTreeMap::new();
+        for corner in ["tt", "ff", "ss", "fs", "sf"] {
+            let deck = format!(
+                "corner inv\n\
+                 .lib \"corners.lib\" {corner}\n\
+                 .subckt inv out in 0\n\
+                 VDD vdd 0 1.8\n\
+                 VIN in 0 0.9\n\
+                 MP out in vdd vdd pcorner w=2u l=0.15u\n\
+                 MN out in 0 0 ncorner w=1u l=0.15u\n\
+                 .ends inv\n"
+            );
+            let expanded = expand_lib_directives(&deck, Some(&dir)).unwrap();
+            let extracted = extract_deck_models(&expanded).unwrap();
+            let netlist = icstudio_netlist::SpiceParser::parse(&extracted.cleaned_text).unwrap();
+            let pkg =
+                merge_extracted_models(DeviceModelPackage::open_demo_level1(), &extracted).unwrap();
+            let circuit = from_netlist_with_model_package(&netlist, &pkg).unwrap();
+            let vout = circuit.operating_point().unwrap().voltage("out").unwrap();
+            vouts.insert(corner, vout);
+        }
+        // FS (fast NMOS / slow PMOS) pulls mid-input inverter output lowest;
+        // SF (slow NMOS / fast PMOS) pulls it highest.
+        assert!(
+            vouts["fs"] < vouts["tt"] && vouts["tt"] < vouts["sf"],
+            "{vouts:?}"
+        );
+        assert!(vouts["ff"] != vouts["ss"], "{vouts:?}");
+
+        let missing_sec = expand_lib_directives(".lib corners.lib xx\n", Some(&dir))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_sec.contains("unknown .lib section 'xx'"),
+            "{missing_sec}"
+        );
+        let missing_file = expand_lib_directives(".lib missing.lib tt\n", Some(&dir))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_file.contains("cannot read .lib file"),
+            "{missing_file}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn misspelled_duplicate_and_unknown_instance_parameters_are_rejected() {
+        let pkg = DeviceModelPackage::open_demo_level1();
+        for (line, expected) in [
+            ("M1 d g 0 0 nmos widht=2u l=1u", "unknown parameter 'widht'"),
+            ("M1 d g 0 0 nmos w=2u len=1u", "unknown parameter 'len'"),
+            (
+                "M1 d g 0 0 nmos w=2u W=3u",
+                "duplicate parameter 'w' (already set as 'W')",
+            ),
+            ("D1 d 0 diode mult=2", "unknown parameter 'mult'"),
+            ("R1 d 0 1k val=2k", "unknown parameter 'val'"),
+            ("C1 d 0 1p ic=0", "unknown parameter 'ic'"),
+        ] {
+            let text = format!("param check\n.subckt top d g 0\n{line}\n.ends top\n");
+            let netlist = icstudio_netlist::SpiceParser::parse(&text).unwrap();
+            let err = from_netlist_with_model_package(&netlist, &pkg)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{line}: {err}");
+        }
     }
 }

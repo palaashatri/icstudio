@@ -245,12 +245,12 @@ impl Circuit {
                     options.max_steps
                 )));
             }
-            // Land exactly on the stop time: never step past it.
+            // Land exactly on the stop time: never step past it or exceed `max_step`.
             let remaining = stop_time - t_prev;
-            let target = if step >= remaining {
+            let mut target = if step >= remaining && remaining <= options.max_step {
                 stop_time
             } else {
-                t_prev + step
+                t_prev + step.min(options.max_step)
             };
             // Clamp to the next source breakpoint BEFORE attempting the
             // step, only when it shortens the step (strictly-greater search
@@ -259,7 +259,12 @@ impl Circuit {
             // below: landing on a breakpoint does not bypass rejection, and
             // a rejected step retries at half the (clamped) size, with the
             // clamp re-applied on every new attempt.
-            let target = clamp_to_next_breakpoint(t_prev, target, &breakpoints);
+            target = clamp_to_next_breakpoint(t_prev, target, &breakpoints);
+            if target < stop_time {
+                while target > t_prev && (target - t_prev) > options.max_step {
+                    target = f64::from_bits(target.to_bits() - 1);
+                }
+            }
             let h = target - t_prev;
             let transient = TransientState {
                 time_step: h,
@@ -279,32 +284,46 @@ impl Circuit {
             let solution = match attempt.solution {
                 Ok(solution) => solution,
                 Err(error) => {
-                    rejected += 1;
                     if h <= options.min_step {
-                        return Err(invalid(format!(
-                            "adaptive transient Newton failed at t = {t_prev:e} s \
-                             with the minimum step {h:e} s: {error}"
-                        )));
+                        match self.robust_transient_step(&x_prev, &committed, target, h) {
+                            Ok((solution, spent)) => {
+                                iterations += spent;
+                                solution
+                            }
+                            Err(robust_error) => {
+                                return Err(invalid(format!(
+                                    "adaptive transient Newton failed at t = {t_prev:e} s \
+                                     with the minimum step {h:e} s: {robust_error}"
+                                )));
+                            }
+                        }
+                    } else {
+                        let _ = error;
+                        rejected += 1;
+                        step = (h / 2.0).max(options.min_step);
+                        continue;
                     }
-                    step = (h / 2.0).max(options.min_step);
-                    continue;
                 }
             };
 
             let x_next = solution.x();
-            let error = match (t_prevprev, x_prevprev.as_deref()) {
+            let (error, worst_node) = match (t_prevprev, x_prevprev.as_deref()) {
                 (Some(t0), Some(x0)) => {
-                    self.lte_ratio(&x_next, &x_prev, x0, h, t_prev - t0, &options)
+                    self.lte_ratio_with_worst_node(&x_next, &x_prev, x0, h, t_prev - t0, &options)
                 }
                 // No second divided difference yet: accept the first step.
-                _ => 0.0,
+                _ => (0.0, None),
             };
             if error > 1.0 {
                 rejected += 1;
                 if h <= options.min_step {
+                    let node_hint = worst_node
+                        .as_deref()
+                        .map(|name| format!(", worst node: '{name}'"))
+                        .unwrap_or_default();
                     return Err(invalid(format!(
                         "adaptive transient cannot meet the LTE tolerance at t = {t_prev:e} s \
-                         with the minimum step {h:e} s (normalized error {error:.3})"
+                         with the minimum step {h:e} s (normalized error {error:.3}{node_hint})"
                     )));
                 }
                 step = (h / 2.0).max(options.min_step);
@@ -346,12 +365,13 @@ impl Circuit {
     }
 
     /// Normalized LTE estimate of one backward-Euler step, from the second
-    /// divided difference of the last three accepted points.
+    /// divided difference of the last three accepted points, paired with the
+    /// worst node name when available.
     ///
     /// Returns the largest ratio `|h^2 x[t0,t1,t2]| / (tol + reltol |x|)` over
     /// every unknown, where `tol` is `vntol` for a node voltage and `abstol`
     /// for a branch current. A ratio above one means the step is too large.
-    fn lte_ratio(
+    fn lte_ratio_with_worst_node(
         &self,
         x_next: &[f64],
         x_prev: &[f64],
@@ -359,15 +379,40 @@ impl Circuit {
         step: f64,
         previous_step: f64,
         options: &AdaptiveOptions,
-    ) -> f64 {
+    ) -> (f64, Option<String>) {
+        use crate::Element;
+
         let voltage_unknowns = self.node_names.len() - 1;
+        // Voltage-source branch currents are algebraic KCL multipliers whose
+        // Newton residual scales with `(C/h) * dv_tol` and diverges as `h -> 0`;
+        // only node voltages and inductor branch currents are differential states
+        // governed by local truncation error.
+        let mut differential_branches: Vec<Option<String>> = Vec::new();
+        for element in &self.elements {
+            match element {
+                Element::Inductor { name, .. } => differential_branches.push(Some(name.clone())),
+                Element::VoltageSource { .. } => differential_branches.push(None),
+                _ => {}
+            }
+        }
         let mut worst = 0.0f64;
+        let mut worst_node: Option<String> = None;
         for index in 0..x_next.len() {
+            let is_voltage = index < voltage_unknowns;
+            let state_name = if is_voltage {
+                self.node_names[index + 1].clone()
+            } else {
+                let branch_idx = index - voltage_unknowns;
+                match differential_branches.get(branch_idx) {
+                    Some(Some(inductor_name)) => inductor_name.clone(),
+                    _ => continue,
+                }
+            };
             let next_slope = (x_next[index] - x_prev[index]) / step;
             let previous_slope = (x_prev[index] - x_prevprev[index]) / previous_step;
             let second_divided_difference = (next_slope - previous_slope) / (step + previous_step);
             let lte = step * step * second_divided_difference;
-            let absolute = if index < voltage_unknowns {
+            let absolute = if is_voltage {
                 options.vntol
             } else {
                 options.abstol
@@ -382,8 +427,11 @@ impl Circuit {
             } else {
                 f64::INFINITY
             };
-            worst = worst.max(ratio);
+            if ratio > worst || worst_node.is_none() {
+                worst = ratio;
+                worst_node = Some(state_name);
+            }
         }
-        worst
+        (worst, worst_node)
     }
 }

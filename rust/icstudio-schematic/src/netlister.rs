@@ -424,9 +424,24 @@ fn encode_path(path: &[String]) -> String {
         .join("/")
 }
 
+/// Returns `true` for the reserved SPICE ground net (`"0"` or case-insensitive
+/// `"gnd!"`).
+fn is_global_ground(net: &str) -> bool {
+    net == "0" || net.eq_ignore_ascii_case("gnd!")
+}
+
+/// Returns `true` for SPICE-style global nets (`!` suffix such as `vdd!` or
+/// `gnd!`).
+fn is_global_net(net: &str) -> bool {
+    net.ends_with('!')
+}
+
 /// The flattened name of one canonical scalar local net (a scalar name or
 /// one expanded bus bit such as `data[3]`): bound at ports, where `bound`
-/// maps canonical scalar names to flattened names, path-prefixed otherwise.
+/// maps canonical scalar names to flattened names; SPICE ground `0` and global
+/// nets (`!`, with `gnd!` case-insensitively normalized to `0`) stay unprefixed
+/// across hierarchy when not bound as a formal port; other local nets are
+/// path-prefixed under subcircuits.
 fn net_name(
     path: &[String],
     bound: &BTreeMap<String, String>,
@@ -435,7 +450,9 @@ fn net_name(
     if let Some(name) = bound.get(net) {
         return Ok(name.clone());
     }
-    let name = if path.is_empty() {
+    let name = if is_global_ground(net) {
+        "0".to_string()
+    } else if path.is_empty() || is_global_net(net) {
         encode_component(net)
     } else {
         format!("{}/{}", encode_path(path), encode_component(net))

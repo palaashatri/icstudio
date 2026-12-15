@@ -758,17 +758,17 @@ fn simulate_sparse_solver_and_adaptive_tran() {
     );
     assert_eq!(node_voltage(sparse, "vdd"), 1.8);
     assert_eq!(node_voltage(sparse, "in"), 0.9);
-    let dense = structured(&responses[1]);
+    let sparse_lu = structured(&responses[1]);
     assert_eq!(
-        dense.get("solver").and_then(JsonValue::as_str),
-        Some("dense")
+        sparse_lu.get("solver").and_then(JsonValue::as_str),
+        Some("sparse-lu")
     );
     assert_ne!(
         sparse.get("runId").and_then(JsonValue::as_str),
-        dense.get("runId").and_then(JsonValue::as_str)
+        sparse_lu.get("runId").and_then(JsonValue::as_str)
     );
     for node in ["vdd", "in", "out"] {
-        let difference = (node_voltage(sparse, node) - node_voltage(dense, node)).abs();
+        let difference = (node_voltage(sparse, node) - node_voltage(sparse_lu, node)).abs();
         // Six-significant-digit JSON: rounding unit bound (the full-precision
         // 1e-9 equivalence is asserted in icstudio-spice/manifest tests).
         assert!(difference <= 2e-6, "node {node}: {difference}");
@@ -791,7 +791,7 @@ fn simulate_sparse_solver_and_adaptive_tran() {
     let adaptive = structured(&responses[4]);
     assert_eq!(
         adaptive.get("solver").and_then(JsonValue::as_str),
-        Some("dense")
+        Some("sparse-lu")
     );
     let counters = adaptive.get("adaptive").expect("adaptive counters");
     assert!(
@@ -1547,7 +1547,7 @@ fn simulate_tran_ac_and_noise_return_bounded_sweep_summaries() {
             tool_call(
                 60,
                 "simulate",
-                "{\"name\":\"inverter\",\"analysis\":\"tran\",\"stopTime\":1e-9,\"timeStep\":1e-11}",
+                "{\"name\":\"inverter\",\"analysis\":\"tran\",\"stopTime\":1e-9,\"timeStep\":1e-11,\"adaptive\":false}",
             ),
             tool_call(
                 61,
@@ -1649,7 +1649,7 @@ fn simulate_bounds_transient_samples_and_signals() {
         &[tool_call(
             63,
             "simulate",
-            "{\"name\":\"chain\",\"analysis\":\"tran\",\"stopTime\":4e-10,\"timeStep\":1e-11}",
+            "{\"name\":\"chain\",\"analysis\":\"tran\",\"stopTime\":4e-10,\"timeStep\":1e-11,\"adaptive\":false}",
         )],
     );
     let summary = structured(&responses[0]);

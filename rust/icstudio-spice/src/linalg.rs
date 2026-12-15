@@ -897,6 +897,7 @@ impl SparseLuSymbolic {
                 values[slot] = value;
             }
         }
+        const MAX_PIVOT_GROWTH_FACTOR: f64 = 1.0e4;
         for step in 0..size {
             let diagonal = self.diagonal[step];
             let pivot = values[diagonal];
@@ -911,6 +912,12 @@ impl SparseLuSymbolic {
             let row_end = self.row_ptr[step + 1];
             for &(row, factor_slot) in &self.elim_rows[step] {
                 let factor = values[factor_slot] / pivot;
+                if !factor.is_finite() || factor.abs() > MAX_PIVOT_GROWTH_FACTOR {
+                    return Err(format!(
+                        "sparse LU refactorisation factor at step {step} exceeds pivot \
+                         stability bound under the pivot-frozen ordering"
+                    ));
+                }
                 values[factor_slot] = factor;
                 if factor != 0.0 {
                     for source in diagonal + 1..row_end {
@@ -1038,6 +1045,24 @@ impl SparseLuSolver {
                 .as_ref()
                 .expect("symbolic factorisation built above");
             symbolic.factor(a)
+        };
+        let factored = match factored {
+            Ok(lu) => Ok(lu),
+            Err(error) if !needs_build && error.contains("stability bound") => {
+                // Numerical pivot order frozen on an earlier iterate (e.g. a
+                // cutoff iteration 0 with GMIN-only pivots) may become unsafe
+                // once nonlinear conductances turn on: re-discover pivots once
+                // on the current matrix before falling back to dense LU.
+                match SparseLuSymbolic::build(a) {
+                    Ok(rebuilt) => {
+                        self.symbolic = Some(rebuilt);
+                        self.symbolic_builds += 1;
+                        self.symbolic.as_ref().expect("rebuilt symbolic").factor(a)
+                    }
+                    Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
         };
         match factored {
             Ok(lu) => {

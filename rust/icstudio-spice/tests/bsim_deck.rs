@@ -147,13 +147,15 @@ fn level_version_tnom_and_selector_bounds_are_pinned() {
         let error = parse_bsim4_model_card(line).unwrap_err();
         assert!(error.0.contains("LEVEL="), "{line}: {error}");
     }
-    // The subset declares no BSIM4 version, so every VERSION refuses.
-    for version in ["4.5", "4.7"] {
+    // Standard BSIM4 versions 4.0..=4.8 parse cleanly; non-BSIM4 versions refuse.
+    for version in ["4.0", "4.5", "4.5.0", "4.8", "4.8.2"] {
+        parse_bsim4_model_card(&format!(".model nsub nmos LEVEL=54 VERSION={version}")).unwrap();
+    }
+    for version in ["3.1", "4.9", "-4.5", "abc"] {
         let error = parse_bsim4_model_card(&format!(".model nsub nmos LEVEL=54 VERSION={version}"))
             .unwrap_err();
         assert!(
-            error.0.contains(&format!("VERSION={version}"))
-                && error.0.contains("declares no BSIM4 version"),
+            error.0.contains(&format!("VERSION={version}")),
             "{version}: {error}"
         );
     }
@@ -428,23 +430,20 @@ const SKY130_NFET_01V8_FIRST_MODEL: &str = r#".model nshort_model.1 nmos
 
 #[test]
 fn real_sky130_cards_refuse_with_census_pinned_errors() {
-    // Stage-b pin: the geometry bounds before VERSION are now accepted
-    // and stored, so the wholesale refusal of the real cards fires at
-    // VERSION (the subset declares no BSIM4 version) -- still a named
-    // refusal of the whole card, never a partial application.
+    // VERSION=4.5 and BINUNIT=2 are now accepted and stored, so the
+    // wholesale refusal of the real Sky130 cards advances to MOBMOD=0
+    // (explicitly unsupported mobility selector).
     let error = parse_bsim4_model_card(SKY130_PFET_01V8_FIRST_MODEL).unwrap_err();
-    assert_eq!(
-        error.0,
-        "unsupported VERSION=4.5 in BSIM4 model 'pshort_model.1': \
-         the BSIM4-subset card declares no BSIM4 version and is not BSIM4-conformant, \
-         so no VERSION value can be accepted for it; omit VERSION"
+    assert!(
+        error.0.contains("MOBMOD=0") && error.0.contains("pshort_model.1"),
+        "{}",
+        error.0
     );
     let error = parse_bsim4_model_card(SKY130_NFET_01V8_FIRST_MODEL).unwrap_err();
-    assert_eq!(
-        error.0,
-        "unsupported VERSION=4.5 in BSIM4 model 'nshort_model.1': \
-         the BSIM4-subset card declares no BSIM4 version and is not BSIM4-conformant, \
-         so no VERSION value can be accepted for it; omit VERSION"
+    assert!(
+        error.0.contains("MOBMOD=0") && error.0.contains("nshort_model.1"),
+        "{}",
+        error.0
     );
 }
 

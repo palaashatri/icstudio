@@ -59,8 +59,9 @@ Commands:\n\
 \x20   pnoise: --period S --harmonics N --start-frequency HZ --stop-frequency HZ --points K [--output-node NAME] [--pnoise-steps N] [--input-source NAME] [--conversion-sideband K] [--autonomous]\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
-\x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
-\x20   --adaptive: adaptive LTE step control (tran only)\n\
+\x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse|sparse-lu] [--adaptive|--fixed-step] [--temperature-celsius CELSIUS]\n\
+\x20   --adaptive: adaptive LTE step control (default for tran)\n\
+\x20   --fixed-step: disable adaptive stepping and use fixed-step transient integration (tran only)\n\
 \x20   --param NAME=VALUE: schematic only; cannot be used with --netlist\n\
 \x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-autonomous] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-autonomous] [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-input-source NAME] [--pnoise-conversion-sideband K] [--pnoise-autonomous] [--pnoise-steps N]] [--persist]\n\
 \x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--tran-stop S --tran-step S] [--ac-freq HZ] [--noise-freq HZ] [--pac-period S --pac-harmonics N --pac-start-frequency HZ --pac-stop-frequency HZ --pac-points K [--pac-input-source NAME] [--pac-autonomous] [--pac-steps N]] [--pxf-period S --pxf-harmonics N --pxf-input-source NAME... --pxf-start-frequency HZ --pxf-stop-frequency HZ --pxf-points K [--pxf-autonomous] [--pxf-steps N]] [--pnoise-period S --pnoise-harmonics N --pnoise-freq HZ [--pnoise-input-source NAME] [--pnoise-conversion-sideband K] [--pnoise-autonomous] [--pnoise-steps N]] [--persist]\n\
@@ -1715,33 +1716,21 @@ fn commit_manager_mutation(
 /// the flag the registry is empty and every run is the legacy behaviour
 /// byte-for-byte.
 ///
-/// Diode `.model` cards in a `--netlist` deck (`.model NAME D(IS=..)`):
-/// the structural parser rejects every `.model` directive, so the
-/// netlist load extracts `D`-type card lines with
-/// `parse_diode_model_card` before structural parsing (the spice-level
-/// caller precedent; see [`extract_diode_model_cards`]), folds them
-/// into the selected model package as `DeviceModel::Diode` entries
-/// ([`with_diode_models`]), and the package-threading binder binds `D`
-/// instances by name in both the execution run and the DC/noise
-/// source-circuit bind -- an undefined model name is the binder's named
-/// `unknown diode model ...` failure. A card parse failure (for
-/// example an unsupported parameter such as `EG=`, named verbatim by
-/// the card parser) and a duplicate or package-colliding model name
-/// are named invalid-netlist failures before any simulation, so
-/// nothing is persisted. Level-1 `NMOS`/`PMOS` `.model` lines are
-/// extracted the same way (`parse_level1_model_card`, folded as
-/// `DeviceModel::Level1` entries via `with_level1_models`; cards
-/// without `KF`/`AF` still fold through the bound-model identity);
-/// every other `.model` line (for example a BSIM-typed card, which
-/// has no text parser yet) is left for the structural parser to
-/// reject exactly as before, and a deck with no extracted cards
-/// keeps the legacy behaviour byte-for-byte. The extracted
-/// cards are also supplied to the execution entry's run-identity fold
-/// (presence-keyed, in addition to the package augmentation above):
-/// canonical netlist text excludes `.model` lines and the package line
-/// folds only the package name, so without it two decks differing only
-/// in `IS=` would share one run id -- and persisted runs would collide
-/// -- despite different voltages. The DC/noise source-circuit bind
+/// Deck `.lib`/`D`/`NMOS`/`PMOS` extraction in `--netlist` runs:
+/// the structural parser rejects `.lib`, `.include`, and every `.model`
+/// directive, so netlist loading first expands `.lib <file> <section>`
+/// / `.include <file>` directives via `icstudio_spice::expand_lib_directives`,
+/// then extracts `D`, level-1 `NMOS`/`PMOS`, and BSIM4 (`LEVEL=54`,
+/// `VERSION=4.0..=4.8`) `.model` cards via `icstudio_spice::extract_deck_models`
+/// before structural parsing. `icstudio_spice::merge_extracted_models`
+/// folds those cards into the selected model package (`DeviceModel::Diode`,
+/// `DeviceModel::Level1`, `DeviceModel::Bsim4`), and the package-threading
+/// binder binds instances by name in both execution and source-circuit
+/// resolution. Card parse failures and duplicate or package-colliding
+/// model names are invalid-netlist errors before any simulation, so nothing
+/// is persisted; other `.model` types remain left for the structural
+/// parser to reject. Extracted diode cards also feed the execution
+/// entry's run-identity fold so differing cards keep distinct run IDs.
 /// resolves through the same augmented package electrically; the
 /// identity folds once, at the execution entry every analysis runs
 /// through.
@@ -1794,9 +1783,15 @@ fn simulate_command(
                 "unknown solver '{name}'; expected 'dense', 'sparse', or 'sparse-lu'"
             ))
         })?,
-        None => icstudio_spice::SolverKind::Dense,
+        None => icstudio_spice::SolverKind::SparseLu,
     };
-    let adaptive = take_flag(args, "--adaptive");
+    let adaptive_flag = take_flag(args, "--adaptive");
+    let fixed_step_flag = take_flag(args, "--fixed-step");
+    if adaptive_flag && fixed_step_flag {
+        return Err(usage(
+            "simulate accepts either --adaptive or --fixed-step, not both",
+        ));
+    }
     // Parsed (and validated) here, before any analysis construction or
     // simulation, so an invalid temperature is a usage error that never
     // starts a run. `None` when absent: every run path below then keeps
@@ -2106,9 +2101,13 @@ fn simulate_command(
             )));
         }
     };
-    if adaptive && analysis_name != "tran" {
+    if adaptive_flag && analysis_name != "tran" {
         return Err(usage("adaptive is only supported for tran analysis"));
     }
+    if fixed_step_flag && analysis_name != "tran" {
+        return Err(usage("fixed-step is only supported for tran analysis"));
+    }
+    let adaptive = analysis_name == "tran" && !fixed_step_flag;
     // Autonomous guard, with the adaptive guard (F1 ordering:
     // flag-shape parse -> adaptive/autonomous guards ->
     // `require_empty` -> load/resolve): each pac/pxf/pnoise arm
@@ -2415,32 +2414,19 @@ fn simulate_command(
             icstudio_spice::run_simulation_with_device_package(&path, &request, Some(&devices))
         }
         (None, Some(netlist_file), Some(display)) => {
-            let (netlist, diode_models, mosfet_models) = load_netlist_file(netlist_file, display)?;
+            let (netlist, extracted) = load_netlist_file(netlist_file, display)?;
             let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
                 CliError::Failure(format!(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ))
             })?;
-            let models = with_diode_models(models, &diode_models).map_err(|error| {
-                CliError::Failure(format!("invalid netlist '{display}': {error}"))
-            })?;
-            let models = with_level1_models(models, &mosfet_models).map_err(|error| {
-                CliError::Failure(format!("invalid netlist '{display}': {error}"))
-            })?;
+            let models =
+                icstudio_spice::merge_extracted_models(models, &extracted).map_err(|error| {
+                    CliError::Failure(format!("invalid netlist '{display}': {error}"))
+                })?;
             let top = netlist.top().to_string();
-            // The selected structural package threads into the
-            // package-aware entry, whose validation runs before binding
-            // (a violation is a named error here and no run is produced
-            // or persisted); binding itself still uses the model package
-            // only. The unified entry reproduces both former branches
-            // byte-identically for a passing run (see the --param arm
-            // above): the validation package folds nothing into the run
-            // identity. The extracted diode cards additionally supply
-            // the run-identity fold on this execution arm (and only
-            // here -- the DC/noise source-circuit bind above resolves
-            // electrically through the same augmented package): absent
-            // cards fold nothing, so card-free decks keep the legacy
-            // run id byte-for-byte.
+            // Thread the structural package for instance-parameter validation and
+            // fold extracted diode cards into the run identity.
             icstudio_spice::simulate::run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode_models(
                 &path,
                 &netlist,
@@ -2456,7 +2442,7 @@ fn simulate_command(
                 0.0,
                 &verilog_a_modules,
                 Some(&devices),
-                &diode_models,
+                &extracted.diodes,
             )
         }
         _ => {
@@ -15194,239 +15180,30 @@ fn resolve_netlist_path(root: &Path, project: &Path, value: &str) -> PathBuf {
     in_project
 }
 
-/// Deck-extracted level-1 cards keyed by model name (see
-/// [`extract_level1_model_cards`]).
-type Level1ModelMap = std::collections::BTreeMap<String, icstudio_spice::MosfetModel>;
-
-/// Reads and parses a SPICE netlist file for `--netlist` runs.
+/// Reads, expands `.lib`/`.include` directives, extracts `.model` cards, and
+/// parses a SPICE netlist file for `--netlist` runs.
 ///
-/// Inline `;` comments are stripped before parsing: the canonical text the
-/// PEX surface writes (`SpiceWriter::canonical_text`, used for
-/// `backannotated.spice`) annotates every instance with `; kind=...`, which
-/// the structural parser would otherwise reject as a malformed parameter.
-/// `D` and level-1 `NMOS`/`PMOS` `.model` cards are extracted before
-/// structural parsing (see [`extract_level1_model_cards`]); every other
-/// `.model` line is left for the structural parser to reject.
-/// Error messages name the path as the user gave it, matching the MCP
-/// `simulate` tool's messages for the same relative path.
+/// Inline `;` comments are stripped before structural parsing so PEX
+/// annotations (`; kind=...`) survive; `.model` cards for `D`, level-1
+/// `NMOS`/`PMOS`, and BSIM4 (`LEVEL=54`) are extracted with line counts
+/// preserved, while unsupported `.model` lines remain for the structural
+/// parser to reject. Error messages name `display` verbatim.
 fn load_netlist_file(
     path: &Path,
     display: &str,
-) -> Result<
-    (
-        icstudio_netlist::Netlist,
-        std::collections::BTreeMap<String, icstudio_spice::DiodeModel>,
-        Level1ModelMap,
-    ),
-    CliError,
-> {
+) -> Result<(icstudio_netlist::Netlist, icstudio_spice::ExtractedModels), CliError> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| CliError::Failure(format!("cannot read netlist '{display}': {error}")))?;
-    let (cleaned, diode_models) = extract_diode_model_cards(&text)
+    let base_dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let expanded = icstudio_spice::expand_lib_directives(&text, base_dir)
         .map_err(|error| CliError::Failure(format!("invalid netlist '{display}': {error}")))?;
-    let (cleaned, mosfet_models) = extract_level1_model_cards(&cleaned)
+    let extracted = icstudio_spice::extract_deck_models(&expanded)
         .map_err(|error| CliError::Failure(format!("invalid netlist '{display}': {error}")))?;
-    let netlist = parse_netlist_text(&cleaned)
+    let netlist = parse_netlist_text(&extracted.cleaned_text)
         .map_err(|error| CliError::Failure(format!("invalid netlist '{display}': {error}")))?;
-    Ok((netlist, diode_models, mosfet_models))
-}
-
-/// Extracts diode `.model` cards from raw netlist text, returning the deck
-/// with those lines blanked (line count preserved, so structural error
-/// line numbers are unchanged) and the parsed cards keyed by model name.
-///
-/// This mirrors the spice-level caller precedent documented on
-/// `parse_level1_model_card`/`parse_diode_model_card` in `icstudio-spice`:
-/// the structural parser rejects every `.model` directive, so a caller
-/// extracts each card line with the card parser and binds the returned
-/// cards by name. No CLI/MCP deck extraction existed before this helper
-/// (Level-1/BSIM cards reach netlist runs only through the built-in model
-/// package); this is the diode instance of that documented pattern.
-///
-/// Detection is case-insensitive and parenthesis-insensitive, exactly as
-/// the card parser tokenises (`(`, `)` and `,` are mere separators), so
-/// both `.model dmod D (IS=1e-14 N=1)` and `.model dmod D(IS=1e-14)`
-/// match. Only `D`-type cards are claimed: every other `.model` line is
-/// left in the deck for the structural parser to reject, byte-identically
-/// to the pre-extraction behaviour. Cards are single-line (the card
-/// parser's bound); a card for a model no instance references is still
-/// parsed, so a strict unsupported-parameter error (for example `EG=`)
-/// fires whether or not the model is instantiated. A duplicate model
-/// name is a named error, mirroring the duplicate-companion-module
-/// refusal in [`load_verilog_a_registry`]. Inline `;` comments are
-/// stripped before parsing, as [`parse_netlist_text`] strips them before
-/// structural parsing.
-fn extract_diode_model_cards(
-    text: &str,
-) -> Result<
-    (
-        String,
-        std::collections::BTreeMap<String, icstudio_spice::DiodeModel>,
-    ),
-    String,
-> {
-    let mut models = std::collections::BTreeMap::new();
-    let mut cleaned = Vec::new();
-    for raw in text.lines() {
-        let line = raw.split(';').next().unwrap_or_default();
-        let trimmed = line.trim();
-        if trimmed.starts_with('*') || !is_diode_model_line(trimmed) {
-            cleaned.push(raw.to_string());
-            continue;
-        }
-        let (name, card) = icstudio_spice::parse_diode_model_card(line).map_err(|error| error.0)?;
-        if models.insert(name.clone(), card).is_some() {
-            return Err(format!("duplicate diode model '{name}'"));
-        }
-        cleaned.push(String::new());
-    }
-    Ok((cleaned.join("\n"), models))
-}
-
-/// Folds extracted diode cards into a clone of the selected model package
-/// as `DeviceModel::Diode` entries, for the package-threading binder
-/// entries (`from_netlist_with_model_package`,
-/// `from_netlist_with_verilog_a`, and the netlist simulate entry built on
-/// the latter, which derive their diode-model map from the package).
-/// An extracted name that already exists in the package (any family) is
-/// a named collision error rather than a silent overwrite of that card,
-/// mirroring `DeviceModelPackage::new`'s duplicate refusal. An empty
-/// diode map returns the package unchanged, so decks without diode cards
-/// keep byte-identical behaviour.
-fn with_diode_models(
-    mut models: icstudio_models::DeviceModelPackage,
-    diode_models: &std::collections::BTreeMap<String, icstudio_spice::DiodeModel>,
-) -> Result<icstudio_models::DeviceModelPackage, String> {
-    for (name, card) in diode_models {
-        if models.models.contains_key(name) {
-            return Err(format!(
-                "diode model '{name}' collides with an existing model in model package '{}'",
-                models.name
-            ));
-        }
-        models
-            .models
-            .insert(name.clone(), icstudio_models::DeviceModel::Diode(*card));
-    }
-    Ok(models)
-}
-
-/// Whether a trimmed line is a diode `.model` card: `.model <name> D`
-/// with the card parser's separator-insensitive tokenisation.
-fn is_diode_model_line(trimmed: &str) -> bool {
-    let normalized: String = trimmed
-        .chars()
-        .map(|c| {
-            if c == '(' || c == ')' || c == ',' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let mut tokens = normalized.split_whitespace();
-    tokens
-        .next()
-        .is_some_and(|head| head.eq_ignore_ascii_case(".model"))
-        && tokens.next().is_some()
-        && tokens
-            .next()
-            .is_some_and(|model_type| model_type.eq_ignore_ascii_case("D"))
-}
-
-/// Extracts level-1 `.model` cards from raw netlist text, returning the
-/// deck with those lines blanked (line count preserved) and the parsed
-/// cards keyed by model name: the level-1 sibling of
-/// [`extract_diode_model_cards`], mirroring it exactly (same
-/// case-/parenthesis-insensitive detection, same single-line bound,
-/// same comment stripping, same duplicate refusal shape).
-///
-/// Only `NMOS`/`PMOS`-typed cards are claimed, and *all* of them: every
-/// parameter the card parser accepts (`LEVEL=1` included, `KF`/`AF`
-/// included) rides the returned card, not only flicker-carrying ones,
-/// exactly as diode extraction claims every `D` card. A card whose
-/// `LEVEL` is not 1 is claimed here and refused by the parser's own
-/// named error, which surfaces verbatim. Every other `.model` line --
-/// in particular BSIM-typed cards (`BSIM4`/`BSIM3`/...), which have no
-/// text parser yet -- is left in the deck for the structural parser to
-/// reject exactly as before, so a deck carrying both level-1 and BSIM
-/// cards extracts the level-1 cards and still fails on the BSIM line.
-/// A card for a model no instance references is still parsed, so a
-/// strict unsupported-parameter error fires whether or not the model
-/// is instantiated. Extracted cards fold into the run identity through
-/// the bound circuit's own card copies (the bound-model fold in spice),
-/// so no caller-supplied identity map is needed here -- unlike the
-/// diode map, which additionally supplies its presence-keyed fold.
-fn extract_level1_model_cards(text: &str) -> Result<(String, Level1ModelMap), String> {
-    let mut models = std::collections::BTreeMap::new();
-    let mut cleaned = Vec::new();
-    for raw in text.lines() {
-        let line = raw.split(';').next().unwrap_or_default();
-        let trimmed = line.trim();
-        if trimmed.starts_with('*') || !is_level1_model_line(trimmed) {
-            cleaned.push(raw.to_string());
-            continue;
-        }
-        let (name, card) =
-            icstudio_spice::parse_level1_model_card(line).map_err(|error| error.0)?;
-        if models.insert(name.clone(), card).is_some() {
-            return Err(format!("duplicate level-1 model '{name}'"));
-        }
-        cleaned.push(String::new());
-    }
-    Ok((cleaned.join("\n"), models))
-}
-
-/// Folds extracted level-1 cards into a clone of the selected model
-/// package as `DeviceModel::Level1` entries, for the same
-/// package-threading binder entries as [`with_diode_models`] (which
-/// derive their MOSFET map from the package). An extracted name that
-/// already exists in the package (any family -- including a diode card
-/// folded in just before, or a built-in demo `nmos`/`pmos`) is a named
-/// collision error rather than a silent overwrite, mirroring
-/// `with_diode_models`' wording. An empty level-1 map returns the
-/// package unchanged, so decks without level-1 cards keep
-/// byte-identical behaviour.
-fn with_level1_models(
-    mut models: icstudio_models::DeviceModelPackage,
-    mosfet_models: &Level1ModelMap,
-) -> Result<icstudio_models::DeviceModelPackage, String> {
-    for (name, card) in mosfet_models {
-        if models.models.contains_key(name) {
-            return Err(format!(
-                "level-1 model '{name}' collides with an existing model in model package '{}'",
-                models.name
-            ));
-        }
-        models
-            .models
-            .insert(name.clone(), icstudio_models::DeviceModel::Level1(*card));
-    }
-    Ok(models)
-}
-
-/// Whether a trimmed line is a level-1 `.model` card:
-/// `.model <name> NMOS|PMOS` with the card parser's
-/// separator-insensitive tokenisation.
-fn is_level1_model_line(trimmed: &str) -> bool {
-    let normalized: String = trimmed
-        .chars()
-        .map(|c| {
-            if c == '(' || c == ')' || c == ',' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let mut tokens = normalized.split_whitespace();
-    tokens
-        .next()
-        .is_some_and(|head| head.eq_ignore_ascii_case(".model"))
-        && tokens.next().is_some()
-        && tokens.next().is_some_and(|model_type| {
-            model_type.eq_ignore_ascii_case("NMOS") || model_type.eq_ignore_ascii_case("PMOS")
-        })
+    Ok((netlist, extracted))
 }
 
 /// Loads every `--verilog-a PATH` companion file into the X-spelling
@@ -15553,19 +15330,17 @@ fn source_circuit(
             let display = netlist_display
                 .map(str::to_string)
                 .unwrap_or_else(|| file.display().to_string());
-            let (netlist, diode_models, mosfet_models) = load_netlist_file(file, &display)?;
+            let (netlist, extracted) = load_netlist_file(file, &display)?;
             validate_netlist_against_device_package(&netlist, devices)?;
             let models = icstudio_spice::device_model_package(package).ok_or_else(|| {
                 CliError::Failure(format!(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ))
             })?;
-            let models = with_diode_models(models, &diode_models).map_err(|error| {
-                CliError::Failure(format!("invalid netlist '{display}': {error}"))
-            })?;
-            let models = with_level1_models(models, &mosfet_models).map_err(|error| {
-                CliError::Failure(format!("invalid netlist '{display}': {error}"))
-            })?;
+            let models =
+                icstudio_spice::merge_extracted_models(models, &extracted).map_err(|error| {
+                    CliError::Failure(format!("invalid netlist '{display}': {error}"))
+                })?;
             if verilog_a_modules.is_empty() {
                 icstudio_spice::from_netlist_with_model_package(&netlist, &models)
             } else {
@@ -15784,31 +15559,106 @@ fn overridden_flattened(
 /// `V1` resolves to `V_X1/V1`). Several matches stay the named
 /// ambiguous error below (stricter than the MCP experiment helper's
 /// verbatim pass-through, kept deliberately here).
+fn bare_source_matches(element_name: &str, requested: &str, case_insensitive: bool) -> bool {
+    let eq = |a: &str, b: &str| {
+        if case_insensitive {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let ends_with = |s: &str, suffix: &str| {
+        if case_insensitive {
+            s.len() >= suffix.len()
+                && s.is_char_boundary(s.len() - suffix.len())
+                && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        } else {
+            s.ends_with(suffix)
+        }
+    };
+    let v_prefixed = format!("V_{requested}");
+    let i_prefixed = format!("I_{requested}");
+    let suffix_underscore = format!("_{requested}");
+    let suffix_slash = format!("/{requested}");
+    let instance = element_name
+        .split_once('_')
+        .map_or(element_name, |(_, rest)| rest);
+    eq(element_name, &v_prefixed)
+        || eq(element_name, &i_prefixed)
+        || eq(instance, requested)
+        || ends_with(element_name, &suffix_underscore)
+        || ends_with(element_name, &suffix_slash)
+}
+
 fn resolve_independent_source(
     circuit: &icstudio_spice::Circuit,
     requested: &str,
 ) -> Result<(String, String), CliError> {
     use icstudio_spice::Element;
 
-    let mut available = Vec::new();
-    let mut matches = Vec::new();
+    let mut elements: Vec<(&String, usize)> = Vec::new();
+    let mut available: Vec<String> = Vec::new();
     for element in circuit.elements() {
         let (name, positive) = match element {
             Element::VoltageSource { name, positive, .. }
             | Element::CurrentSource { name, positive, .. } => (name, *positive),
             _ => continue,
         };
-        available.push(name.clone());
+        elements.push((name, positive));
         let instance = name.split_once('_').map_or(name.as_str(), |(_, rest)| rest);
-        let suffix_match = name == &format!("V_{requested}")
-            || name.ends_with(&format!("_{requested}"))
-            || name.ends_with(&format!("/{requested}"));
-        if name == requested || instance == requested || suffix_match {
-            matches.push((name.clone(), positive));
+        if instance != name {
+            available.push(format!("{name} ({instance})"));
+        } else {
+            available.push(name.clone());
         }
     }
-    match matches.as_slice() {
-        [(name, positive)] => Ok((name.clone(), circuit.node_names()[*positive].clone())),
+
+    if let Some(&(name, positive)) = elements.iter().find(|(name, _)| *name == requested) {
+        return Ok((name.clone(), circuit.node_names()[positive].clone()));
+    }
+    let exact_bare: Vec<(&String, usize)> = elements
+        .iter()
+        .copied()
+        .filter(|(name, _)| bare_source_matches(name, requested, false))
+        .collect();
+    if !exact_bare.is_empty() {
+        return match exact_bare.as_slice() {
+            [(name, positive)] => Ok(((*name).clone(), circuit.node_names()[*positive].clone())),
+            many => Err(usage(format!(
+                "ambiguous independent source '{requested}'; matches: {}",
+                many.iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        };
+    }
+
+    let ci_exact: Vec<(&String, usize)> = elements
+        .iter()
+        .copied()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(requested))
+        .collect();
+    if !ci_exact.is_empty() {
+        return match ci_exact.as_slice() {
+            [(name, positive)] => Ok(((*name).clone(), circuit.node_names()[*positive].clone())),
+            many => Err(usage(format!(
+                "ambiguous independent source '{requested}'; matches: {}",
+                many.iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        };
+    }
+
+    let ci_bare: Vec<(&String, usize)> = elements
+        .iter()
+        .copied()
+        .filter(|(name, _)| bare_source_matches(name, requested, true))
+        .collect();
+    match ci_bare.as_slice() {
+        [(name, positive)] => Ok(((*name).clone(), circuit.node_names()[*positive].clone())),
         [] => Err(usage(format!(
             "unknown independent source '{requested}'; available: {}",
             if available.is_empty() {
@@ -15850,21 +15700,43 @@ fn resolve_supply_source(
     if top_circuit.instances().contains_key(requested) {
         return Ok(requested.to_string());
     }
-    let prefixed = format!("V_{requested}");
-    let suffix_underscore = format!("_{requested}");
-    let suffix_slash = format!("/{requested}");
-    let matches: Vec<String> = top_circuit
+    let exact_bare: Vec<String> = top_circuit
         .instances()
         .keys()
-        .filter(|name| {
-            *name == &prefixed
-                || name.ends_with(&suffix_underscore)
-                || name.ends_with(&suffix_slash)
-                || name.split_once('_').map_or(name.as_str(), |(_, rest)| rest) == requested
-        })
+        .filter(|name| bare_source_matches(name, requested, false))
         .cloned()
         .collect();
-    match matches.as_slice() {
+    if !exact_bare.is_empty() {
+        return match exact_bare.as_slice() {
+            [only] => Ok(only.clone()),
+            many => Err(format!(
+                "ambiguous supply source '{requested}'; matches: {}",
+                bounded_names(many)
+            )),
+        };
+    }
+    let ci_exact: Vec<String> = top_circuit
+        .instances()
+        .keys()
+        .filter(|name| name.eq_ignore_ascii_case(requested))
+        .cloned()
+        .collect();
+    if !ci_exact.is_empty() {
+        return match ci_exact.as_slice() {
+            [only] => Ok(only.clone()),
+            many => Err(format!(
+                "ambiguous supply source '{requested}'; matches: {}",
+                bounded_names(many)
+            )),
+        };
+    }
+    let ci_bare: Vec<String> = top_circuit
+        .instances()
+        .keys()
+        .filter(|name| bare_source_matches(name, requested, true))
+        .cloned()
+        .collect();
+    match ci_bare.as_slice() {
         [] => Ok(requested.to_string()),
         [only] => Ok(only.clone()),
         many => Err(format!(
@@ -24935,6 +24807,448 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn simulate_dc_accepts_bare_schematic_instance_names_case_insensitive_and_hints_bare_names() {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "icstudio-cli-dc-bare-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        icstudio_project::ProjectStore::create(
+            &root,
+            "dc-bare-demo",
+            icstudio_project::ObjectId::new(0x1111_2222_3333_4445, 0x5555_6666_7777_8889),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let top = Schematic::new("top")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VIN", DeviceKind::VoltageSource, nets(&["in", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "IBIAS",
+                    DeviceKind::CurrentSource,
+                    nets(&["out", "0"]),
+                    "0.1m",
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "1k").unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &top).expect("save schematic");
+        let path = root.to_string_lossy().to_string();
+
+        for (requested, expected_resolved) in [
+            ("VIN", "V_VIN"),
+            ("vin", "V_VIN"),
+            ("V_VIN", "V_VIN"),
+            ("IBIAS", "I_IBIAS"),
+            ("ibias", "I_IBIAS"),
+        ] {
+            let (status, out, err) = run_capture(&[
+                "simulate",
+                "--path",
+                &path,
+                "--schematic",
+                "top",
+                "--analysis",
+                "dc",
+                "--source",
+                requested,
+                "--start",
+                "0",
+                "--stop",
+                "1",
+                "--step",
+                "0.5",
+            ]);
+            assert_eq!(status, 0, "source={requested}: {err}");
+            assert_eq!(
+                summary(&out).get("source").and_then(|value| value.as_str()),
+                Some(expected_resolved),
+                "source={requested}"
+            );
+        }
+
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "top",
+            "--analysis",
+            "dc",
+            "--source",
+            "NOPE",
+            "--start",
+            "0",
+            "--stop",
+            "1",
+            "--step",
+            "0.5",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("unknown independent source 'NOPE'"), "{err}");
+        assert!(err.contains("V_VIN (VIN)"), "{err}");
+        assert!(err.contains("I_IBIAS (IBIAS)"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn simulate_netlist_expands_lib_corners_and_bsim4_version_cards() {
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "icstudio-cli-lib-bsim4-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        icstudio_project::ProjectStore::create(
+            &root,
+            "lib-bsim4-demo",
+            icstudio_project::ObjectId::new(0x1111_2222_3333_4446, 0x5555_6666_7777_888a),
+        )
+        .expect("create project");
+        std::fs::write(
+            root.join("corners.lib"),
+            "* Multi-corner BSIM4 test library\n\
+             .lib tt\n\
+             .model ncorner NMOS (LEVEL=54 VERSION=4.5 VTH0=0.45 U0=400)\n\
+             .model pcorner PMOS (LEVEL=54 VERSION=4.5 VTH0=-0.45 U0=200)\n\
+             .endl tt\n\
+             .lib ff\n\
+             .model ncorner NMOS (LEVEL=54 VERSION=4.5 VTH0=0.35 U0=480)\n\
+             .model pcorner PMOS (LEVEL=54 VERSION=4.5 VTH0=-0.35 U0=240)\n\
+             .endl ff\n\
+             .lib ss\n\
+             .model ncorner NMOS (LEVEL=54 VERSION=4.5 VTH0=0.55 U0=320)\n\
+             .model pcorner PMOS (LEVEL=54 VERSION=4.5 VTH0=-0.55 U0=160)\n\
+             .endl ss\n\
+             .lib fs\n\
+             .model ncorner NMOS (LEVEL=54 VERSION=4.5 VTH0=0.35 U0=480)\n\
+             .model pcorner PMOS (LEVEL=54 VERSION=4.5 VTH0=-0.55 U0=160)\n\
+             .endl fs\n\
+             .lib sf\n\
+             .model ncorner NMOS (LEVEL=54 VERSION=4.5 VTH0=0.55 U0=320)\n\
+             .model pcorner PMOS (LEVEL=54 VERSION=4.5 VTH0=-0.35 U0=240)\n\
+             .endl sf\n",
+        )
+        .expect("write corners.lib");
+
+        let path = root.to_string_lossy().to_string();
+        let mut vouts = std::collections::BTreeMap::new();
+        for corner in ["tt", "ff", "ss", "fs", "sf"] {
+            let deck = root.join(format!("inv_{corner}.sp"));
+            std::fs::write(
+                &deck,
+                format!(
+                    "corner inv {corner}\n\
+                     .lib corners.lib {corner}\n\
+                     .subckt inv out in 0\n\
+                     VDD vdd 0 1.8\n\
+                     VIN in 0 0.9\n\
+                     MP out in vdd vdd pcorner w=2u l=0.15u\n\
+                     MN out in 0 0 ncorner w=1u l=0.15u\n\
+                     .ends inv\n"
+                ),
+            )
+            .expect("write deck");
+            let deck_arg = deck.to_string_lossy().to_string();
+            let (status, out, err) = run_capture(&[
+                "simulate",
+                "--path",
+                &path,
+                "--netlist",
+                &deck_arg,
+                "--analysis",
+                "op",
+            ]);
+            assert_eq!(status, 0, "corner={corner}: {err}");
+            let parsed = summary(&out);
+            vouts.insert(corner, node_voltage(&parsed, "out"));
+        }
+        assert!(
+            vouts["fs"] < vouts["tt"] && vouts["tt"] < vouts["sf"],
+            "{vouts:?}"
+        );
+        assert!(vouts["ff"] != vouts["ss"], "{vouts:?}");
+
+        let bad_deck = root.join("inv_bad.sp");
+        std::fs::write(
+            &bad_deck,
+            "bad corner\n\
+             .lib corners.lib zz\n\
+             .subckt inv out 0\n\
+             R1 out 0 1k\n\
+             .ends inv\n",
+        )
+        .expect("write bad deck");
+        let bad_arg = bad_deck.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &bad_arg,
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("unknown .lib section 'zz'"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn simulate_cli_nand_full_adder_global_ground_subcircuit_converges_and_matches_truth_table() {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "icstudio-cli-nand-fa-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        icstudio_project::ProjectStore::create(
+            &root,
+            "nand-fa-demo",
+            icstudio_project::ObjectId::new(0x1111_2222_3333_4447, 0x5555_6666_7777_888b),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+
+        // 4-port NAND2 leaf with NMOS stack tied directly to global ground `0`.
+        let nand2 = Schematic::new("nand2")
+            .unwrap()
+            .with_port("a")
+            .unwrap()
+            .with_port("b")
+            .unwrap()
+            .with_port("y")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MP1",
+                    DeviceKind::Mosfet,
+                    nets(&["y", "a", "vdd", "vdd"]),
+                    "pmos",
+                )
+                .unwrap()
+                .with_parameter("w", "2u")
+                .unwrap()
+                .with_parameter("l", "1u")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MP2",
+                    DeviceKind::Mosfet,
+                    nets(&["y", "b", "vdd", "vdd"]),
+                    "pmos",
+                )
+                .unwrap()
+                .with_parameter("w", "2u")
+                .unwrap()
+                .with_parameter("l", "1u")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN1",
+                    DeviceKind::Mosfet,
+                    nets(&["y", "a", "mid", "0"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "2u")
+                .unwrap()
+                .with_parameter("l", "1u")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN2",
+                    DeviceKind::Mosfet,
+                    nets(&["mid", "b", "0", "0"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "2u")
+                .unwrap()
+                .with_parameter("l", "1u")
+                .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &nand2).expect("save nand2");
+
+        let path = root.to_string_lossy().to_string();
+        for (revision, (a_hi, b_hi, cin_hi)) in [
+            (false, false, false),
+            (false, false, true),
+            (false, true, false),
+            (false, true, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let v_val = |hi: bool| if hi { "1.8" } else { "0" };
+            let fa = Schematic::new("full_adder")
+                .unwrap()
+                .with_port("a")
+                .unwrap()
+                .with_port("b")
+                .unwrap()
+                .with_port("cin")
+                .unwrap()
+                .with_port("sum")
+                .unwrap()
+                .with_port("cout")
+                .unwrap()
+                .with_instance(
+                    Instance::primitive(
+                        "VDD",
+                        DeviceKind::VoltageSource,
+                        nets(&["vdd", "0"]),
+                        "1.8",
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::primitive(
+                        "VA",
+                        DeviceKind::VoltageSource,
+                        nets(&["a", "0"]),
+                        v_val(a_hi),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::primitive(
+                        "VB",
+                        DeviceKind::VoltageSource,
+                        nets(&["b", "0"]),
+                        v_val(b_hi),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::primitive(
+                        "VC",
+                        DeviceKind::VoltageSource,
+                        nets(&["cin", "0"]),
+                        v_val(cin_hi),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::subcircuit("X1", "nand2", nets(&["a", "b", "n1", "vdd"])).unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::subcircuit("X2", "nand2", nets(&["a", "n1", "n2", "vdd"])).unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::subcircuit("X3", "nand2", nets(&["b", "n1", "n3", "vdd"])).unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::subcircuit("X4", "nand2", nets(&["n2", "n3", "n4", "vdd"])).unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::subcircuit("X5", "nand2", nets(&["n4", "cin", "n5", "vdd"])).unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::subcircuit("X6", "nand2", nets(&["n4", "n5", "n6", "vdd"])).unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::subcircuit("X7", "nand2", nets(&["cin", "n5", "n7", "vdd"])).unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::subcircuit("X8", "nand2", nets(&["n6", "n7", "sum", "vdd"])).unwrap(),
+                )
+                .unwrap()
+                .with_instance(
+                    Instance::subcircuit("X9", "nand2", nets(&["n1", "n5", "cout", "vdd"]))
+                        .unwrap(),
+                )
+                .unwrap();
+            SchematicStore::save(&root, revision as u64, &fa).expect("save fa");
+
+            let (status, out, err) = run_capture(&[
+                "simulate",
+                "--path",
+                &path,
+                "--schematic",
+                "full_adder",
+                "--analysis",
+                "op",
+            ]);
+            assert_eq!(status, 0, "({a_hi},{b_hi},{cin_hi}): {err}");
+            let parsed = summary(&out);
+            assert_eq!(
+                parsed.get("converged"),
+                Some(&icstudio_platform::json::JsonValue::Bool(true)),
+                "({a_hi},{b_hi},{cin_hi})"
+            );
+            let sum_v = node_voltage(&parsed, "sum");
+            let cout_v = node_voltage(&parsed, "cout");
+            let total = (a_hi as u8) + (b_hi as u8) + (cin_hi as u8);
+            let exp_sum = (total & 1) == 1;
+            let exp_cout = (total >> 1) == 1;
+            if exp_sum {
+                assert!(sum_v > 1.6, "({a_hi},{b_hi},{cin_hi}) sum={sum_v}");
+            } else {
+                assert!(sum_v < 0.2, "({a_hi},{b_hi},{cin_hi}) sum={sum_v}");
+            }
+            if exp_cout {
+                assert!(cout_v > 1.6, "({a_hi},{b_hi},{cin_hi}) cout={cout_v}");
+            } else {
+                assert!(cout_v < 0.2, "({a_hi},{b_hi},{cin_hi}) cout={cout_v}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A project root holding a stored inverter with a load capacitor:
     /// VDD/VIN sources and a PMOS/NMOS pair driving `out`.
     fn inverter_project() -> PathBuf {
@@ -26628,11 +26942,23 @@ mod tests {
             "--analysis",
             "op",
         ];
-        let (status, dense_out, err) = run_capture(&base);
+        let (status, default_out, err) = run_capture(&base);
         assert_eq!(status, 0, "{err}");
-        let dense = summary(&dense_out);
+        let dense = summary(&default_out);
         assert_eq!(
             dense.get("solver").and_then(|value| value.as_str()),
+            Some("sparse-lu")
+        );
+
+        let mut dense_args: Vec<&str> = base.to_vec();
+        dense_args.extend(["--solver", "dense"]);
+        let (status, dense_explicit_out, err) = run_capture(&dense_args);
+        assert_eq!(status, 0, "{err}");
+        let dense_explicit = summary(&dense_explicit_out);
+        assert_eq!(
+            dense_explicit
+                .get("solver")
+                .and_then(|value| value.as_str()),
             Some("dense")
         );
 
@@ -26684,23 +27010,23 @@ mod tests {
             "--time-step",
             "1e-5",
         ];
-        let (status, fixed_out, err) = run_capture(&base);
+        let mut fixed_args: Vec<&str> = base.to_vec();
+        fixed_args.push("--fixed-step");
+        let (status, fixed_out, err) = run_capture(&fixed_args);
         assert_eq!(status, 0, "{err}");
         let fixed = summary(&fixed_out);
         assert!(fixed.get("adaptive").is_none(), "{fixed_out}");
         assert_eq!(
             fixed.get("solver").and_then(|value| value.as_str()),
-            Some("dense")
+            Some("sparse-lu")
         );
 
-        let mut adaptive_args: Vec<&str> = base.to_vec();
-        adaptive_args.push("--adaptive");
-        let (status, adaptive_out, err) = run_capture(&adaptive_args);
+        let (status, adaptive_out, err) = run_capture(&base);
         assert_eq!(status, 0, "{err}");
         let adaptive = summary(&adaptive_out);
         assert_eq!(
             adaptive.get("solver").and_then(|value| value.as_str()),
-            Some("dense")
+            Some("sparse-lu")
         );
         assert_ne!(
             adaptive.get("runId").and_then(|value| value.as_str()),
@@ -26894,7 +27220,7 @@ mod tests {
         assert!(hot.get("nodeVoltages").is_some());
         assert_eq!(
             hot.get("solver").and_then(|value| value.as_str()),
-            Some("dense")
+            Some("sparse-lu")
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -27085,6 +27411,35 @@ mod tests {
         assert!(err.contains("adaptive is only supported for tran"), "{err}");
 
         let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--analysis", "op", "--fixed-step"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("fixed-step is only supported for tran"),
+            "{err}"
+        );
+
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend([
+            "--analysis",
+            "tran",
+            "--stop-time",
+            "1e-9",
+            "--time-step",
+            "1e-11",
+            "--adaptive",
+            "--fixed-step",
+        ]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("either --adaptive or --fixed-step, not both"),
+            "{err}"
+        );
+
+        let mut arguments: Vec<&str> = base.to_vec();
         arguments.extend([
             "--analysis",
             "ac",
@@ -27119,6 +27474,7 @@ mod tests {
             "1e-9",
             "--time-step",
             "1e-11",
+            "--fixed-step",
         ]);
         assert_eq!(status, 0, "{err}");
         let parsed = summary(&out);

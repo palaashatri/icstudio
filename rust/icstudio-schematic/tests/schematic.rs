@@ -494,3 +494,106 @@ fn bind_package_skips_subcircuits() {
     let bound = schematic.bind_package(&package).unwrap();
     assert_eq!(bound, schematic);
 }
+
+#[test]
+fn two_level_hierarchy_preserves_global_ground_and_global_nets_without_prefixing() {
+    // Leaf subcircuit references reserved ground `0`, case-insensitive `GND!`,
+    // and global rail `vdd!`, alongside a strictly local net `mid`. None of
+    // those globals are formal ports of the leaf or mid-level subcircuit.
+    let leaf = Schematic::new("leaf_inv")
+        .unwrap()
+        .with_port("a")
+        .unwrap()
+        .with_port("y")
+        .unwrap()
+        .with_instance(mosfet("MP1", "pmos", &["mid", "a", "vdd!", "vdd!"], &[]))
+        .unwrap()
+        .with_instance(mosfet("MN1", "nmos", &["mid", "a", "0", "0"], &[]))
+        .unwrap()
+        .with_instance(mosfet("MN2", "nmos", &["y", "mid", "GND!", "gnd!"], &[]))
+        .unwrap();
+
+    // Mid-level hierarchy instantiates the leaf and connects `vdd!` / `gnd!`
+    // to another leaf subcircuit's ports as well.
+    let mid = Schematic::new("mid_stage")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_instance(Instance::subcircuit("XLEAF", "leaf_inv", nets(&["in", "out"])).unwrap())
+        .unwrap()
+        .with_instance(resistor("RLOAD", &["out", "vdd!"], "10k"))
+        .unwrap();
+
+    let top = Schematic::new("top")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_instance(Instance::subcircuit("XMID", "mid_stage", nets(&["in", "out"])).unwrap())
+        .unwrap();
+
+    let mut library = BTreeMap::new();
+    library.insert("leaf_inv".to_string(), leaf);
+    library.insert("mid_stage".to_string(), mid);
+
+    let flat = netlist(&top, &library).unwrap();
+    let canonical = SpiceWriter::canonical_text(&flat).unwrap();
+    let top_circuit = &flat.circuits()["top"];
+
+    assert_eq!(
+        top_circuit.instances()["M_XMID/XLEAF/MP1"].terminals,
+        nets(&["XMID/XLEAF/mid", "in", "vdd!", "vdd!"])
+    );
+    assert_eq!(
+        top_circuit.instances()["M_XMID/XLEAF/MN1"].terminals,
+        nets(&["XMID/XLEAF/mid", "in", "0", "0"])
+    );
+    assert_eq!(
+        top_circuit.instances()["M_XMID/XLEAF/MN2"].terminals,
+        nets(&["out", "XMID/XLEAF/mid", "0", "0"])
+    );
+    assert_eq!(
+        top_circuit.instances()["R_XMID/RLOAD"].terminals,
+        nets(&["out", "vdd!"])
+    );
+    assert!(
+        !canonical.contains("XMID/0")
+            && !canonical.contains("XMID/XLEAF/0")
+            && !canonical.contains("XMID/vdd!")
+            && !canonical.contains("XMID/XLEAF/vdd!")
+            && !canonical.contains("XMID/XLEAF/GND!")
+            && !canonical.contains("XMID/XLEAF/gnd!"),
+        "global ground/nets must never be path-prefixed:\n{canonical}"
+    );
+
+    // Formal port binding takes precedence if a subcircuit explicitly declares
+    // a global-style name as one of its ports.
+    let explicit_port_child = Schematic::new("explicit_port")
+        .unwrap()
+        .with_port("vdd!")
+        .unwrap()
+        .with_port("y")
+        .unwrap()
+        .with_instance(resistor("R1", &["y", "vdd!"], "1k"))
+        .unwrap();
+    let explicit_top = Schematic::new("top")
+        .unwrap()
+        .with_port("rail_a")
+        .unwrap()
+        .with_port("y")
+        .unwrap()
+        .with_instance(
+            Instance::subcircuit("XPORT", "explicit_port", nets(&["rail_a", "y"])).unwrap(),
+        )
+        .unwrap();
+    let mut explicit_lib = BTreeMap::new();
+    explicit_lib.insert("explicit_port".to_string(), explicit_port_child);
+    let explicit_flat = netlist(&explicit_top, &explicit_lib).unwrap();
+    assert_eq!(
+        explicit_flat.circuits()["top"].instances()["R_XPORT/R1"].terminals,
+        nets(&["y", "rail_a"])
+    );
+}

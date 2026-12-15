@@ -712,6 +712,17 @@ impl Analysis {
     /// value produce the same analysis, and therefore the same run id.
     fn resolve(&self, circuit: &Circuit) -> Result<Analysis, SimulationError> {
         match self {
+            Analysis::Dc {
+                source,
+                start,
+                stop,
+                step,
+            } => Ok(Analysis::Dc {
+                source: resolve_independent_source_name(circuit, source)?,
+                start: *start,
+                stop: *stop,
+                step: *step,
+            }),
             Analysis::Pac {
                 period,
                 harmonics,
@@ -791,31 +802,18 @@ impl Analysis {
                         "unknown output node '{output_node}'"
                     )));
                 }
-                let independent = |element: &Element| match element {
-                    Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
-                        Some(name.clone())
-                    }
-                    _ => None,
-                };
                 let input_source = match input_source {
-                    Some(source) => source.clone(),
+                    Some(source) => resolve_independent_source_name(circuit, source)?,
                     None => circuit
                         .elements()
                         .iter()
-                        .find_map(independent)
+                        .filter_map(independent_source_name)
+                        .next()
+                        .map(str::to_string)
                         .ok_or_else(|| {
                             SimulationError::runtime("noise analysis needs an independent source")
                         })?,
                 };
-                if !circuit
-                    .elements()
-                    .iter()
-                    .any(|element| independent(element).as_deref() == Some(input_source.as_str()))
-                {
-                    return Err(SimulationError::runtime(format!(
-                        "unknown independent source '{input_source}'"
-                    )));
-                }
                 Ok(Analysis::Noise {
                     start_frequency: *start_frequency,
                     stop_frequency: *stop_frequency,
@@ -836,35 +834,123 @@ impl Analysis {
 /// in element order. Every failure is a named runtime error in the
 /// noise voice: no independent source at all, or a name that is not
 /// an independent source element.
+fn independent_source_name(element: &Element) -> Option<&str> {
+    match element {
+        Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
+            Some(name.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn bare_instance_matches(element_name: &str, requested: &str, case_insensitive: bool) -> bool {
+    let eq = |a: &str, b: &str| {
+        if case_insensitive {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let ends_with = |s: &str, suffix: &str| {
+        if case_insensitive {
+            s.len() >= suffix.len()
+                && s.is_char_boundary(s.len() - suffix.len())
+                && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        } else {
+            s.ends_with(suffix)
+        }
+    };
+    let v_prefixed = format!("V_{requested}");
+    let i_prefixed = format!("I_{requested}");
+    let suffix_underscore = format!("_{requested}");
+    let suffix_slash = format!("/{requested}");
+    let stripped = element_name
+        .split_once('_')
+        .map_or(element_name, |(_, rest)| rest);
+    eq(element_name, &v_prefixed)
+        || eq(element_name, &i_prefixed)
+        || eq(stripped, requested)
+        || ends_with(element_name, &suffix_underscore)
+        || ends_with(element_name, &suffix_slash)
+}
+
+/// Resolves an independent source name against `circuit` in priority order:
+/// exact netlist element name (`V_VIN`), exact bare schematic instance/path
+/// (`VIN` -> `V_VIN`/`I_VIN` or `/VIN`), unique case-insensitive element name,
+/// and unique case-insensitive bare instance/path.
+fn resolve_independent_source_name(
+    circuit: &Circuit,
+    requested: &str,
+) -> Result<String, SimulationError> {
+    let names: Vec<&str> = circuit
+        .elements()
+        .iter()
+        .filter_map(independent_source_name)
+        .collect();
+    if let Some(&exact) = names.iter().find(|&&name| name == requested) {
+        return Ok(exact.to_string());
+    }
+    let exact_bare: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| bare_instance_matches(name, requested, false))
+        .collect();
+    match exact_bare.as_slice() {
+        [only] => return Ok((*only).to_string()),
+        many if !many.is_empty() => {
+            return Err(SimulationError::runtime(format!(
+                "ambiguous independent source '{requested}'; matches: {}",
+                many.join(", ")
+            )));
+        }
+        _ => {}
+    }
+    let ci_exact: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| name.eq_ignore_ascii_case(requested))
+        .collect();
+    match ci_exact.as_slice() {
+        [only] => return Ok((*only).to_string()),
+        many if !many.is_empty() => {
+            return Err(SimulationError::runtime(format!(
+                "ambiguous independent source '{requested}'; matches: {}",
+                many.join(", ")
+            )));
+        }
+        _ => {}
+    }
+    let ci_bare: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| bare_instance_matches(name, requested, true))
+        .collect();
+    match ci_bare.as_slice() {
+        [only] => Ok((*only).to_string()),
+        many if !many.is_empty() => Err(SimulationError::runtime(format!(
+            "ambiguous independent source '{requested}'; matches: {}",
+            many.join(", ")
+        ))),
+        _ => Err(SimulationError::runtime(format!(
+            "unknown independent source '{requested}'"
+        ))),
+    }
+}
+
 fn resolve_pac_input_source(
     circuit: &Circuit,
     input_source: &str,
 ) -> Result<String, SimulationError> {
-    let independent = |element: &Element| match element {
-        Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
-            Some(name.clone())
-        }
-        _ => None,
-    };
-    let resolved = if input_source.trim().is_empty() {
-        circuit
+    if input_source.trim().is_empty() {
+        return circuit
             .elements()
             .iter()
-            .find_map(independent)
-            .ok_or_else(|| SimulationError::runtime("pac analysis needs an independent source"))?
-    } else {
-        input_source.to_string()
-    };
-    if !circuit
-        .elements()
-        .iter()
-        .any(|element| independent(element).as_deref() == Some(resolved.as_str()))
-    {
-        return Err(SimulationError::runtime(format!(
-            "unknown independent source '{resolved}'"
-        )));
+            .filter_map(independent_source_name)
+            .next()
+            .map(str::to_string)
+            .ok_or_else(|| SimulationError::runtime("pac analysis needs an independent source"));
     }
-    Ok(resolved)
+    resolve_independent_source_name(circuit, input_source)
 }
 
 /// The PXF probe sources of a bound circuit: the named list passed
@@ -890,29 +976,17 @@ fn resolve_pxf_input_sources(
     circuit: &Circuit,
     input_sources: &[String],
 ) -> Result<Vec<String>, SimulationError> {
-    let independent = |element: &Element| match element {
-        Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
-            Some(name.clone())
-        }
-        _ => None,
-    };
+    let mut resolved = Vec::with_capacity(input_sources.len());
     for source in input_sources {
         // No defaulting: a blank entry is left for the core PXF
         // validation, which names it by index.
         if source.trim().is_empty() {
+            resolved.push(source.clone());
             continue;
         }
-        if !circuit
-            .elements()
-            .iter()
-            .any(|element| independent(element).as_deref() == Some(source.as_str()))
-        {
-            return Err(SimulationError::runtime(format!(
-                "unknown independent source '{source}'"
-            )));
-        }
+        resolved.push(resolve_independent_source_name(circuit, source)?);
     }
-    Ok(input_sources.to_vec())
+    Ok(resolved)
 }
 
 /// The PNoise output node of a bound circuit: `output_node` when it
@@ -982,22 +1056,7 @@ fn resolve_pnoise_input_source(
     if source.trim().is_empty() {
         return Ok(Some(source.clone()));
     }
-    let independent = |element: &Element| match element {
-        Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
-            Some(name.clone())
-        }
-        _ => None,
-    };
-    if !circuit
-        .elements()
-        .iter()
-        .any(|element| independent(element).as_deref() == Some(source.as_str()))
-    {
-        return Err(SimulationError::runtime(format!(
-            "unknown independent source '{source}'"
-        )));
-    }
-    Ok(Some(source.clone()))
+    resolve_independent_source_name(circuit, source).map(Some)
 }
 
 /// The PAC/PXF trajectory selection as folded into the run identity
@@ -1305,11 +1364,12 @@ pub struct SimulationRequest {
     pub model_package: String,
     /// Whether to store the exact result set under the project.
     pub persist: bool,
-    /// Real linear solver for the Newton loop ([`SolverKind::Dense`] by
+    /// Real linear solver for the Newton loop ([`SolverKind::SparseLu`] by
     /// default; AC and noise analysis stay on the dense complex LU even when
-    /// this is [`SolverKind::Sparse`]).
+    /// this is [`SolverKind::Sparse`] or [`SolverKind::SparseLu`]).
     pub solver: SolverKind,
-    /// Adaptive LTE step control for a transient analysis. Only valid with
+    /// Adaptive LTE step control for a transient analysis (true by default for
+    /// [`Analysis::Tran`], false otherwise). Only valid with
     /// [`Analysis::Tran`]; enabling it for any other analysis is a malformed
     /// request. Tolerances are derived from the run's accuracy mode (see
     /// [`adaptive_options_for_accuracy`]).
@@ -1335,17 +1395,18 @@ pub struct SimulationRequest {
 }
 
 impl SimulationRequest {
-    /// A request with the default packages, the dense solver, fixed-step
-    /// transient, and no persistence.
+    /// A request with the default packages, the `SparseLu` solver,
+    /// LTE-adaptive transient for [`Analysis::Tran`], and no persistence.
     pub fn new(schematic_name: impl Into<String>, analysis: Analysis) -> Self {
+        let adaptive = matches!(analysis, Analysis::Tran { .. });
         SimulationRequest {
             schematic_name: schematic_name.into(),
             analysis,
             device_package: DEFAULT_DEVICE_PACKAGE.to_string(),
             model_package: DEFAULT_MODEL_PACKAGE.to_string(),
             persist: false,
-            solver: SolverKind::Dense,
-            adaptive: false,
+            solver: SolverKind::SparseLu,
+            adaptive,
             temperature_k: None,
         }
     }
@@ -3904,11 +3965,22 @@ fn validate_supply(supply: Option<(&str, f64)>) -> Result<(), SimulationError> {
 /// Applies a supply override to the bound circuit after binding (see
 /// [`Circuit::set_named_source_dc`] for precedence and refusals). Absent is
 /// a no-op: the bound circuit, and therefore the run, is the legacy one.
-fn apply_supply(circuit: &mut Circuit, supply: Option<(&str, f64)>) -> Result<(), SimulationError> {
+fn apply_supply(
+    circuit: &mut Circuit,
+    supply: Option<(&str, f64)>,
+) -> Result<Option<(String, f64)>, SimulationError> {
     if let Some((source, volts)) = supply {
-        circuit.set_named_source_dc(source, volts)?;
+        let resolved = match resolve_independent_source_name(circuit, source) {
+            Ok(name) => name,
+            Err(err) if err.message().starts_with("ambiguous independent source") => {
+                return Err(err);
+            }
+            Err(_) => source.to_string(),
+        };
+        circuit.set_named_source_dc(&resolved, volts)?;
+        return Ok(Some((resolved, volts)));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The Verilog-A module identity lines folded into the run identity: one
@@ -4634,7 +4706,10 @@ pub fn run_netlist_simulation_with_supply_verilog_a_and_device_package_and_diode
     let mut circuit = crate::netlist::from_netlist_with_verilog_a(netlist, models, registry)?;
     circuit.set_solver(solver);
     apply_temperature(&mut circuit, temperature_k);
-    apply_supply(&mut circuit, supply)?;
+    let supply = apply_supply(&mut circuit, supply)?;
+    let supply = supply
+        .as_ref()
+        .map(|(source, volts)| (source.as_str(), *volts));
     let analysis = analysis.resolve(&circuit)?;
     // Bound-model content fold (netlist entries only): derived from
     // the bound circuit's owned card copies, appended after the
@@ -9488,7 +9563,7 @@ mod tests {
         assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
         assert_eq!(request.model_package, DEFAULT_MODEL_PACKAGE);
         assert!(!request.persist);
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.temperature_k, None);
     }
@@ -9883,7 +9958,7 @@ mod tests {
         assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
         assert_eq!(request.model_package, DEFAULT_MODEL_PACKAGE);
         assert!(!request.persist);
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.temperature_k, None);
         assert!(request.with_persist(true).persist);
@@ -9992,6 +10067,32 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), SimulationErrorKind::Runtime, "{error}");
         assert_eq!(error.message(), "pac analysis needs an independent source");
+    }
+
+    #[test]
+    fn dc_resolve_accepts_bare_instance_names_and_case_insensitive() {
+        let mut circuit = Circuit::new();
+        let in_node = circuit.node("in");
+        let mid_node = circuit.node("mid");
+        let ground = circuit.ground();
+        circuit.voltage_source("V_VIN", in_node, ground, 1.8);
+        circuit.resistor("R1", in_node, mid_node, 1_000.0);
+        circuit.current_source("I_IBIAS", mid_node, ground, 1.0e-3);
+
+        let dc = |source: &str| Analysis::Dc {
+            source: source.to_string(),
+            start: 0.0,
+            stop: 1.8,
+            step: 0.9,
+        };
+        assert_eq!(dc("V_VIN").resolve(&circuit).unwrap(), dc("V_VIN"));
+        assert_eq!(dc("VIN").resolve(&circuit).unwrap(), dc("V_VIN"));
+        assert_eq!(dc("vin").resolve(&circuit).unwrap(), dc("V_VIN"));
+        assert_eq!(dc("IBIAS").resolve(&circuit).unwrap(), dc("I_IBIAS"));
+        assert_eq!(dc("ibias").resolve(&circuit).unwrap(), dc("I_IBIAS"));
+        let err = dc("NOPE").resolve(&circuit).unwrap_err();
+        assert_eq!(err.kind(), SimulationErrorKind::Runtime);
+        assert_eq!(err.message(), "unknown independent source 'NOPE'");
     }
 
     #[test]
@@ -10600,7 +10701,7 @@ mod tests {
         assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
         assert_eq!(request.model_package, DEFAULT_MODEL_PACKAGE);
         assert!(!request.persist);
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.temperature_k, None);
         assert!(request.with_persist(true).persist);
@@ -13199,7 +13300,7 @@ mod tests {
         assert_eq!(request.device_package, DEFAULT_DEVICE_PACKAGE);
         assert_eq!(request.model_package, DEFAULT_MODEL_PACKAGE);
         assert!(!request.persist);
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.temperature_k, None);
         assert!(request.with_persist(true).persist);

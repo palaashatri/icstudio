@@ -275,14 +275,10 @@ fn remaining_selectors_refuse_every_value_by_name_with_reason() {
 }
 
 #[test]
-fn version_stays_refused() {
-    // No version declared by the subset, so no VERSION value is a
-    // provably-equivalent named mode (stage b does not change this).
-    let error = parse_bsim4_model_card(".model nsub nmos LEVEL=54 VERSION=4.5").unwrap_err();
-    assert!(
-        error.0.contains("VERSION=4.5") && error.0.contains("declares no BSIM4 version"),
-        "{error}"
-    );
+fn version_accepts_bsim4_and_rejects_non_bsim4() {
+    parse_bsim4_model_card(".model nsub nmos LEVEL=54 VERSION=4.5").unwrap();
+    let error = parse_bsim4_model_card(".model nsub nmos LEVEL=54 VERSION=3.1").unwrap_err();
+    assert!(error.0.contains("VERSION=3.1"), "{error}");
 }
 
 #[test]

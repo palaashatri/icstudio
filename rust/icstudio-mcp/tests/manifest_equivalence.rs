@@ -946,14 +946,14 @@ fn cli_mcp_and_sdk_share_one_adaptive_tran_run_manifest() {
     let root = inverter_project();
     let path = root.to_string_lossy().to_string();
 
-    let direct_adaptive = icstudio_spice::run_simulation(
-        &root,
-        &SimulationRequest::tran("inverter", 1e-11, 1e-9).with_adaptive(true),
-    )
-    .expect("direct adaptive tran run");
-    let direct_fixed =
+    let direct_adaptive =
         icstudio_spice::run_simulation(&root, &SimulationRequest::tran("inverter", 1e-11, 1e-9))
-            .expect("direct fixed tran run");
+            .expect("direct adaptive tran run");
+    let direct_fixed = icstudio_spice::run_simulation(
+        &root,
+        &SimulationRequest::tran("inverter", 1e-11, 1e-9).with_adaptive(false),
+    )
+    .expect("direct fixed tran run");
     assert_ne!(direct_adaptive.run_id(), direct_fixed.run_id());
     let counters = direct_adaptive.adaptive().expect("adaptive counters");
     assert!(counters.accepted > 0);
@@ -989,7 +989,7 @@ fn cli_mcp_and_sdk_share_one_adaptive_tran_run_manifest() {
     );
     assert_eq!(
         parsed.get("solver").and_then(JsonValue::as_str),
-        Some("dense")
+        Some("sparse-lu")
     );
     let adaptive = parsed.get("adaptive").expect("adaptive block");
     assert_eq!(
@@ -1000,6 +1000,29 @@ fn cli_mcp_and_sdk_share_one_adaptive_tran_run_manifest() {
         adaptive.get("rejected").and_then(JsonValue::as_i64),
         Some(counters.rejected as i64)
     );
+
+    // Explicit opt-out: CLI `--fixed-step`, MCP `"adaptive":false`, and SDK `with_adaptive(false)`.
+    let cli_fixed = run_cli(&[
+        "simulate".to_string(),
+        "--path".to_string(),
+        root.to_string_lossy().to_string(),
+        "--schematic".to_string(),
+        "inverter".to_string(),
+        "--analysis".to_string(),
+        "tran".to_string(),
+        "--stop-time".to_string(),
+        "1e-9".to_string(),
+        "--time-step".to_string(),
+        "1e-11".to_string(),
+        "--fixed-step".to_string(),
+    ]);
+    let mcp_fixed = run_mcp(
+        &root,
+        "{\"name\":\"inverter\",\"analysis\":\"tran\",\"stopTime\":1e-9,\
+         \"timeStep\":1e-11,\"adaptive\":false}",
+    );
+    assert_eq!(cli_fixed, direct_fixed.to_json(), "CLI fixed-step summary");
+    assert_eq!(mcp_fixed, direct_fixed.to_json(), "MCP fixed-step summary");
 
     let _ = std::fs::remove_dir_all(root);
 }

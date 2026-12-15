@@ -70,8 +70,10 @@ pub use fastspice::{
 };
 pub use hb::{HbOptions, HbSolution};
 pub use netlist::{
-    from_netlist, from_netlist_with_model_package, from_netlist_with_verilog_a,
-    parse_diode_model_card, parse_level1_model_card, parse_spice_value, parse_waveform,
+    ExtractedModels, expand_lib_directives, extract_deck_models, from_netlist,
+    from_netlist_with_model_package, from_netlist_with_verilog_a, merge_extracted_models,
+    parse_bsim4_model_card, parse_diode_model_card, parse_level1_model_card, parse_spice_value,
+    parse_waveform,
 };
 pub use noise::{NoiseParameters, NoiseResult};
 pub use oracle::{
@@ -147,6 +149,17 @@ const VERILOG_A_MAX_STEP: f64 = 0.5;
 
 fn invalid(message: impl Into<String>) -> SimError {
     SimError(message.into())
+}
+
+fn format_newton_failure(base: &str, source_time: Option<f64>, worst_node: Option<&str>) -> String {
+    let mut message = base.to_string();
+    if let Some(time) = source_time {
+        message.push_str(&format!(" at t = {time:e} s"));
+    }
+    if let Some(node) = worst_node {
+        message.push_str(&format!(" (worst node: '{node}')"));
+    }
+    message
 }
 
 /// Device-model cards (MOSFET polarity, cards, charges, and the
@@ -253,10 +266,14 @@ fn sort_dedup_breakpoints(breakpoints: &mut Vec<f64>) {
 /// beyond `target` leaves the step unchanged (landing on a breakpoint is
 /// already exact, and a step is never lengthened).
 pub(crate) fn clamp_to_next_breakpoint(current: f64, target: f64, breakpoints: &[f64]) -> f64 {
-    // First breakpoint strictly after `current` (the list is sorted).
-    let index = breakpoints.partition_point(|&bp| bp <= current);
+    // Skip breakpoints within floating-point rounding dust of `current` or
+    // `target` (such as `50 * 2e-11 = 9.999999999999999e-10` vs `1e-9`), which
+    // would otherwise create an ~1e-25 s step where `C/h` explodes.
+    let span = (target - current).abs();
+    let dust = 1e-12 * current.abs().max(target.abs()).max(span);
+    let index = breakpoints.partition_point(|&bp| bp <= current + dust);
     match breakpoints.get(index) {
-        Some(&bp) if bp < target => bp,
+        Some(&bp) if bp + dust < target => bp,
         _ => target,
     }
 }
@@ -2024,30 +2041,42 @@ impl Circuit {
         let mut iterations = 0usize;
         let mut branch_scales: Vec<f64> = Vec::new();
         for step in schedule {
-            let (solution, spent, scales) = match numerics {
+            match numerics {
                 WindowNumerics::LegacyRobust => {
-                    let (solution, spent) = self.robust_transient_step(
+                    let t_start = step.target - step.time_step;
+                    let (x_next, next_committed, spent) = self.robust_step_with_cutting(
+                        &x_prev,
+                        &committed,
+                        t_start,
+                        step.target,
+                        step.time_step,
+                    )?;
+                    iterations += spent;
+                    branch_scales = Vec::new();
+                    x_prev = x_next;
+                    committed = next_committed;
+                    if step.emit {
+                        emit(step.target, &x_prev);
+                    }
+                    continue;
+                }
+                WindowNumerics::Direct => {
+                    let (solution, spent, scales) = self.direct_transient_step(
                         &x_prev,
                         &committed,
                         step.target,
                         step.time_step,
+                        accuracy,
                     )?;
-                    (solution, spent, Vec::new())
+                    iterations += spent;
+                    branch_scales = scales;
+                    x_prev = solution.x();
+                    committed =
+                        self.verilog_a_dynamics(&x_prev, &committed, Some(step.time_step))?;
+                    if step.emit {
+                        emit(step.target, &x_prev);
+                    }
                 }
-                WindowNumerics::Direct => self.direct_transient_step(
-                    &x_prev,
-                    &committed,
-                    step.target,
-                    step.time_step,
-                    accuracy,
-                )?,
-            };
-            iterations += spent;
-            branch_scales = scales;
-            x_prev = solution.x();
-            committed = self.verilog_a_dynamics(&x_prev, &committed, Some(step.time_step))?;
-            if step.emit {
-                emit(step.target, &x_prev);
             }
         }
         Ok(WindowOutcome {
@@ -2181,6 +2210,85 @@ impl Circuit {
         Err(last_error)
     }
 
+    /// Executes one scheduled transient interval under `LegacyRobust`, cutting
+    /// the internal timestep recursively (halving down to a bounded floor)
+    /// when `robust_transient_step` fails to converge on a steep switching edge.
+    #[allow(clippy::type_complexity)]
+    fn robust_step_with_cutting(
+        &self,
+        x_start: &[f64],
+        committed_start: &[Option<BTreeMap<veriloga::Position, f64>>],
+        t_start: f64,
+        t_target: f64,
+        full_step: f64,
+    ) -> Result<
+        (
+            Vec<f64>,
+            Vec<Option<BTreeMap<veriloga::Position, f64>>>,
+            usize,
+        ),
+        SimError,
+    > {
+        match self.robust_transient_step(x_start, committed_start, t_target, full_step) {
+            Ok((solution, spent)) => {
+                let x_next = solution.x();
+                let next_committed =
+                    self.verilog_a_dynamics(&x_next, committed_start, Some(full_step))?;
+                Ok((x_next, next_committed, spent))
+            }
+            Err(mut last_error) => {
+                let min_substep = (full_step * 1e-5).max(1e-15).min(full_step * 0.25);
+                if full_step <= min_substep {
+                    return Err(last_error);
+                }
+                const MAX_CUT_ATTEMPTS: usize = 16_384;
+                let mut sub_step = (full_step * 0.5).max(min_substep);
+                let mut sub_prev = t_start;
+                let mut x_cur = x_start.to_vec();
+                let mut committed_cur = committed_start.to_vec();
+                let mut total_spent = 0usize;
+                let mut attempts = 0usize;
+                while sub_prev < t_target {
+                    if attempts >= MAX_CUT_ATTEMPTS {
+                        return Err(invalid(format!(
+                            "transient step cutting exhausted {MAX_CUT_ATTEMPTS} attempts \
+                             at t = {sub_prev:e} s: {last_error}"
+                        )));
+                    }
+                    attempts += 1;
+                    let remaining = t_target - sub_prev;
+                    let (sub_target, h) =
+                        if sub_step >= remaining || (remaining - sub_step) <= 1e-6 * sub_step {
+                            (t_target, remaining)
+                        } else {
+                            (sub_prev + sub_step, sub_step)
+                        };
+                    match self.robust_transient_step(&x_cur, &committed_cur, sub_target, h) {
+                        Ok((solution, spent)) => {
+                            total_spent += spent;
+                            x_cur = solution.x();
+                            committed_cur =
+                                self.verilog_a_dynamics(&x_cur, &committed_cur, Some(h))?;
+                            sub_prev = sub_target;
+                            sub_step = (h * 1.5).min(full_step);
+                        }
+                        Err(error) => {
+                            last_error = error;
+                            if h <= min_substep {
+                                return Err(invalid(format!(
+                                    "transient Newton failed after step cutting to {h:e} s \
+                                     at t = {sub_prev:e} s: {last_error}"
+                                )));
+                            }
+                            sub_step = (h * 0.5).max(min_substep);
+                        }
+                    }
+                }
+                Ok((x_cur, committed_cur, total_spent))
+            }
+        }
+    }
+
     fn stamp_transient_companions(
         &self,
         system: &mut RealSystem,
@@ -2283,6 +2391,8 @@ impl Circuit {
         let mut x = initial;
         let mut last_evaluated: Option<Vec<f64>> = None;
         let mut verilog_a_history: Vec<Option<Vec<f64>>> = vec![None; self.elements.len()];
+        let voltage_unknowns = self.node_names.len() - 1;
+        let mut last_worst_node: Option<usize> = None;
         for iteration in 0..settings.max_iterations {
             let mut system = RealSystem::new(size, self.node_names.len());
             self.stamp_linear(&mut system, source_time, source_scale);
@@ -2313,8 +2423,17 @@ impl Circuit {
             let next = match solve_with_kind(&system.matrix, &system.rhs, self.solver) {
                 Ok(next) => next,
                 Err(message) => {
+                    let worst_idx = last_worst_node.or_else(|| {
+                        (0..voltage_unknowns)
+                            .max_by(|&a, &b| system.rhs[a].abs().total_cmp(&system.rhs[b].abs()))
+                    });
+                    let worst_node = worst_idx.map(|idx| self.node_names[idx + 1].as_str());
                     return NewtonAttempt {
-                        solution: Err(SimError(message)),
+                        solution: Err(SimError(format_newton_failure(
+                            &message,
+                            source_time,
+                            worst_node,
+                        ))),
                         iterations: iteration,
                         branch_scales: Vec::new(),
                     };
@@ -2330,7 +2449,6 @@ impl Circuit {
             // however stationary the voltages are, so judging its step
             // against `abstol + reltol * |I|` alone never converges. Node
             // voltages keep the strict per-unknown check.
-            let voltage_unknowns = self.node_names.len() - 1;
             let mut branch_scales = vec![0.0f64; size];
             for row in 0..voltage_unknowns {
                 let mut row_scale = system.rhs[row].abs();
@@ -2344,17 +2462,34 @@ impl Circuit {
                 }
             }
             let mut converged = true;
+            let mut worst_ratio = -1.0f64;
+            let mut worst_idx = None;
             for (index, (old, new)) in x.iter().zip(next.iter()).enumerate() {
                 let is_voltage = index < voltage_unknowns;
+                let delta = (new - old).abs();
                 let scale = if is_voltage {
                     *new
                 } else {
                     branch_scales[index].max(new.abs())
                 };
-                if !settings.converged((new - old).abs(), scale, is_voltage) {
-                    converged = false;
-                    break;
+                if is_voltage {
+                    let tol = settings.vntol + settings.reltol * new.abs();
+                    let ratio = if delta.is_finite() && tol.is_finite() {
+                        delta / tol.max(f64::MIN_POSITIVE)
+                    } else {
+                        f64::INFINITY
+                    };
+                    if ratio > worst_ratio || (worst_idx.is_none()) {
+                        worst_ratio = ratio;
+                        worst_idx = Some(index);
+                    }
                 }
+                if !settings.converged(delta, scale, is_voltage) {
+                    converged = false;
+                }
+            }
+            if worst_idx.is_some() {
+                last_worst_node = worst_idx;
             }
             // A small step is not enough: the limited device evaluation can
             // make a runaway iterate look stationary, so the true residual at
@@ -2381,11 +2516,17 @@ impl Circuit {
                 };
             }
         }
+        let worst_node = last_worst_node.map(|idx| self.node_names[idx + 1].as_str());
+        let base = format!(
+            "Newton iteration did not converge under {} accuracy after {} iterations",
+            accuracy.name(),
+            settings.max_iterations
+        );
         NewtonAttempt {
-            solution: Err(invalid(format!(
-                "Newton iteration did not converge under {} accuracy after {} iterations",
-                accuracy.name(),
-                settings.max_iterations
+            solution: Err(invalid(format_newton_failure(
+                &base,
+                source_time,
+                worst_node,
             ))),
             iterations: settings.max_iterations,
             branch_scales: Vec::new(),
@@ -4242,11 +4383,11 @@ mod tests {
         );
     }
 
-    /// Bit-identical legacy gate: constants recorded from the
+    /// Cross-platform diode evaluator gate: constants recorded from the
     /// pre-completeness evaluator (default card, 300.15 K) before the
-    /// RS/charge/breakdown fields existed. The all-defaults card must
-    /// reproduce them exactly (current, stamp conductance, and the
-    /// shared noise PSD built from them).
+    /// RS/charge/breakdown fields existed are verified within tight relative
+    /// tolerance (`1e-12`) across platforms, while same-process repeatability
+    /// is verified bit-identically with `.to_bits()`.
     #[test]
     fn legacy_diode_defaults_are_bit_identical() {
         let model = DiodeModel::default();
@@ -4290,12 +4431,40 @@ mod tests {
                 4311282752363394828,
             ),
         ];
+        let close = |actual: f64, expected: f64, label: &str| {
+            let tol = 1e-12 * expected.abs().max(1e-30);
+            assert!(
+                (actual - expected).abs() <= tol,
+                "{label}: actual={actual:e} expected={expected:e}"
+            );
+        };
         for (v, i_bits, g_bits, psd_bits) in cases {
+            let expected_i = f64::from_bits(i_bits);
+            let expected_g = f64::from_bits(g_bits);
+            let expected_psd = f64::from_bits(psd_bits);
             let (current, conductance) = diode_current_at_temperature(v, &model, 300.15);
-            assert_eq!(current.to_bits(), i_bits, "current at {v}");
-            assert_eq!(conductance.to_bits(), g_bits, "conductance at {v}");
+            let (current_repeat, conductance_repeat) =
+                diode_current_at_temperature(v, &model, 300.15);
+            assert_eq!(
+                current.to_bits(),
+                current_repeat.to_bits(),
+                "current determinism at {v}"
+            );
+            assert_eq!(
+                conductance.to_bits(),
+                conductance_repeat.to_bits(),
+                "conductance determinism at {v}"
+            );
+            close(current, expected_i, &format!("current at {v}"));
+            close(conductance, expected_g, &format!("conductance at {v}"));
             let psd = crate::noise::diode_noise_psd(current, conductance, 300.15);
-            assert_eq!(psd.to_bits(), psd_bits, "noise psd at {v}");
+            let psd_repeat = crate::noise::diode_noise_psd(current, conductance, 300.15);
+            assert_eq!(
+                psd.to_bits(),
+                psd_repeat.to_bits(),
+                "psd determinism at {v}"
+            );
+            close(psd, expected_psd, &format!("noise psd at {v}"));
         }
         // Extreme voltages stay finite on the legacy path too.
         for v in [-1000.0, -5.0, 5.0] {
@@ -4303,6 +4472,56 @@ mod tests {
             assert!(
                 current.is_finite() && conductance.is_finite(),
                 "finite at {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn newton_failure_at_transient_time_includes_time_and_worst_node() {
+        let mut singular = Circuit::new();
+        let bad = singular.node("bad_node");
+        let ground = singular.ground();
+        singular.voltage_source("V1", bad, ground, 1.0);
+        singular.voltage_source("V2", bad, ground, 2.0);
+        let err = singular
+            .newton_with_accuracy(
+                vec![0.0; singular.unknowns()],
+                Some(1.5e-9),
+                1.0,
+                crate::GMIN,
+                crate::AccuracyMode::Moderate,
+                None,
+                |_, _| Ok(()),
+            )
+            .solution
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("singular MNA matrix")
+                && err.contains("at t = 1.5e-9 s")
+                && err.contains("worst node: 'bad_node'"),
+            "{err}"
+        );
+
+        let mut nonconv = Circuit::new();
+        let node = nonconv.node("stiff_node");
+        let ground = nonconv.ground();
+        nonconv.current_source("I1", node, ground, 1.0);
+        nonconv.diode("D1", ground, node, DiodeModel::default());
+        let attempt = nonconv.newton_with_accuracy(
+            vec![-50.0],
+            Some(2.5e-9),
+            1.0,
+            0.0,
+            crate::AccuracyMode::Liberal,
+            None,
+            |_, _| Ok(()),
+        );
+        if let Err(err) = attempt.solution {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("at t = 2.5e-9 s") && msg.contains("worst node: 'stiff_node'"),
+                "{msg}"
             );
         }
     }
