@@ -226,26 +226,38 @@ impl Viewport {
         Viewport::new(width, height, 1.0, 0.0, 0.0)
     }
 
-    /// Fits a layout-space bounding box into the canvas with `padding`.
+    /// Fits a layout-space bounding box cleanly centered inside the canvas with `padding`.
     pub fn fit(bounds: LayoutRect, width: f32, height: f32, padding: f32) -> Self {
-        let available_width = (width - 2.0 * padding).max(1.0);
-        let available_height = (height - 2.0 * padding).max(1.0);
-        let span_x = (i128::from(bounds.max_x) - i128::from(bounds.min_x)).max(1) as f64;
-        let span_y = (i128::from(bounds.max_y) - i128::from(bounds.min_y)).max(1) as f64;
-        let scale =
-            (f64::from(available_width) / span_x).min(f64::from(available_height) / span_y) as f32;
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale
+        Self::fit_with_min_span(bounds, width, height, padding, 1)
+    }
+
+    /// Fits `bounds` centered inside `(width, height)` while clamping the minimum
+    /// fitted span to `min_span_dbu` so point or narrow DRC markers keep surrounding context.
+    pub fn fit_with_min_span(
+        bounds: LayoutRect,
+        width: f32,
+        height: f32,
+        padding: f32,
+        min_span_dbu: i64,
+    ) -> Self {
+        let pad = f64::from(padding.max(0.0));
+        let available_width = (f64::from(width) - 2.0 * pad).max(1.0);
+        let available_height = (f64::from(height) - 2.0 * pad).max(1.0);
+        let min_span = i128::from(min_span_dbu.max(1));
+        let span_x = (i128::from(bounds.max_x) - i128::from(bounds.min_x)).max(min_span) as f64;
+        let span_y = (i128::from(bounds.max_y) - i128::from(bounds.min_y)).max(min_span) as f64;
+        let raw_scale = (available_width / span_x).min(available_height / span_y) as f32;
+        let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+            raw_scale
         } else {
             1.0
         };
-        Viewport::new(
-            width,
-            height,
-            scale,
-            padding - bounds.min_x as f32 * scale,
-            padding - bounds.min_y as f32 * scale,
-        )
+        let scale_f64 = f64::from(scale);
+        let center_x = (i128::from(bounds.min_x) + i128::from(bounds.max_x)) as f64 * 0.5;
+        let center_y = (i128::from(bounds.min_y) + i128::from(bounds.max_y)) as f64 * 0.5;
+        let offset_x = (f64::from(width) * 0.5 - center_x * scale_f64) as f32;
+        let offset_y = (f64::from(height) * 0.5 - center_y * scale_f64) as f32;
+        Viewport::new(width, height, scale, offset_x, offset_y)
     }
 
     /// The canvas rectangle.
@@ -2239,6 +2251,62 @@ mod tests {
         let max = viewport.screen(500, 300);
         assert!(min.x >= 9.9 && min.y >= 9.9, "{min:?}");
         assert!(max.x <= 390.1 && max.y <= 290.1, "{max:?}");
+    }
+
+    #[test]
+    fn fit_centers_layouts_and_fills_limiting_axis_in_900x700() {
+        // Wide layout limited by X axis
+        let wide = LayoutRect::new(-1200, 400, 2800, 1400).unwrap();
+        let wide_vp = Viewport::fit(wide, 900.0, 700.0, 24.0);
+        let w_min = wide_vp.screen(wide.min_x.into(), wide.min_y.into());
+        let w_max = wide_vp.screen(wide.max_x.into(), wide.max_y.into());
+        let w_cx = (w_min.x + w_max.x) * 0.5;
+        let w_cy = (w_min.y + w_max.y) * 0.5;
+        assert!((w_cx - 450.0).abs() < 0.05, "wide center x={w_cx}");
+        assert!((w_cy - 350.0).abs() < 0.05, "wide center y={w_cy}");
+        let w_span_x = w_max.x - w_min.x;
+        assert!(
+            (900.0 * 0.80..=900.0 - 47.9).contains(&w_span_x),
+            "wide limiting X span {w_span_x} should fill >=80% of 900px"
+        );
+
+        // Tall layout limited by Y axis
+        let tall = LayoutRect::new(500, -500, 1500, 4500).unwrap();
+        let tall_vp = Viewport::fit(tall, 900.0, 700.0, 24.0);
+        let t_min = tall_vp.screen(tall.min_x.into(), tall.min_y.into());
+        let t_max = tall_vp.screen(tall.max_x.into(), tall.max_y.into());
+        let t_cx = (t_min.x + t_max.x) * 0.5;
+        let t_cy = (t_min.y + t_max.y) * 0.5;
+        assert!((t_cx - 450.0).abs() < 0.05, "tall center x={t_cx}");
+        assert!((t_cy - 350.0).abs() < 0.05, "tall center y={t_cy}");
+        let t_span_y = t_max.y - t_min.y;
+        assert!(
+            (700.0 * 0.80..=700.0 - 47.9).contains(&t_span_y),
+            "tall limiting Y span {t_span_y} should fill >=80% of 700px"
+        );
+    }
+
+    #[test]
+    fn fit_with_min_span_keeps_drc_marker_centered_with_context() {
+        let marker = LayoutRect::new(1000, 2000, 1020, 2020).unwrap();
+        let vp = Viewport::fit_with_min_span(marker, 900.0, 700.0, 24.0, 2000);
+        let min = vp.screen(marker.min_x.into(), marker.min_y.into());
+        let max = vp.screen(marker.max_x.into(), marker.max_y.into());
+        let cx = (min.x + max.x) * 0.5;
+        let cy = (min.y + max.y) * 0.5;
+        assert!((cx - 450.0).abs() < 0.05, "marker center x={cx}");
+        assert!((cy - 350.0).abs() < 0.05, "marker center y={cy}");
+        // Marker is 20 dbu out of min_span 2000 dbu (~1% of fitted height), leaving generous context.
+        assert!(
+            max.x - min.x < 20.0,
+            "marker span too large: {:?}",
+            max.x - min.x
+        );
+        assert!(
+            max.y - min.y < 20.0,
+            "marker span too large: {:?}",
+            max.y - min.y
+        );
     }
 
     #[test]

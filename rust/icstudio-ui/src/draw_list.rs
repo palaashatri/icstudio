@@ -420,7 +420,7 @@ impl DrawList {
 /// readable over boxes and wires. A scene without graphical data produces
 /// exactly the pre-graphical draw list.
 pub fn schematic_draw_list(scene: &SchematicScene) -> DrawList {
-    let bounds = scene.bounds();
+    let bounds = scene.visual_bounds();
     let mut list = DrawList::new(bounds.right(), bounds.bottom());
     list.push(DrawPrimitive::Text {
         x: 0.0,
@@ -451,23 +451,21 @@ pub fn schematic_draw_list(scene: &SchematicScene) -> DrawList {
             color: SCHEMATIC_BOX_COLOR,
             label: instance.name().to_string(),
         });
+        let name_rect = instance.name_label_rect();
         list.push(DrawPrimitive::Text {
-            x: rect.x + 8.0,
-            y: rect.y + 8.0,
+            x: name_rect.x,
+            y: name_rect.y,
             text: instance.name().to_string(),
             color: TEXT_COLOR,
         });
-        let subtitle = if instance.model().is_empty() {
-            instance.master().to_string()
-        } else {
-            format!("{} {}", instance.master(), instance.model())
-        };
-        list.push(DrawPrimitive::Text {
-            x: rect.x + 8.0,
-            y: rect.y + 26.0,
-            text: subtitle,
-            color: TEXT_COLOR,
-        });
+        if let Some(model_rect) = instance.model_label_rect() {
+            list.push(DrawPrimitive::Text {
+                x: model_rect.x,
+                y: model_rect.y,
+                text: instance.subtitle_text(),
+                color: TEXT_COLOR,
+            });
+        }
         for pin in instance.pins() {
             let position = pin.position();
             list.push(DrawPrimitive::Dot {
@@ -478,9 +476,14 @@ pub fn schematic_draw_list(scene: &SchematicScene) -> DrawList {
                 label: pin.terminal().to_string(),
             });
             if let Some(annotation) = pin.annotation() {
+                let (ann_x, ann_y) = pin
+                    .annotation_rect()
+                    .map_or((position.x + PIN_RADIUS + 2.0, position.y - 6.0), |r| {
+                        (r.x, r.y)
+                    });
                 list.push(DrawPrimitive::Text {
-                    x: position.x + PIN_RADIUS + 2.0,
-                    y: position.y - 6.0,
+                    x: ann_x,
+                    y: ann_y,
                     text: annotation.to_string(),
                     color: TEXT_COLOR,
                 });

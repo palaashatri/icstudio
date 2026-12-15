@@ -148,9 +148,21 @@ pub const INSTANCE_WIDTH: f32 = 160.0;
 pub const INSTANCE_HEIGHT: f32 = 72.0;
 /// Horizontal and vertical gap between instance boxes.
 pub const INSTANCE_GAP: f32 = 32.0;
+/// Horizontal gutter between topological signal-flow columns (aligned with
+/// [`SCHEMATIC_GRID`] when combined with [`INSTANCE_WIDTH`]: `160 + 190 = 350`).
+pub const SIGNAL_COLUMN_GAP: f32 = 190.0;
+/// Vertical gutter between instances stacked in the same signal-flow column
+/// (aligned with [`SCHEMATIC_GRID`] when combined with [`INSTANCE_HEIGHT`]: `72 + 128 = 200`).
+pub const SIGNAL_ROW_GAP: f32 = 128.0;
+/// Estimated bounding height of a schematic instance or pin annotation label.
+pub const LABEL_HEIGHT: f32 = 14.0;
+/// Vertical gap between an instance box and its outside name/model labels.
+pub const LABEL_GAP: f32 = 3.0;
+/// Spacing in canvas units between parallel vertical net trunks inside a channel.
+pub const LANE_SPACING: f32 = 8.0;
 /// Left and top margin before the first instance box.
 pub const MARGIN: f32 = 24.0;
-/// Instances per layout row.
+/// Instances per legacy row.
 pub const COLUMNS: usize = 3;
 /// Radius of a terminal pin dot.
 pub const PIN_RADIUS: f32 = 4.0;
@@ -538,190 +550,302 @@ pub enum SymbolShape {
 
 /// Symbol geometry of one device class inside an instance box.
 ///
-/// Everything is axis-aligned so both the gpui canvas (divs) and the draw-list
-/// golden can paint the same shapes. The text label occupies the top of the
-/// box, so the symbol body sits in the lower half.
+/// Returns `true` when `model` denotes a P-channel MOSFET (`pmos`, `pfet`, `pch`).
+pub fn is_pmos_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("pmos")
+        || lower.contains("pfet")
+        || lower.contains("pch")
+        || lower.starts_with("p_")
+        || lower == "p"
+}
+
+fn mosfet_shapes(rect: Rect, pmos: bool) -> Vec<SymbolShape> {
+    let center_x = rect.x + rect.width / 2.0;
+    let center_y = rect.y + rect.height / 2.0;
+    let left_x = rect.x + 8.0;
+    let right_x = rect.right() - 8.0;
+    let line = |from: Point, to: Point| SymbolShape::Line { from, to };
+    let point = |x: f32, y: f32| Point::new(x, y);
+    let mut shapes = Vec::new();
+    if pmos {
+        // Gate lead stops at the PMOS gate inversion bubble.
+        shapes.push(line(
+            point(left_x, center_y),
+            point(center_x - 20.0, center_y),
+        ));
+        shapes.push(SymbolShape::Circle {
+            center: point(center_x - 16.0, center_y),
+            radius: 4.0,
+        });
+    } else {
+        shapes.push(line(
+            point(left_x, center_y),
+            point(center_x - 12.0, center_y),
+        ));
+    }
+    // Gate plate, insulating oxide gap, and channel bar.
+    shapes.push(line(
+        point(center_x - 12.0, center_y - 14.0),
+        point(center_x - 12.0, center_y + 14.0),
+    ));
+    shapes.push(line(
+        point(center_x - 6.0, center_y - 16.0),
+        point(center_x - 6.0, center_y + 16.0),
+    ));
+    // Drain, bulk/body, and source leads.
+    shapes.push(line(
+        point(center_x - 6.0, center_y - 12.0),
+        point(right_x, center_y - 12.0),
+    ));
+    shapes.push(line(
+        point(center_x - 6.0, center_y),
+        point(right_x, center_y),
+    ));
+    shapes.push(line(
+        point(center_x - 6.0, center_y + 12.0),
+        point(right_x, center_y + 12.0),
+    ));
+    // Bulk arrow: NMOS points inward toward channel; PMOS points outward.
+    if pmos {
+        shapes.push(line(
+            point(center_x + 8.0, center_y),
+            point(center_x + 1.0, center_y - 4.5),
+        ));
+        shapes.push(line(
+            point(center_x + 8.0, center_y),
+            point(center_x + 1.0, center_y + 4.5),
+        ));
+    } else {
+        shapes.push(line(
+            point(center_x - 2.0, center_y),
+            point(center_x + 5.0, center_y - 4.5),
+        ));
+        shapes.push(line(
+            point(center_x - 2.0, center_y),
+            point(center_x + 5.0, center_y + 4.5),
+        ));
+    }
+    shapes
+}
+
+fn subcircuit_shapes(rect: Rect, pins: &[ScenePin]) -> Vec<SymbolShape> {
+    if pins.is_empty() {
+        return symbol_shapes(SymbolKind::Subcircuit, rect);
+    }
+    let block = Rect::new(
+        rect.x + 12.0,
+        rect.y + 8.0,
+        (rect.width - 24.0).max(8.0),
+        (rect.height - 16.0).max(8.0),
+    );
+    let mut shapes = vec![SymbolShape::Rect {
+        rect: block,
+        filled: false,
+    }];
+    for pin in pins {
+        match pin.side {
+            PinSide::Left => {
+                shapes.push(SymbolShape::Line {
+                    from: Point::new(rect.x, pin.position.y),
+                    to: Point::new(block.x, pin.position.y),
+                });
+                let text_y = (pin.position.y - 5.0).clamp(block.y + 2.0, block.bottom() - 12.0);
+                shapes.push(SymbolShape::Text {
+                    position: Point::new(block.x + 4.0, text_y),
+                    text: pin.terminal.clone(),
+                });
+            }
+            PinSide::Right => {
+                shapes.push(SymbolShape::Line {
+                    from: Point::new(block.right(), pin.position.y),
+                    to: Point::new(rect.right(), pin.position.y),
+                });
+                let est_w = (pin.terminal.chars().count().min(8) as f32 * 5.8 + 4.0)
+                    .min(block.width * 0.42);
+                let text_y = (pin.position.y - 5.0).clamp(block.y + 2.0, block.bottom() - 12.0);
+                shapes.push(SymbolShape::Text {
+                    position: Point::new(block.right() - est_w, text_y),
+                    text: pin.terminal.clone(),
+                });
+            }
+            PinSide::Top => {
+                shapes.push(SymbolShape::Line {
+                    from: Point::new(pin.position.x, rect.y),
+                    to: Point::new(pin.position.x, block.y),
+                });
+                let text_x = (pin.position.x - 10.0).clamp(block.x + 4.0, block.right() - 28.0);
+                shapes.push(SymbolShape::Text {
+                    position: Point::new(text_x, block.y + 2.0),
+                    text: pin.terminal.clone(),
+                });
+            }
+            PinSide::Bottom => {
+                shapes.push(SymbolShape::Line {
+                    from: Point::new(pin.position.x, block.bottom()),
+                    to: Point::new(pin.position.x, rect.bottom()),
+                });
+                let text_x = (pin.position.x - 10.0).clamp(block.x + 4.0, block.right() - 28.0);
+                shapes.push(SymbolShape::Text {
+                    position: Point::new(text_x, block.bottom() - 12.0),
+                    text: pin.terminal.clone(),
+                });
+            }
+        }
+    }
+    shapes
+}
+
+/// Deterministic IEEE vector paint shapes for each device class, inside `rect`.
+///
+/// Labels are placed outside the body box by [`SceneInstance::name_label_rect`]
+/// and [`SceneInstance::model_label_rect`], so primitive symbols sit vertically
+/// centered inside `rect`. [`SymbolKind::Subcircuit`] keeps the bare fallback
+/// block for callers without pin metadata; see [`symbol_shapes_for_instance`]
+/// for PMOS bubbles and named subcircuit port pins.
 pub fn symbol_shapes(kind: SymbolKind, rect: Rect) -> Vec<SymbolShape> {
     let center_x = rect.x + rect.width / 2.0;
-    let center_y = rect.y + rect.height * 0.66;
-    let lead = rect.width / 2.0 - 12.0;
+    let center_y = rect.y + rect.height / 2.0;
+    let left_x = rect.x + 8.0;
+    let right_x = rect.right() - 8.0;
     let line = |from: Point, to: Point| SymbolShape::Line { from, to };
     let point = |x: f32, y: f32| Point::new(x, y);
     match kind {
         SymbolKind::Resistor => vec![
+            line(point(left_x, center_y), point(center_x - 24.0, center_y)),
             line(
-                point(center_x - lead, center_y),
-                point(center_x - 15.0, center_y),
+                point(center_x - 24.0, center_y),
+                point(center_x - 20.0, center_y - 9.0),
             ),
-            SymbolShape::Rect {
-                rect: Rect::new(center_x - 15.0, center_y - 8.0, 30.0, 16.0),
-                filled: false,
-            },
             line(
-                point(center_x + 15.0, center_y),
-                point(center_x + lead, center_y),
+                point(center_x - 20.0, center_y - 9.0),
+                point(center_x - 12.0, center_y + 9.0),
             ),
+            line(
+                point(center_x - 12.0, center_y + 9.0),
+                point(center_x - 4.0, center_y - 9.0),
+            ),
+            line(
+                point(center_x - 4.0, center_y - 9.0),
+                point(center_x + 4.0, center_y + 9.0),
+            ),
+            line(
+                point(center_x + 4.0, center_y + 9.0),
+                point(center_x + 12.0, center_y - 9.0),
+            ),
+            line(
+                point(center_x + 12.0, center_y - 9.0),
+                point(center_x + 20.0, center_y + 9.0),
+            ),
+            line(
+                point(center_x + 20.0, center_y + 9.0),
+                point(center_x + 24.0, center_y),
+            ),
+            line(point(center_x + 24.0, center_y), point(right_x, center_y)),
         ],
         SymbolKind::Capacitor => vec![
+            line(point(left_x, center_y), point(center_x - 5.0, center_y)),
             line(
-                point(center_x - lead, center_y),
-                point(center_x - 6.0, center_y),
+                point(center_x - 5.0, center_y - 14.0),
+                point(center_x - 5.0, center_y + 14.0),
             ),
             line(
-                point(center_x - 6.0, center_y - 10.0),
-                point(center_x - 6.0, center_y + 10.0),
+                point(center_x + 5.0, center_y - 14.0),
+                point(center_x + 5.0, center_y + 14.0),
             ),
-            line(
-                point(center_x + 6.0, center_y - 10.0),
-                point(center_x + 6.0, center_y + 10.0),
-            ),
-            line(
-                point(center_x + 6.0, center_y),
-                point(center_x + lead, center_y),
-            ),
+            line(point(center_x + 5.0, center_y), point(right_x, center_y)),
         ],
         SymbolKind::VoltageSource => vec![
-            line(
-                point(center_x - lead, center_y),
-                point(center_x - 14.0, center_y),
-            ),
+            line(point(left_x, center_y), point(center_x - 16.0, center_y)),
             SymbolShape::Circle {
                 center: point(center_x, center_y),
-                radius: 14.0,
+                radius: 16.0,
             },
+            line(point(center_x + 16.0, center_y), point(right_x, center_y)),
+            // Crisp '+' on the positive left side and '-' on the negative right side.
             line(
-                point(center_x + 14.0, center_y),
-                point(center_x + lead, center_y),
-            ),
-            // Plus and minus marks inside the circle.
-            line(
-                point(center_x - 6.0, center_y - 4.0),
-                point(center_x - 2.0, center_y - 4.0),
+                point(center_x - 9.0, center_y),
+                point(center_x - 3.0, center_y),
             ),
             line(
-                point(center_x - 4.0, center_y - 6.0),
-                point(center_x - 4.0, center_y - 2.0),
+                point(center_x - 6.0, center_y - 3.0),
+                point(center_x - 6.0, center_y + 3.0),
             ),
             line(
-                point(center_x + 2.0, center_y + 4.0),
-                point(center_x + 6.0, center_y + 4.0),
+                point(center_x + 3.0, center_y),
+                point(center_x + 9.0, center_y),
             ),
         ],
-        // Same circle and leads as the voltage source, with a direction
-        // arrow instead of the +/− marks: a shaft from the left (pin 0,
-        // `p`) toward the right (pin 1, `n`) ending in a squared,
-        // axis-aligned arrowhead. The head is axis-aligned (a short
-        // vertical tick joined by two horizontal stubs) because every
-        // stroke here must paint identically in the gpui canvas, which
-        // renders only horizontal/vertical lines, and in the draw list.
         SymbolKind::CurrentSource => vec![
-            line(
-                point(center_x - lead, center_y),
-                point(center_x - 14.0, center_y),
-            ),
+            line(point(left_x, center_y), point(center_x - 16.0, center_y)),
             SymbolShape::Circle {
                 center: point(center_x, center_y),
-                radius: 14.0,
+                radius: 16.0,
             },
+            line(point(center_x + 16.0, center_y), point(right_x, center_y)),
+            // Directional arrow pointing from pin 0 (`p`) toward pin 1 (`n`).
             line(
-                point(center_x + 14.0, center_y),
-                point(center_x + lead, center_y),
-            ),
-            // Arrow shaft and squared arrowhead inside the circle.
-            line(
-                point(center_x - 8.0, center_y),
-                point(center_x + 7.0, center_y),
+                point(center_x - 9.0, center_y),
+                point(center_x + 8.0, center_y),
             ),
             line(
-                point(center_x + 3.0, center_y - 4.0),
-                point(center_x + 7.0, center_y - 4.0),
+                point(center_x + 8.0, center_y),
+                point(center_x + 2.0, center_y - 5.0),
             ),
             line(
-                point(center_x + 7.0, center_y - 4.0),
-                point(center_x + 7.0, center_y + 4.0),
-            ),
-            line(
-                point(center_x + 3.0, center_y + 4.0),
-                point(center_x + 7.0, center_y + 4.0),
+                point(center_x + 8.0, center_y),
+                point(center_x + 2.0, center_y + 5.0),
             ),
         ],
-        SymbolKind::Mosfet => vec![
-            // Gate lead and gate bar.
-            line(
-                point(center_x - lead, center_y),
-                point(center_x - 12.0, center_y),
-            ),
-            line(
-                point(center_x - 12.0, center_y - 10.0),
-                point(center_x - 12.0, center_y + 10.0),
-            ),
-            // Channel bar.
-            line(
-                point(center_x - 6.0, center_y - 12.0),
-                point(center_x - 6.0, center_y + 12.0),
-            ),
-            // Drain, gate-adjacent body, and source stubs.
-            line(
-                point(center_x - 6.0, center_y - 8.0),
-                point(center_x + 30.0, center_y - 8.0),
-            ),
-            line(
-                point(center_x - 6.0, center_y),
-                point(center_x + 30.0, center_y),
-            ),
-            line(
-                point(center_x - 6.0, center_y + 8.0),
-                point(center_x + 30.0, center_y + 8.0),
-            ),
-        ],
-        // Textbook diode symbol (public knowledge): an anode triangle
-        // pointing at a cathode bar, pin 0 (`a`) on the left and pin 1
-        // (`k`) on the right. The triangle's two slanted sides are
-        // diagonal `Line` strokes, which both painters render as true
-        // diagonals (the canvas via its diagonal-segment branch, the
-        // draw list as a two-point polyline).
+        SymbolKind::Mosfet => mosfet_shapes(rect, false),
         SymbolKind::Diode => vec![
+            line(point(left_x, center_y), point(center_x - 12.0, center_y)),
             line(
-                point(center_x - lead, center_y),
-                point(center_x - 12.0, center_y),
-            ),
-            // Triangle base and slanted sides (apex at the bar).
-            line(
-                point(center_x - 12.0, center_y - 10.0),
-                point(center_x - 12.0, center_y + 10.0),
+                point(center_x - 12.0, center_y - 12.0),
+                point(center_x - 12.0, center_y + 12.0),
             ),
             line(
-                point(center_x - 12.0, center_y - 10.0),
-                point(center_x + 8.0, center_y),
+                point(center_x - 12.0, center_y - 12.0),
+                point(center_x + 10.0, center_y),
             ),
             line(
-                point(center_x - 12.0, center_y + 10.0),
-                point(center_x + 8.0, center_y),
-            ),
-            // Cathode bar at the apex, then the cathode lead.
-            line(
-                point(center_x + 8.0, center_y - 10.0),
-                point(center_x + 8.0, center_y + 10.0),
+                point(center_x - 12.0, center_y + 12.0),
+                point(center_x + 10.0, center_y),
             ),
             line(
-                point(center_x + 8.0, center_y),
-                point(center_x + lead, center_y),
+                point(center_x + 10.0, center_y - 12.0),
+                point(center_x + 10.0, center_y + 12.0),
             ),
+            line(point(center_x + 10.0, center_y), point(right_x, center_y)),
         ],
-        SymbolKind::Subcircuit => vec![
-            SymbolShape::Rect {
-                rect: Rect::new(center_x - 40.0, center_y - 14.0, 80.0, 28.0),
-                filled: false,
-            },
-            line(
-                point(center_x - lead, center_y),
-                point(center_x - 40.0, center_y),
-            ),
-            line(
-                point(center_x + 40.0, center_y),
-                point(center_x + lead, center_y),
-            ),
-        ],
+        SymbolKind::Subcircuit => {
+            let sub_y = rect.y + rect.height * 0.66;
+            let lead = rect.width / 2.0 - 12.0;
+            vec![
+                SymbolShape::Rect {
+                    rect: Rect::new(center_x - 40.0, sub_y - 14.0, 80.0, 28.0),
+                    filled: false,
+                },
+                line(point(center_x - lead, sub_y), point(center_x - 40.0, sub_y)),
+                line(point(center_x + 40.0, sub_y), point(center_x + lead, sub_y)),
+            ]
+        }
+    }
+}
+
+/// Instance-aware IEEE vector paint shapes inside `rect`: draws a PMOS gate
+/// inversion bubble and outward bulk arrow when `model` indicates PMOS, and
+/// renders named port stubs/labels along edges for subcircuit blocks.
+pub fn symbol_shapes_for_instance(
+    kind: SymbolKind,
+    rect: Rect,
+    model: &str,
+    pins: &[ScenePin],
+) -> Vec<SymbolShape> {
+    match kind {
+        SymbolKind::Mosfet => mosfet_shapes(rect, is_pmos_model(model)),
+        SymbolKind::Subcircuit => subcircuit_shapes(rect, pins),
+        _ => symbol_shapes(kind, rect),
     }
 }
 
@@ -733,6 +857,7 @@ pub struct ScenePin {
     side: PinSide,
     position: Point,
     annotation: Option<String>,
+    annotation_rect: Option<Rect>,
 }
 
 impl ScenePin {
@@ -760,6 +885,12 @@ impl ScenePin {
     pub fn annotation(&self) -> Option<&str> {
         self.annotation.as_deref()
     }
+
+    /// Guaranteed non-overlapping canvas bounding box for this pin's voltage
+    /// annotation outside the instance body, when annotated.
+    pub fn annotation_rect(&self) -> Option<Rect> {
+        self.annotation_rect
+    }
 }
 
 /// One instance box placed on the canvas.
@@ -776,6 +907,8 @@ pub struct SceneInstance {
     /// Canvas shapes of the bound stored symbol (see the module docs),
     /// in paint order; `None` renders the hardcoded kind glyph.
     stored_shapes: Option<Vec<SymbolShape>>,
+    name_rect: Rect,
+    model_rect: Option<Rect>,
 }
 
 impl SceneInstance {
@@ -794,9 +927,41 @@ impl SceneInstance {
         &self.model
     }
 
+    /// Concise display subtitle: `model` when non-empty, else the stripped
+    /// master cell/device name (`subckt:nand2` -> `"nand2"`).
+    pub fn subtitle_text(&self) -> String {
+        if !self.model.trim().is_empty() {
+            self.model.clone()
+        } else if let Some(cell) = self.master.strip_prefix("subckt:") {
+            cell.to_string()
+        } else if let Some(dev) = self.master.strip_prefix("primitive:") {
+            dev.to_string()
+        } else {
+            self.master.clone()
+        }
+    }
+
     /// Box rectangle.
     pub fn rect(&self) -> Rect {
         self.rect
+    }
+
+    /// Guaranteed non-overlapping bounding box for the instance name above `rect`.
+    pub fn name_label_rect(&self) -> Rect {
+        self.name_rect
+    }
+
+    /// Guaranteed non-overlapping bounding box for the model/value subtitle below `rect`.
+    pub fn model_label_rect(&self) -> Option<Rect> {
+        self.model_rect
+    }
+
+    /// Every annotated pin index together with its non-overlapping canvas label box.
+    pub fn annotation_rects(&self) -> Vec<(usize, Rect)> {
+        self.pins
+            .iter()
+            .filter_map(|pin| pin.annotation_rect.map(|rect| (pin.index, rect)))
+            .collect()
     }
 
     /// Terminal pins in terminal order.
@@ -831,11 +996,11 @@ impl SceneInstance {
 
     /// Paint primitives of the device symbol, in box coordinates: the
     /// bound stored symbol's shapes when this instance resolved one
-    /// (see the module docs), otherwise the hardcoded kind glyph.
+    /// (see the module docs), otherwise [`symbol_shapes_for_instance`].
     pub fn symbol_shapes(&self) -> Vec<SymbolShape> {
         match &self.stored_shapes {
             Some(shapes) => shapes.clone(),
-            None => symbol_shapes(self.symbol, self.rect),
+            None => symbol_shapes_for_instance(self.symbol, self.rect, &self.model, &self.pins),
         }
     }
 
@@ -1396,6 +1561,50 @@ impl SchematicScene {
         self.bounds
     }
 
+    /// Bounding box covering [`bounds`](SchematicScene::bounds) plus every
+    /// instance name label, model subtitle, and OP pin voltage annotation.
+    pub fn visual_bounds(&self) -> Rect {
+        let mut rect = self.bounds;
+        for instance in &self.instances {
+            rect = rect.union(&instance.name_rect);
+            if let Some(model_rect) = instance.model_rect {
+                rect = rect.union(&model_rect);
+            }
+            for pin in &instance.pins {
+                if let Some(ann_rect) = pin.annotation_rect {
+                    rect = rect.union(&ann_rect);
+                }
+            }
+        }
+        rect
+    }
+
+    /// Returns `true` when any pair among instance name labels, model labels,
+    /// OP pin annotation boxes, or instance bodies overlaps.
+    pub fn has_label_overlaps(&self) -> bool {
+        let mut label_boxes = Vec::new();
+        for instance in &self.instances {
+            label_boxes.push(instance.name_rect);
+            if let Some(model_rect) = instance.model_rect {
+                label_boxes.push(model_rect);
+            }
+            for pin in &instance.pins {
+                if let Some(ann_rect) = pin.annotation_rect {
+                    label_boxes.push(ann_rect);
+                }
+            }
+        }
+        for (i, a) in label_boxes.iter().enumerate() {
+            if self.instances.iter().any(|inst| inst.rect.overlaps(a)) {
+                return true;
+            }
+            if label_boxes[i + 1..].iter().any(|b| a.overlaps(b)) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Placed instance boxes in instance-name order.
     pub fn instances(&self) -> &[SceneInstance] {
         &self.instances
@@ -1679,6 +1888,7 @@ impl SchematicScene {
                 }
             }
         }
+        resolve_label_placements(&mut annotated.instances);
         annotated
     }
 }
@@ -1832,28 +2042,460 @@ fn snapped_bend_list(points: &[Point]) -> (Vec<(i64, i64)>, Vec<usize>) {
     (ordered, indices)
 }
 
+fn is_supply_or_ground_net(net: &str) -> bool {
+    let base = net.trim().trim_end_matches('!').to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "0" | "gnd"
+            | "vss"
+            | "vdd"
+            | "vcc"
+            | "vee"
+            | "vbb"
+            | "avdd"
+            | "avss"
+            | "dvdd"
+            | "dvss"
+            | "iovdd"
+            | "iovss"
+            | "vddh"
+            | "vddl"
+    )
+}
+
+fn looks_like_output_port(port: &str) -> bool {
+    let lower = port.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "out" | "y" | "q" | "qb" | "sum" | "cout" | "carry" | "z" | "dout"
+    ) || lower.starts_with("out_")
+        || lower.starts_with("sum_")
+        || lower.starts_with("cout")
+}
+
+/// Deterministic topological signal-flow placement for unpositioned instances:
+/// independent sources on the left, logic/analog stages left-to-right by net
+/// connectivity depth (ignoring supply/ground rails), and output/loads right,
+/// deterministically sorted by instance name within each column.
+fn topological_slots(
+    schematic: &Schematic,
+    bound: &BTreeMap<String, StoredSymbol>,
+) -> BTreeMap<String, Point> {
+    use icstudio_schematic::PinDirection;
+
+    let instances: Vec<&icstudio_schematic::Instance> = schematic.instances().values().collect();
+    let count = instances.len();
+    if count == 0 {
+        return BTreeMap::new();
+    }
+
+    struct NodeMeta {
+        name: String,
+        sig_nets: Vec<String>,
+        input_nets: BTreeSet<String>,
+        is_source: bool,
+        is_passive_two_term: bool,
+        is_mosfet: bool,
+    }
+
+    let mut nodes = Vec::with_capacity(count);
+    let mut net_degree: BTreeMap<String, usize> = BTreeMap::new();
+    for instance in &instances {
+        let master = instance.master().text();
+        let kind = SymbolKind::of(&master);
+        let is_source = matches!(kind, SymbolKind::VoltageSource | SymbolKind::CurrentSource);
+        let is_passive_two_term = matches!(
+            kind,
+            SymbolKind::Resistor | SymbolKind::Capacitor | SymbolKind::Diode
+        );
+        let is_mosfet = kind == SymbolKind::Mosfet;
+        let stored = bound.get(instance.name());
+
+        let mut sig_nets = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut input_nets = BTreeSet::new();
+        for (pin_idx, net) in instance.terminals().iter().enumerate() {
+            if net.is_empty() || is_supply_or_ground_net(net) {
+                continue;
+            }
+            let dir = stored
+                .and_then(|s| s.pins().get(pin_idx))
+                .map(|p| p.direction());
+            if dir == Some(PinDirection::Power) {
+                continue;
+            }
+            if dir == Some(PinDirection::Input)
+                || (dir.is_none() && is_mosfet && pin_idx == 1)
+                || (dir.is_none() && kind == SymbolKind::Diode && pin_idx == 0)
+            {
+                input_nets.insert(net.clone());
+            }
+            if seen.insert(net.clone()) {
+                sig_nets.push(net.clone());
+            }
+        }
+        for net in &sig_nets {
+            *net_degree.entry(net.clone()).or_insert(0) += 1;
+        }
+        nodes.push(NodeMeta {
+            name: instance.name().to_string(),
+            sig_nets,
+            input_nets,
+            is_source,
+            is_passive_two_term,
+            is_mosfet,
+        });
+    }
+
+    let mut cols: Vec<Option<usize>> = vec![None; count];
+    let mut known_nets: BTreeSet<String> = BTreeSet::new();
+    let has_sources = nodes.iter().any(|n| n.is_source);
+
+    if has_sources {
+        for (idx, node) in nodes.iter().enumerate() {
+            if node.is_source {
+                cols[idx] = Some(0);
+                for net in &node.sig_nets {
+                    known_nets.insert(net.clone());
+                }
+            }
+        }
+    }
+
+    for port in schematic.ports() {
+        if !port.is_empty() && !is_supply_or_ground_net(port) && !looks_like_output_port(port) {
+            known_nets.insert(port.clone());
+        }
+    }
+
+    // Seed components lacking independent sources or input ports so disconnected
+    // chains (e.g. `R1..R5`) and subcircuits flow cleanly left-to-right.
+    let mut visited_comp = vec![false; count];
+    for start in 0..count {
+        if visited_comp[start] || cols[start].is_some() {
+            visited_comp[start] = true;
+            continue;
+        }
+        let mut stack = vec![start];
+        let mut component = Vec::new();
+        visited_comp[start] = true;
+        while let Some(curr) = stack.pop() {
+            component.push(curr);
+            for (other, other_node) in nodes.iter().enumerate() {
+                if !visited_comp[other]
+                    && cols[other].is_none()
+                    && nodes[curr]
+                        .sig_nets
+                        .iter()
+                        .any(|net| other_node.sig_nets.contains(net))
+                {
+                    visited_comp[other] = true;
+                    stack.push(other);
+                }
+            }
+        }
+        let touches_known = component
+            .iter()
+            .any(|idx| nodes[*idx].sig_nets.iter().any(|n| known_nets.contains(n)));
+        if !touches_known && component.len() >= 2 {
+            component.sort();
+            let mut seed_net: Option<String> = None;
+            // Prefer non-passive active device root (or first chain resistor), picking a degree-1 terminal.
+            for prefer_non_passive in [true, false] {
+                for &idx in &component {
+                    if prefer_non_passive && nodes[idx].is_passive_two_term {
+                        continue;
+                    }
+                    let candidate = nodes[idx]
+                        .input_nets
+                        .iter()
+                        .find(|n| net_degree.get(*n).copied().unwrap_or(0) == 1)
+                        .or_else(|| {
+                            nodes[idx]
+                                .sig_nets
+                                .iter()
+                                .find(|n| net_degree.get(*n).copied().unwrap_or(0) == 1)
+                        })
+                        .or_else(|| nodes[idx].sig_nets.first());
+                    if let Some(net) = candidate {
+                        seed_net = Some(net.clone());
+                        break;
+                    }
+                }
+                if seed_net.is_some() {
+                    break;
+                }
+            }
+            if let Some(net) = seed_net {
+                known_nets.insert(net);
+            }
+        }
+    }
+
+    let mut current_col = usize::from(has_sources);
+    loop {
+        let remaining: Vec<usize> = (0..count).filter(|idx| cols[*idx].is_none()).collect();
+        if remaining.is_empty() {
+            break;
+        }
+
+        // Handle pure floating/rail-only or isolated single-device components.
+        let mut placed_any_touching = remaining
+            .iter()
+            .any(|&idx| nodes[idx].sig_nets.iter().any(|n| known_nets.contains(n)));
+        if !placed_any_touching {
+            for &idx in &remaining {
+                cols[idx] = Some(current_col);
+            }
+            break;
+        }
+
+        // Partition ready frontier: prefer drivers / multi-net stages before terminal shunt loads
+        // when those drivers still need to propagate downstream signals on the same column.
+        let mut ready_active = Vec::new();
+        let mut ready_loads = Vec::new();
+        for &idx in &remaining {
+            let node = &nodes[idx];
+            if node.sig_nets.is_empty() {
+                ready_loads.push(idx);
+                continue;
+            }
+            let known_cnt = node
+                .sig_nets
+                .iter()
+                .filter(|n| known_nets.contains(*n))
+                .count();
+            if known_cnt == 0 {
+                continue;
+            }
+            let unknown_cnt = node.sig_nets.len() - known_cnt;
+            let is_shunt_load = node.is_passive_two_term && node.sig_nets.len() == 1;
+            let ready = if !node.input_nets.is_empty() {
+                node.input_nets.iter().all(|n| known_nets.contains(n))
+                    && (node.is_mosfet || unknown_cnt <= 1 || known_cnt >= node.input_nets.len())
+            } else {
+                unknown_cnt <= 1
+            };
+            if ready {
+                if is_shunt_load && unknown_cnt == 0 {
+                    ready_loads.push(idx);
+                } else {
+                    ready_active.push(idx);
+                }
+            }
+        }
+
+        let wave = if !ready_active.is_empty() {
+            ready_active
+        } else if !ready_loads.is_empty() {
+            // Only emit terminal loads once no remaining active device feeds those nets.
+            ready_loads
+        } else {
+            // Feedback loop / cycle tie-breaker: advance highest known-input-ratio nodes.
+            let mut best_score = (0usize, 0usize, 0usize);
+            let mut best = Vec::new();
+            for &idx in &remaining {
+                let node = &nodes[idx];
+                let known_inputs = node
+                    .input_nets
+                    .iter()
+                    .filter(|n| known_nets.contains(*n))
+                    .count();
+                let known_cnt = node
+                    .sig_nets
+                    .iter()
+                    .filter(|n| known_nets.contains(*n))
+                    .count();
+                if known_cnt == 0 {
+                    continue;
+                }
+                let total = node.sig_nets.len().max(1);
+                let ratio_bp = (known_cnt * 1000) / total;
+                let non_load = usize::from(!(node.is_passive_two_term && total == 1));
+                let score = (non_load, known_inputs, ratio_bp);
+                if score > best_score {
+                    best_score = score;
+                    best.clear();
+                    best.push(idx);
+                } else if score == best_score {
+                    best.push(idx);
+                }
+            }
+            placed_any_touching = !best.is_empty();
+            if !placed_any_touching {
+                for &idx in &remaining {
+                    cols[idx] = Some(current_col);
+                }
+                break;
+            }
+            best
+        };
+
+        for idx in &wave {
+            cols[*idx] = Some(current_col);
+        }
+        for idx in wave {
+            for net in &nodes[idx].sig_nets {
+                known_nets.insert(net.clone());
+            }
+        }
+        current_col += 1;
+    }
+
+    let mut columns: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (idx, col) in cols.into_iter().enumerate() {
+        columns
+            .entry(col.unwrap_or(0))
+            .or_default()
+            .push(nodes[idx].name.clone());
+    }
+    let mut slots = BTreeMap::new();
+    for (col, mut names) in columns {
+        names.sort();
+        let x = MARGIN + col as f32 * (INSTANCE_WIDTH + SIGNAL_COLUMN_GAP);
+        for (row, name) in names.into_iter().enumerate() {
+            let y = MARGIN + row as f32 * (INSTANCE_HEIGHT + SIGNAL_ROW_GAP);
+            slots.insert(name, Point::new(x, y));
+        }
+    }
+    slots
+}
+
+fn text_box_width(text: &str) -> f32 {
+    (text.chars().count().max(1) as f32 * 6.8 + 6.0).max(20.0)
+}
+
+fn resolve_label_placements(instances: &mut [SceneInstance]) {
+    let mut occupied: Vec<Rect> = instances.iter().map(|inst| inst.rect).collect();
+    for inst in instances.iter_mut() {
+        let name_w = text_box_width(&inst.name);
+        let mut name_rect = Rect::new(
+            inst.rect.x + (inst.rect.width - name_w) * 0.5,
+            inst.rect.y - LABEL_HEIGHT - LABEL_GAP,
+            name_w,
+            LABEL_HEIGHT,
+        );
+        while occupied.iter().any(|r| r.overlaps(&name_rect)) {
+            name_rect.y -= LABEL_HEIGHT + 2.0;
+        }
+        occupied.push(name_rect);
+        inst.name_rect = name_rect;
+
+        let subtitle = inst.subtitle_text();
+        if subtitle.is_empty() {
+            inst.model_rect = None;
+        } else {
+            let sub_w = text_box_width(&subtitle);
+            let mut model_rect = Rect::new(
+                inst.rect.x + (inst.rect.width - sub_w) * 0.5,
+                inst.rect.bottom() + LABEL_GAP,
+                sub_w,
+                LABEL_HEIGHT,
+            );
+            while occupied.iter().any(|r| r.overlaps(&model_rect)) {
+                model_rect.y += LABEL_HEIGHT + 2.0;
+            }
+            occupied.push(model_rect);
+            inst.model_rect = Some(model_rect);
+        }
+    }
+
+    for inst in instances.iter_mut() {
+        let name_bottom_y = inst.name_rect.y;
+        let model_bottom_y = inst
+            .model_rect
+            .map_or(inst.rect.bottom(), |rect| rect.bottom());
+        for pin in &mut inst.pins {
+            let Some(text) = &pin.annotation else {
+                pin.annotation_rect = None;
+                continue;
+            };
+            let w = text_box_width(text);
+            let base = match pin.side {
+                PinSide::Left => Rect::new(
+                    pin.position.x - 6.0 - w,
+                    pin.position.y - LABEL_HEIGHT - 2.0,
+                    w,
+                    LABEL_HEIGHT,
+                ),
+                PinSide::Right => Rect::new(
+                    pin.position.x + 6.0,
+                    pin.position.y - LABEL_HEIGHT - 2.0,
+                    w,
+                    LABEL_HEIGHT,
+                ),
+                PinSide::Top => Rect::new(
+                    pin.position.x + 6.0,
+                    name_bottom_y - LABEL_HEIGHT - 4.0,
+                    w,
+                    LABEL_HEIGHT,
+                ),
+                PinSide::Bottom => {
+                    Rect::new(pin.position.x + 6.0, model_bottom_y + 4.0, w, LABEL_HEIGHT)
+                }
+            };
+            let mut chosen = None;
+            let step = LABEL_HEIGHT + 2.0;
+            let v_offsets = [
+                0.0,
+                -step,
+                step,
+                -2.0 * step,
+                2.0 * step,
+                -3.0 * step,
+                3.0 * step,
+            ];
+            for dy in v_offsets {
+                let candidate = Rect::new(base.x, base.y + dy, base.width, base.height);
+                if !occupied.iter().any(|r| r.overlaps(&candidate)) {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let resolved = chosen.unwrap_or_else(|| {
+                let mut fallback = base;
+                let dir = if pin.side == PinSide::Left {
+                    -(w + 8.0)
+                } else {
+                    w + 8.0
+                };
+                for _ in 0..16 {
+                    if !occupied.iter().any(|r| r.overlaps(&fallback)) {
+                        break;
+                    }
+                    fallback.x += dir;
+                }
+                fallback
+            });
+            occupied.push(resolved);
+            pin.annotation_rect = Some(resolved);
+        }
+    }
+}
+
 fn layout_instances(
     schematic: &Schematic,
     positions: &BTreeMap<String, Point>,
     preview: Option<(&str, Point)>,
     bound: &BTreeMap<String, StoredSymbol>,
 ) -> Vec<SceneInstance> {
-    // `BTreeMap` iteration is instance-name order, which fixes the grid slots.
-    schematic
+    let slots = topological_slots(schematic, bound);
+    let mut instances: Vec<SceneInstance> = schematic
         .instances()
         .values()
-        .enumerate()
-        .map(|(slot, instance)| {
-            let column = slot % COLUMNS;
-            let row = slot / COLUMNS;
-            let grid = Rect::new(
-                MARGIN + column as f32 * (INSTANCE_WIDTH + INSTANCE_GAP),
-                MARGIN + row as f32 * (INSTANCE_HEIGHT + INSTANCE_GAP),
+        .map(|instance| {
+            let slot_origin = slots
+                .get(instance.name())
+                .copied()
+                .unwrap_or(Point::new(MARGIN, MARGIN));
+            let auto_rect = Rect::new(
+                slot_origin.x,
+                slot_origin.y,
                 INSTANCE_WIDTH,
                 INSTANCE_HEIGHT,
             );
             // Precedence: drag preview, then IR position, then the sidecar,
-            // then the grid slot.
+            // then the topological signal-flow slot.
             let rect = match preview.filter(|(name, _)| *name == instance.name()) {
                 Some((_, origin)) => Rect::new(origin.x, origin.y, INSTANCE_WIDTH, INSTANCE_HEIGHT),
                 None => match schematic.position(instance.name()) {
@@ -1866,7 +2508,7 @@ fn layout_instances(
                         .map(|position| {
                             Rect::new(position.x, position.y, INSTANCE_WIDTH, INSTANCE_HEIGHT)
                         })
-                        .unwrap_or(grid),
+                        .unwrap_or(auto_rect),
                 },
             };
             let master = instance.master().text();
@@ -1885,9 +2527,13 @@ fn layout_instances(
                 parameters: instance.parameters().clone(),
                 orientation,
                 stored_shapes,
+                name_rect: Rect::ZERO,
+                model_rect: None,
             }
         })
-        .collect()
+        .collect();
+    resolve_label_placements(&mut instances);
+    instances
 }
 
 /// Canvas shapes of one bound stored `symbol` inside the instance box
@@ -2123,6 +2769,7 @@ fn layout_pins(terminals: &[String], rect: Rect, orientation: Orientation) -> Ve
                 side,
                 position: Point::new(x, y),
                 annotation: None,
+                annotation_rect: None,
             }
         })
         .collect::<Vec<ScenePin>>()
@@ -2362,11 +3009,11 @@ fn route_nets(
         .filter(|(_, pins)| pins.len() >= 2)
         .collect();
 
-    let mut wires = Vec::new();
+    let mut wires: Vec<WireSegment> = Vec::new();
     let mut warnings = Vec::new();
+    let mut used_trunks: Vec<(f32, f32, f32)> = Vec::new();
     for (lane, (net, pins)) in shared.iter().enumerate() {
         let borrowed: Vec<&ScenePin> = pins.iter().map(|(_, pin)| *pin).collect();
-        let trunk_x = lane_x(instances, &borrowed, lane);
         let min_y = pins
             .iter()
             .map(|(_, pin)| pin.position.y)
@@ -2375,6 +3022,7 @@ fn route_nets(
             .iter()
             .map(|(_, pin)| pin.position.y)
             .fold(f32::NEG_INFINITY, f32::max);
+        let trunk_x = allocate_lane_x(instances, &borrowed, lane, min_y, max_y, &used_trunks);
 
         // Exactly two pins make every bus-lane segment below definite
         // for that one pair; with more pins the shared stubs/trunk
@@ -2421,12 +3069,16 @@ fn route_nets(
             .iter()
             .any(|segment| polyline_crosses_obstacles(&[segment.from, segment.to], &obstacles));
         if !obstructed {
+            if min_y != max_y {
+                used_trunks.push((trunk_x, min_y, max_y));
+            }
             extend_unsuppressed(&mut wires, net_segments);
             continue;
         }
 
         // Reroute as a pin-to-pin chain; keep the bus-lane route (and its
         // warnings) when any link falls back.
+        let occupied: Vec<(Point, Point)> = wires.iter().map(|w| (w.from, w.to)).collect();
         let mut chain = Vec::new();
         let mut chain_warnings = Vec::new();
         for pair in pins.windows(2) {
@@ -2437,12 +3089,15 @@ fn route_nets(
                 "net '{net}' pin '{}' {} to '{}' {}",
                 instances[from_index].name, from_pin.index, instances[to_index].name, to_pin.index
             );
-            let (points, warning) = route_between(
+            let mut local_occupied = occupied.clone();
+            local_occupied.extend(chain.iter().map(|w: &WireSegment| (w.from, w.to)));
+            let (points, warning) = route_between_with_congestion(
                 instances,
                 from_pin.position,
                 to_pin.position,
                 &pair_endpoints,
                 orthogonal_wire_points(from_pin.position, to_pin.position),
+                &local_occupied,
                 &context,
             );
             if let Some(warning) = warning {
@@ -2470,6 +3125,9 @@ fn route_nets(
             extend_unsuppressed(&mut wires, chain);
         } else {
             warnings.extend(chain_warnings);
+            if min_y != max_y {
+                used_trunks.push((trunk_x, min_y, max_y));
+            }
             extend_unsuppressed(&mut wires, net_segments);
         }
     }
@@ -2587,6 +3245,18 @@ fn route_between(
     fallback: Vec<Point>,
     context: &str,
 ) -> (Vec<Point>, Option<String>) {
+    route_between_with_congestion(instances, from, to, excluded, fallback, &[], context)
+}
+
+fn route_between_with_congestion(
+    instances: &[SceneInstance],
+    from: Point,
+    to: Point,
+    excluded: &BTreeSet<usize>,
+    fallback: Vec<Point>,
+    occupied: &[(Point, Point)],
+    context: &str,
+) -> (Vec<Point>, Option<String>) {
     if from == to {
         return (fallback, None);
     }
@@ -2594,7 +3264,7 @@ fn route_between(
     if !polyline_crosses_obstacles(&fallback, &obstacles) {
         return (fallback, None);
     }
-    match astar_route(from, to, &obstacles, ROUTE_EXPANSION_CAP) {
+    match astar_route_with_congestion(from, to, &obstacles, occupied, ROUTE_EXPANSION_CAP) {
         Ok(points) => (points, None),
         Err(failure) => (
             fallback,
@@ -2693,10 +3363,38 @@ const DIR_SOUTH: u8 = 4;
 /// result is identical on every run. At most `expansion_cap` states are
 /// expanded. The returned polyline is collinear-compressed with the exact
 /// endpoint anchors first and last.
+fn segment_overlaps_occupied(a: Point, b: Point, occupied: &[(Point, Point)]) -> bool {
+    const TOL: f32 = 2.0;
+    occupied.iter().any(|&(oa, ob)| {
+        if (a.x - b.x).abs() < 0.5 && (oa.x - ob.x).abs() < 0.5 && (a.x - oa.x).abs() < TOL {
+            let (ay0, ay1) = (a.y.min(b.y), a.y.max(b.y));
+            let (oy0, oy1) = (oa.y.min(ob.y), oa.y.max(ob.y));
+            ay0 < oy1 && ay1 > oy0
+        } else if (a.y - b.y).abs() < 0.5 && (oa.y - ob.y).abs() < 0.5 && (a.y - oa.y).abs() < TOL {
+            let (ax0, ax1) = (a.x.min(b.x), a.x.max(b.x));
+            let (ox0, ox1) = (oa.x.min(ob.x), oa.x.max(ob.x));
+            ax0 < ox1 && ax1 > ox0
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(test)]
 fn astar_route(
     from: Point,
     to: Point,
     obstacles: &[Rect],
+    expansion_cap: usize,
+) -> Result<Vec<Point>, RouteFailure> {
+    astar_route_with_congestion(from, to, obstacles, &[], expansion_cap)
+}
+
+fn astar_route_with_congestion(
+    from: Point,
+    to: Point,
+    obstacles: &[Rect],
+    occupied: &[(Point, Point)],
     expansion_cap: usize,
 ) -> Result<Vec<Point>, RouteFailure> {
     if obstacles
@@ -2812,7 +3510,14 @@ fn astar_route(
             } else {
                 0.0
             };
-            let next_g = entry.g_score + step + bend;
+            let congestion = if !occupied.is_empty()
+                && segment_overlaps_occupied(current_point, next_point, occupied)
+            {
+                24.0
+            } else {
+                0.0
+            };
+            let next_g = entry.g_score + step + bend + congestion;
             let next_state = (next_x, next_y, direction);
             if g_score.get(&next_state).is_some_and(|best| next_g >= *best) {
                 continue;
@@ -2856,9 +3561,48 @@ fn compress_collinear(points: Vec<Point>) -> Vec<Point> {
     out
 }
 
-/// Vertical bus lane for one net: the midpoint of its pins, snapped out of any
-/// instance box into a free channel, then spread by the net's lane index.
-fn lane_x(instances: &[SceneInstance], pins: &[&ScenePin], lane: usize) -> f32 {
+fn free_vertical_channels(instances: &[SceneInstance]) -> Vec<(f32, f32)> {
+    let mut blocked: Vec<(f32, f32)> = instances
+        .iter()
+        .map(|inst| {
+            (
+                inst.rect.x - LANE_CLEARANCE,
+                inst.rect.right() + LANE_CLEARANCE,
+            )
+        })
+        .collect();
+    if blocked.is_empty() {
+        return vec![(f32::NEG_INFINITY, f32::INFINITY)];
+    }
+    blocked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f32, f32)> = Vec::new();
+    for (lo, hi) in blocked {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    let mut free = vec![(f32::NEG_INFINITY, merged[0].0)];
+    for pair in merged.windows(2) {
+        free.push((pair[0].1, pair[1].0));
+    }
+    free.push((merged[merged.len() - 1].1, f32::INFINITY));
+    free
+}
+
+/// Picks an unoccupied vertical trunk coordinate inside a free inter-column
+/// channel, keeping parallel trunks separated by [`LANE_SPACING`].
+fn allocate_lane_x(
+    instances: &[SceneInstance],
+    pins: &[&ScenePin],
+    lane: usize,
+    min_y: f32,
+    max_y: f32,
+    used_trunks: &[(f32, f32, f32)],
+) -> f32 {
     let min_x = pins
         .iter()
         .map(|pin| pin.position.x)
@@ -2868,51 +3612,62 @@ fn lane_x(instances: &[SceneInstance], pins: &[&ScenePin], lane: usize) -> f32 {
         .map(|pin| pin.position.x)
         .fold(f32::NEG_INFINITY, f32::max);
     let midpoint = (min_x + max_x) / 2.0;
-    snap_to_channel(instances, midpoint) + lane_offset(lane)
+    let channels = free_vertical_channels(instances);
+    let (ch_low, ch_high, base_x) = snap_channel_and_point(&channels, midpoint);
+
+    let collides = |x: f32| {
+        used_trunks.iter().any(|&(ux, uy0, uy1)| {
+            (ux - x).abs() < LANE_SPACING - 1.0 && (min_y - 2.0) <= uy1 && (max_y + 2.0) >= uy0
+        })
+    };
+
+    if !collides(base_x) {
+        return base_x;
+    }
+    for step in 1..=24 {
+        for sign in [1.0_f32, -1.0_f32] {
+            let candidate = base_x + sign * step as f32 * LANE_SPACING;
+            let in_bounds = (!ch_low.is_finite() || candidate >= ch_low)
+                && (!ch_high.is_finite() || candidate <= ch_high);
+            if in_bounds && !collides(candidate) {
+                return candidate;
+            }
+        }
+    }
+    base_x + ((lane % 5) as f32 - 2.0) * LANE_SPACING
 }
 
-/// Deterministic spread so different nets do not share the exact same lane.
-fn lane_offset(lane: usize) -> f32 {
-    ((lane % 3) as f32 - 1.0) * 5.0
-}
-
-/// Moves `x` out of instance boxes and their clearance into the nearest free
-/// vertical channel (margin or inter-column gap).
-fn snap_to_channel(instances: &[SceneInstance], x: f32) -> f32 {
-    let mut columns: Vec<(f32, f32)> = instances
-        .iter()
-        .map(|instance| (instance.rect.x, instance.rect.right()))
-        .collect();
-    columns.sort_by(|a, b| a.0.total_cmp(&b.0));
-    columns.dedup_by(|a, b| a.0 == b.0);
-    if columns.is_empty() {
-        return x;
+fn snap_channel_and_point(channels: &[(f32, f32)], x: f32) -> (f32, f32, f32) {
+    if let Some(&(low, high)) = channels.iter().find(|(low, high)| x >= *low && x <= *high) {
+        return (low, high, x);
     }
-
-    let mut free = vec![(f32::NEG_INFINITY, columns[0].0 - LANE_CLEARANCE)];
-    for pair in columns.windows(2) {
-        free.push((pair[0].1 + LANE_CLEARANCE, pair[1].0 - LANE_CLEARANCE));
-    }
-    free.push((columns[columns.len() - 1].1 + LANE_CLEARANCE, f32::INFINITY));
-
-    if free.iter().any(|(low, high)| x >= *low && x <= *high) {
-        return x;
-    }
-
-    let mut best = x;
+    let mut best = (f32::NEG_INFINITY, f32::INFINITY, x);
     let mut best_distance = f32::INFINITY;
-    for (low, high) in free {
+    for &(low, high) in channels {
         for bound in [low, high] {
             if bound.is_finite() {
                 let distance = (x - bound).abs();
                 if distance < best_distance {
                     best_distance = distance;
-                    best = bound;
+                    best = (low, high, bound);
                 }
             }
         }
     }
     best
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn lane_x(instances: &[SceneInstance], pins: &[&ScenePin], lane: usize) -> f32 {
+    allocate_lane_x(instances, pins, lane, 0.0, 0.0, &[])
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn snap_to_channel(instances: &[SceneInstance], x: f32) -> f32 {
+    let channels = free_vertical_channels(instances);
+    snap_channel_and_point(&channels, x).2
 }
 
 /// Resolves graphical IR wires between pin anchors.
@@ -3176,7 +3931,7 @@ mod tests {
     }
 
     #[test]
-    fn instance_rects_do_not_overlap_and_wrap_three_per_row() {
+    fn instance_rects_do_not_overlap_and_flow_left_to_right() {
         let scene = SchematicScene::layout(&many_fixture());
         let rects: Vec<Rect> = scene.instances().iter().map(SceneInstance::rect).collect();
         assert_eq!(rects.len(), 5);
@@ -3187,9 +3942,14 @@ mod tests {
         }
         assert_eq!(rects[0].x, MARGIN);
         assert_eq!(rects[0].y, MARGIN);
-        assert_eq!(rects[1].x, MARGIN + INSTANCE_WIDTH + INSTANCE_GAP);
-        assert_eq!(rects[0].y, rects[2].y);
-        assert!(rects[3].y > rects[0].y);
+        for pair in rects.windows(2) {
+            assert_eq!(
+                pair[1].x,
+                pair[0].x + INSTANCE_WIDTH + SIGNAL_COLUMN_GAP,
+                "signal chain should advance by one column gutter"
+            );
+            assert_eq!(pair[1].y, MARGIN);
+        }
     }
 
     #[test]
@@ -3568,8 +4328,8 @@ mod tests {
         assert_eq!(
             plain.instance("R4").expect("R4").rect(),
             Rect::new(
+                MARGIN + 3.0 * (INSTANCE_WIDTH + SIGNAL_COLUMN_GAP),
                 MARGIN,
-                MARGIN + INSTANCE_HEIGHT + INSTANCE_GAP,
                 INSTANCE_WIDTH,
                 INSTANCE_HEIGHT
             )
@@ -4740,35 +5500,36 @@ mod tests {
 
         let rect = Rect::new(0.0, 0.0, INSTANCE_WIDTH, INSTANCE_HEIGHT);
         let center_x = rect.x + rect.width / 2.0;
-        let center_y = rect.y + rect.height * 0.66;
-        let lead = rect.width / 2.0 - 12.0;
+        let center_y = rect.y + rect.height / 2.0;
+        let left_x = rect.x + 8.0;
+        let right_x = rect.right() - 8.0;
         let shapes = symbol_shapes(SymbolKind::Diode, rect);
         // Anode lead into the triangle base, two slanted sides to the
         // apex, the cathode bar through the apex, and the cathode lead.
         for expected in [
             SymbolShape::Line {
-                from: Point::new(center_x - lead, center_y),
+                from: Point::new(left_x, center_y),
                 to: Point::new(center_x - 12.0, center_y),
             },
             SymbolShape::Line {
-                from: Point::new(center_x - 12.0, center_y - 10.0),
-                to: Point::new(center_x - 12.0, center_y + 10.0),
+                from: Point::new(center_x - 12.0, center_y - 12.0),
+                to: Point::new(center_x - 12.0, center_y + 12.0),
             },
             SymbolShape::Line {
-                from: Point::new(center_x - 12.0, center_y - 10.0),
-                to: Point::new(center_x + 8.0, center_y),
+                from: Point::new(center_x - 12.0, center_y - 12.0),
+                to: Point::new(center_x + 10.0, center_y),
             },
             SymbolShape::Line {
-                from: Point::new(center_x - 12.0, center_y + 10.0),
-                to: Point::new(center_x + 8.0, center_y),
+                from: Point::new(center_x - 12.0, center_y + 12.0),
+                to: Point::new(center_x + 10.0, center_y),
             },
             SymbolShape::Line {
-                from: Point::new(center_x + 8.0, center_y - 10.0),
-                to: Point::new(center_x + 8.0, center_y + 10.0),
+                from: Point::new(center_x + 10.0, center_y - 12.0),
+                to: Point::new(center_x + 10.0, center_y + 12.0),
             },
             SymbolShape::Line {
-                from: Point::new(center_x + 8.0, center_y),
-                to: Point::new(center_x + lead, center_y),
+                from: Point::new(center_x + 10.0, center_y),
+                to: Point::new(right_x, center_y),
             },
         ] {
             assert!(shapes.contains(&expected), "missing {expected:?}");
@@ -4819,18 +5580,18 @@ mod tests {
         assert_eq!(current[..3], voltage[..3]);
         assert!(matches!(
             current[1],
-            SymbolShape::Circle { radius, .. } if radius == 14.0
+            SymbolShape::Circle { radius, .. } if radius == 16.0
         ));
         // ...but a direction arrow instead of the +/− marks.
         let center_x = rect.x + rect.width / 2.0;
-        let center_y = rect.y + rect.height * 0.66;
+        let center_y = rect.y + rect.height / 2.0;
         assert!(current.contains(&SymbolShape::Line {
-            from: Point::new(center_x - 8.0, center_y),
-            to: Point::new(center_x + 7.0, center_y),
+            from: Point::new(center_x - 9.0, center_y),
+            to: Point::new(center_x + 8.0, center_y),
         }));
         assert!(current.contains(&SymbolShape::Line {
-            from: Point::new(center_x + 7.0, center_y - 4.0),
-            to: Point::new(center_x + 7.0, center_y + 4.0),
+            from: Point::new(center_x + 8.0, center_y),
+            to: Point::new(center_x + 2.0, center_y - 5.0),
         }));
         for mark in &voltage[3..] {
             assert!(!current.contains(mark), "voltage mark {mark:?} redrawn");
@@ -4976,14 +5737,18 @@ mod tests {
             symbol_shapes(SymbolKind::Subcircuit, instance.rect())
         );
 
-        // No bound entry (and an empty bound map) is the historical
-        // glyph scene, byte-identical.
+        // No bound entry renders the instance-aware subcircuit glyph with named port pins.
         let unbound = SchematicScene::layout(&schematic);
         let unbound_instance = unbound.instance("X1").expect("X1 unbound");
         assert!(!unbound_instance.uses_stored_symbol());
         assert_eq!(
             unbound_instance.symbol_shapes(),
-            symbol_shapes(SymbolKind::Subcircuit, unbound_instance.rect())
+            symbol_shapes_for_instance(
+                SymbolKind::Subcircuit,
+                unbound_instance.rect(),
+                unbound_instance.model(),
+                unbound_instance.pins(),
+            )
         );
         assert_eq!(
             SchematicScene::layout_with_bound_symbols(
@@ -5046,9 +5811,13 @@ mod tests {
         // below; a text-only symbol renders its text, see
         // `text_only_stored_symbol_renders_its_text_without_glyph`).
         let schematic = stored_inv_schematic();
-        let glyph = symbol_shapes(
+        let baseline = SchematicScene::layout(&schematic);
+        let baseline_x1 = baseline.instance("X1").expect("X1 baseline");
+        let glyph = symbol_shapes_for_instance(
             SymbolKind::Subcircuit,
-            Rect::new(MARGIN, MARGIN, INSTANCE_WIDTH, INSTANCE_HEIGHT),
+            baseline_x1.rect(),
+            baseline_x1.model(),
+            baseline_x1.pins(),
         );
         let degenerate = StoredSymbol::new("buscell")
             .expect("symbol")
@@ -5421,5 +6190,296 @@ mod tests {
             &plain_bound,
         );
         assert_eq!(rotated_r0, plain);
+    }
+
+    fn cmos_inverter_fixture() -> Schematic {
+        let vdd = Instance::primitive(
+            "VDD",
+            DeviceKind::VoltageSource,
+            vec!["vdd".into(), "0".into()],
+            "1.8",
+        )
+        .expect("VDD");
+        let vin = Instance::primitive(
+            "VIN",
+            DeviceKind::VoltageSource,
+            vec!["in".into(), "0".into()],
+            "0.9",
+        )
+        .expect("VIN");
+        let mp = Instance::primitive(
+            "MP",
+            DeviceKind::Mosfet,
+            vec!["out".into(), "in".into(), "vdd".into(), "vdd".into()],
+            "pmos",
+        )
+        .expect("MP");
+        let mn = Instance::primitive(
+            "MN",
+            DeviceKind::Mosfet,
+            vec!["out".into(), "in".into(), "0".into(), "0".into()],
+            "nmos",
+        )
+        .expect("MN");
+        let cl = Instance::primitive(
+            "CL",
+            DeviceKind::Capacitor,
+            vec!["out".into(), "0".into()],
+            "10f",
+        )
+        .expect("CL");
+        Schematic::new("cmos_inv")
+            .expect("schematic")
+            .with_instance(vdd)
+            .expect("add VDD")
+            .with_instance(vin)
+            .expect("add VIN")
+            .with_instance(mp)
+            .expect("add MP")
+            .with_instance(mn)
+            .expect("add MN")
+            .with_instance(cl)
+            .expect("add CL")
+    }
+
+    #[test]
+    fn topological_signal_flow_orders_sources_stages_and_loads() {
+        let scene = SchematicScene::layout(&cmos_inverter_fixture());
+        let vdd = scene.instance("VDD").expect("VDD");
+        let vin = scene.instance("VIN").expect("VIN");
+        let mn = scene.instance("MN").expect("MN");
+        let mp = scene.instance("MP").expect("MP");
+        let cl = scene.instance("CL").expect("CL");
+
+        // Sources occupy leftmost column 0 sorted alphabetically [VDD, VIN].
+        assert_eq!(vdd.rect().x, MARGIN);
+        assert_eq!(vin.rect().x, MARGIN);
+        assert!(vdd.rect().y < vin.rect().y);
+
+        // MOSFET stage sits in middle column 1 sorted alphabetically [MN, MP].
+        let stage_x = MARGIN + INSTANCE_WIDTH + SIGNAL_COLUMN_GAP;
+        assert_eq!(mn.rect().x, stage_x);
+        assert_eq!(mp.rect().x, stage_x);
+        assert!(mn.rect().y < mp.rect().y);
+
+        // Output capacitor load sits on rightmost column 2.
+        let load_x = MARGIN + 2.0 * (INSTANCE_WIDTH + SIGNAL_COLUMN_GAP);
+        assert_eq!(cl.rect().x, load_x);
+    }
+
+    #[test]
+    fn upgraded_symbols_show_pmos_bubble_resistor_zigzag_and_subcircuit_ports() {
+        let scene = SchematicScene::layout(&cmos_inverter_fixture());
+        let mp_shapes = scene.instance("MP").expect("MP").symbol_shapes();
+        let mn_shapes = scene.instance("MN").expect("MN").symbol_shapes();
+
+        assert!(
+            mp_shapes.iter().any(
+                |s| matches!(s, SymbolShape::Circle { radius, .. } if (*radius - 4.0).abs() < 0.01)
+            ),
+            "PMOS must render a gate inversion bubble: {mp_shapes:?}"
+        );
+        assert!(
+            !mn_shapes
+                .iter()
+                .any(|s| matches!(s, SymbolShape::Circle { .. })),
+            "NMOS must not render a gate inversion bubble: {mn_shapes:?}"
+        );
+
+        let r_shapes = symbol_shapes(
+            SymbolKind::Resistor,
+            Rect::new(0.0, 0.0, INSTANCE_WIDTH, INSTANCE_HEIGHT),
+        );
+        let diagonal_lines = r_shapes
+            .iter()
+            .filter(
+                |s| matches!(s, SymbolShape::Line { from, to } if from.x != to.x && from.y != to.y),
+            )
+            .count();
+        assert!(
+            diagonal_lines >= 6,
+            "Resistor symbol must draw an IEEE zigzag polyline, got {r_shapes:?}"
+        );
+
+        let subckt = Instance::subcircuit(
+            "U1",
+            "nand2",
+            vec!["A".into(), "B".into(), "Y".into(), "vdd".into()],
+        )
+        .expect("subckt");
+        let sch = Schematic::new("sub")
+            .expect("sch")
+            .with_instance(subckt)
+            .expect("add U1");
+        let sub_scene = SchematicScene::layout(&sch);
+        let u1_shapes = sub_scene.instance("U1").expect("U1").symbol_shapes();
+        let port_texts: Vec<&str> = u1_shapes
+            .iter()
+            .filter_map(|s| match s {
+                SymbolShape::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(port_texts, ["A", "B", "Y", "vdd"]);
+        assert!(
+            u1_shapes
+                .iter()
+                .any(|s| matches!(s, SymbolShape::Rect { .. }))
+        );
+    }
+
+    #[test]
+    fn annotated_cmos_inverter_has_zero_label_or_op_annotation_overlaps() {
+        let base = SchematicScene::layout(&cmos_inverter_fixture());
+        let voltages = BTreeMap::from([
+            ("0".to_string(), 0.0),
+            ("vdd".to_string(), 1.8),
+            ("in".to_string(), 0.9),
+            ("out".to_string(), 0.897),
+        ]);
+        let annotated = base.with_net_voltages(&voltages);
+
+        assert!(
+            !annotated.has_label_overlaps(),
+            "annotated CMOS inverter must have zero label overlaps"
+        );
+        let mut all_rects: Vec<Rect> = Vec::new();
+        for inst in annotated.instances() {
+            let name_r = inst.name_label_rect();
+            assert!(!inst.rect().overlaps(&name_r));
+            assert!(name_r.bottom() <= inst.rect().y);
+            all_rects.push(name_r);
+            if let Some(model_r) = inst.model_label_rect() {
+                assert!(!inst.rect().overlaps(&model_r));
+                assert!(model_r.y >= inst.rect().bottom());
+                all_rects.push(model_r);
+            }
+            for (_, ann_r) in inst.annotation_rects() {
+                assert!(!inst.rect().overlaps(&ann_r));
+                all_rects.push(ann_r);
+            }
+        }
+        for (i, a) in all_rects.iter().enumerate() {
+            for b in &all_rects[i + 1..] {
+                assert!(!a.overlaps(b), "label overlap: {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn full_adder_9nand_routes_in_flow_order_without_overlapping_trunks() {
+        let mut sch = Schematic::new("fa9")
+            .expect("sch")
+            .with_instance(
+                Instance::primitive(
+                    "VA",
+                    DeviceKind::VoltageSource,
+                    vec!["a".into(), "0".into()],
+                    "1.8",
+                )
+                .expect("VA"),
+            )
+            .expect("add VA")
+            .with_instance(
+                Instance::primitive(
+                    "VB",
+                    DeviceKind::VoltageSource,
+                    vec!["b".into(), "0".into()],
+                    "1.8",
+                )
+                .expect("VB"),
+            )
+            .expect("add VB")
+            .with_instance(
+                Instance::primitive(
+                    "VC",
+                    DeviceKind::VoltageSource,
+                    vec!["cin".into(), "0".into()],
+                    "0",
+                )
+                .expect("VC"),
+            )
+            .expect("add VC");
+
+        let nands = [
+            ("X1", vec!["a", "b", "n1"]),
+            ("X2", vec!["a", "n1", "n2"]),
+            ("X3", vec!["b", "n1", "n3"]),
+            ("X4", vec!["n2", "n3", "s1"]),
+            ("X5", vec!["s1", "cin", "n5"]),
+            ("X6", vec!["s1", "n5", "n6"]),
+            ("X7", vec!["n5", "cin", "n7"]),
+            ("X8", vec!["n6", "n7", "sum"]),
+            ("X9", vec!["n1", "n5", "cout"]),
+        ];
+        for (name, terms) in nands {
+            sch = sch
+                .with_instance(
+                    Instance::subcircuit(
+                        name,
+                        "nand2",
+                        terms.into_iter().map(String::from).collect(),
+                    )
+                    .expect(name),
+                )
+                .expect("add nand");
+        }
+        sch = sch
+            .with_instance(
+                Instance::primitive(
+                    "COUT",
+                    DeviceKind::Capacitor,
+                    vec!["cout".into(), "0".into()],
+                    "5f",
+                )
+                .expect("COUT"),
+            )
+            .expect("add COUT")
+            .with_instance(
+                Instance::primitive(
+                    "CSUM",
+                    DeviceKind::Capacitor,
+                    vec!["sum".into(), "0".into()],
+                    "5f",
+                )
+                .expect("CSUM"),
+            )
+            .expect("add CSUM");
+
+        let scene = SchematicScene::layout(&sch);
+        assert!(
+            scene.instance("X1").expect("X1").rect().x < scene.instance("X2").expect("X2").rect().x
+        );
+        assert!(
+            scene.instance("X2").expect("X2").rect().x < scene.instance("X4").expect("X4").rect().x
+        );
+        assert!(
+            scene.instance("X4").expect("X4").rect().x < scene.instance("X8").expect("X8").rect().x
+        );
+        assert!(
+            scene.instance("X8").expect("X8").rect().x
+                < scene.instance("CSUM").expect("CSUM").rect().x
+        );
+
+        // Verify no two distinct nets' vertical trunk segments overlap on the same x & y-interval.
+        let vertical_trunks: Vec<(&str, f32, f32, f32)> = scene
+            .wires()
+            .iter()
+            .filter(|w| w.vertical())
+            .map(|w| {
+                let (y0, y1) = (w.from().y.min(w.to().y), w.from().y.max(w.to().y));
+                (w.net(), w.from().x, y0, y1)
+            })
+            .collect();
+        for (i, (n1, x1, a0, a1)) in vertical_trunks.iter().enumerate() {
+            for (n2, x2, b0, b1) in &vertical_trunks[i + 1..] {
+                if n1 != n2 && (*x1 - *x2).abs() < 1.0 {
+                    assert!(
+                        *a1 <= *b0 || *b1 <= *a0,
+                        "vertical trunks of '{n1}' ({x1},{a0}..{a1}) and '{n2}' ({x2},{b0}..{b1}) overlap"
+                    );
+                }
+            }
+        }
     }
 }

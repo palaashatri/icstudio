@@ -2927,6 +2927,507 @@ pub fn normalize(value: f64, min: f64, max: f64) -> f64 {
     ((value - min) / (max - min)).clamp(0.0, 1.0)
 }
 
+/// High-contrast trace palette tuned for light backgrounds (`>= 4.5:1` contrast).
+pub const TRACE_COLORS_LIGHT: [u32; 8] = [
+    0x1D4ED8, // cobalt blue
+    0xB91C1C, // crimson red
+    0x15803D, // forest green
+    0xB45309, // deep amber
+    0x6D28D9, // royal violet
+    0x0E7490, // deep teal
+    0xBE185D, // magenta
+    0x334155, // charcoal slate
+];
+
+/// High-contrast trace palette tuned for dark backgrounds (`>= 4.5:1` contrast).
+pub const TRACE_COLORS_DARK: [u32; 8] = [
+    0x60A5FA, // sky blue
+    0xF87171, // coral red
+    0x4ADE80, // mint green
+    0xFBBF24, // warm gold
+    0xC084FC, // soft violet
+    0x22D3EE, // bright cyan
+    0xF472B6, // rose pink
+    0xE2E8F0, // silver
+];
+
+/// Returns the deterministic crisp trace color for `index` in light or dark mode.
+pub fn trace_color(index: usize, dark: bool) -> u32 {
+    let palette = if dark {
+        &TRACE_COLORS_DARK
+    } else {
+        &TRACE_COLORS_LIGHT
+    };
+    palette[index % palette.len()]
+}
+
+fn srgb_channel_luminance(byte: u8) -> f64 {
+    let c = f64::from(byte) / 255.0;
+    if c <= 0.03928 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(rgb: u32) -> f64 {
+    let r = srgb_channel_luminance(((rgb >> 16) & 0xFF) as u8);
+    let g = srgb_channel_luminance(((rgb >> 8) & 0xFF) as u8);
+    let b = srgb_channel_luminance((rgb & 0xFF) as u8);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) between two `0xRRGGBB` colors.
+pub fn contrast_ratio(fg_rgb: u32, bg_rgb: u32) -> f32 {
+    let l1 = relative_luminance(fg_rgb);
+    let l2 = relative_luminance(bg_rgb);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    ((hi + 0.05) / (lo + 0.05)) as f32
+}
+
+const SI_PREFIXES: [(f64, &str); 10] = [
+    (1e12, "T"),
+    (1e9, "G"),
+    (1e6, "M"),
+    (1e3, "k"),
+    (1.0, ""),
+    (1e-3, "m"),
+    (1e-6, "u"),
+    (1e-9, "n"),
+    (1e-12, "p"),
+    (1e-15, "f"),
+];
+
+fn trim_decimal(raw: String) -> String {
+    if !raw.contains('.') {
+        return raw;
+    }
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Formats `value` with SI engineering prefixes (`fs`..`THz`, `uV`/`mV`/`V`, `Hz`/`kHz`/`MHz`).
+pub fn format_eng(value: f64, unit: &str) -> String {
+    if !value.is_finite() {
+        return "--".to_string();
+    }
+    let clean = if value.abs() < 1e-18 { 0.0 } else { value };
+    let unit = unit.trim();
+    if unit.eq_ignore_ascii_case("dB") {
+        let num = trim_decimal(format!("{clean:.2}"));
+        return format!("{num} dB");
+    }
+    if clean == 0.0 {
+        return if unit.is_empty() {
+            "0".to_string()
+        } else {
+            format!("0 {unit}")
+        };
+    }
+
+    let abs = clean.abs();
+    if !(1e-15..1e15).contains(&abs) {
+        let num = format!("{clean:.3e}");
+        return if unit.is_empty() {
+            num
+        } else {
+            format!("{num} {unit}")
+        };
+    }
+
+    let mut idx = SI_PREFIXES
+        .iter()
+        .position(|(scale, _)| abs >= *scale * 0.999_999)
+        .unwrap_or(SI_PREFIXES.len() - 1);
+    let mut scaled = clean / SI_PREFIXES[idx].0;
+    if scaled.abs() >= 999.95 && idx > 0 {
+        idx -= 1;
+        scaled = clean / SI_PREFIXES[idx].0;
+    }
+
+    let decimals = if scaled.abs() >= 100.0 {
+        1
+    } else if scaled.abs() >= 10.0 {
+        2
+    } else {
+        3
+    };
+    let num = trim_decimal(format!("{scaled:.decimals$}"));
+    let prefix = SI_PREFIXES[idx].1;
+    if unit.is_empty() && prefix.is_empty() {
+        num
+    } else {
+        format!("{num} {prefix}{unit}")
+    }
+}
+
+/// One labeled major axis tick in engineering and normalized `[0, 1]` coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AxisTick {
+    /// Engineering value at the tick.
+    pub value: f64,
+    /// Formatted engineering label (for example `"2.5 ns"` or `"500 mV"`).
+    pub label: String,
+    /// Normalized position along the axis (`0.0..=1.0`).
+    pub position_norm: f32,
+}
+
+/// One horizontal or vertical plot gridline at pixel coordinate `coord`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridLine {
+    /// Pixel coordinate along the orthogonal plot axis (`x` for vertical gridlines, `y` for horizontal).
+    pub coord: f32,
+    /// True for labeled major divisions, false for subtle minor subdivisions.
+    pub major: bool,
+    /// Engineering value represented by this gridline.
+    pub value: f64,
+    /// Engineering-unit label (non-empty for major gridlines).
+    pub label: String,
+}
+
+/// Horizontal gridlines and labels belonging to a single strip band in [`LayoutMode::Strips`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StripTicks {
+    /// Signal displayed in the strip band.
+    pub signal: String,
+    /// Axis unit for the strip (`"dB"` in log mode or signal unit in linear mode).
+    pub unit: String,
+    /// Top pixel coordinate of the strip band.
+    pub y_top: f32,
+    /// Bottom pixel coordinate of the strip band.
+    pub y_bottom: f32,
+    /// Y major gridlines for this strip.
+    pub y_lines: Vec<GridLine>,
+}
+
+/// Major/minor gridlines and engineering axis ticks for a [`WaveformView`] canvas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaveformGrid {
+    /// Vertical major & minor gridlines sorted from left to right.
+    pub x_lines: Vec<GridLine>,
+    /// Horizontal major & minor gridlines sorted from top to bottom.
+    pub y_lines: Vec<GridLine>,
+    /// Per-strip Y ticks when [`LayoutMode::Strips`] is active.
+    pub strips: Vec<StripTicks>,
+    /// Inferred horizontal axis unit (e.g. `"s"`, `"Hz"`, `"V"`, or `""`).
+    pub x_unit: String,
+    /// Primary vertical axis unit (e.g. `"V"`, `"dB"`, or `""`).
+    pub y_unit: String,
+}
+
+/// Generates clean 1-2-2.5-5 engineering ticks across `min..=max`.
+pub fn nice_ticks(min: f64, max: f64, target_major: usize, unit: &str) -> Vec<AxisTick> {
+    if !min.is_finite() || !max.is_finite() {
+        return Vec::new();
+    }
+    let count = target_major.max(2);
+    if (max - min).abs() <= 1e-18 {
+        return vec![AxisTick {
+            value: min,
+            label: format_eng(min, unit),
+            position_norm: 0.5,
+        }];
+    }
+    let span = max - min;
+    let rough = span / (count as f64 - 1.0);
+    let exp = rough.abs().log10().floor();
+    let mag = 10_f64.powf(exp);
+    let frac = rough / mag;
+    let nice_mult = if frac <= 1.25 {
+        1.0
+    } else if frac <= 2.25 {
+        2.0
+    } else if frac <= 3.5 {
+        2.5
+    } else if frac <= 6.5 {
+        5.0
+    } else {
+        10.0
+    };
+    let step = nice_mult * mag;
+    let first = (min / step).ceil() as i64;
+    let last = (max / step).floor() as i64;
+    let mut ticks = Vec::new();
+    for k in first..=last.min(first + 32) {
+        let raw = k as f64 * step;
+        let value = if raw.abs() < step * 1e-9 { 0.0 } else { raw };
+        let norm = normalize(value, min, max) as f32;
+        ticks.push(AxisTick {
+            value,
+            label: format_eng(value, unit),
+            position_norm: norm,
+        });
+    }
+    if ticks.is_empty() {
+        ticks.push(AxisTick {
+            value: min,
+            label: format_eng(min, unit),
+            position_norm: 0.0,
+        });
+        ticks.push(AxisTick {
+            value: max,
+            label: format_eng(max, unit),
+            position_norm: 1.0,
+        });
+    }
+    ticks
+}
+
+fn push_axis_gridlines(
+    major_ticks: &[AxisTick],
+    out: &mut Vec<GridLine>,
+    to_coord: impl Fn(f32) -> f32,
+) {
+    for (idx, tick) in major_ticks.iter().enumerate() {
+        out.push(GridLine {
+            coord: to_coord(tick.position_norm),
+            major: true,
+            value: tick.value,
+            label: tick.label.clone(),
+        });
+        if let Some(next) = major_ticks.get(idx + 1) {
+            let mid_norm = 0.5 * (tick.position_norm + next.position_norm);
+            let mid_value = 0.5 * (tick.value + next.value);
+            out.push(GridLine {
+                coord: to_coord(mid_norm),
+                major: false,
+                value: mid_value,
+                label: String::new(),
+            });
+        }
+    }
+}
+
+/// Formatted cursor delta readout for one visible signal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorSignalDelta {
+    /// Signal name.
+    pub signal: String,
+    /// Signal unit (for example `"V"` or `"A"`).
+    pub unit: String,
+    /// Sampled value at cursor A.
+    pub value_a: Option<f64>,
+    /// Sampled value at cursor B.
+    pub value_b: Option<f64>,
+    /// `value_b - value_a`.
+    pub dy: Option<f64>,
+    /// `(value_b - value_a) / (x_b - x_a)` when cursors do not share an X coordinate.
+    pub slope: Option<f64>,
+    /// Formatted value at cursor A.
+    pub a_text: String,
+    /// Formatted value at cursor B.
+    pub b_text: String,
+    /// Formatted `dY` string.
+    pub dy_text: String,
+    /// Formatted `dY/dX` slope string.
+    pub slope_text: String,
+}
+
+/// Complete ViVA-style A/B cursor readout including `dX`, `dY`, and `1/dX`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorSummary {
+    /// X coordinate of cursor A.
+    pub x_a: f64,
+    /// X coordinate of cursor B.
+    pub x_b: f64,
+    /// `x_b - x_a`.
+    pub dx: f64,
+    /// `1.0 / (x_b - x_a)` when `|dx| > 0`, otherwise `None`.
+    pub inv_dx: Option<f64>,
+    /// Horizontal axis unit (`"s"`, `"Hz"`, `"V"`, or `""`).
+    pub x_unit: String,
+    /// Formatted cursor A X coordinate.
+    pub x_a_text: String,
+    /// Formatted cursor B X coordinate.
+    pub x_b_text: String,
+    /// Formatted `dX` readout.
+    pub dx_text: String,
+    /// Formatted `1/dX` readout (in `"Hz"` when X is `"s"`, `"s"` when X is `"Hz"`).
+    pub inv_dx_text: String,
+    /// Per-signal `dY` and slope readouts.
+    pub signals: Vec<CursorSignalDelta>,
+}
+
+impl WaveformView {
+    /// Infers the horizontal axis unit from the primary run manifest analysis kind.
+    pub fn x_axis_unit(&self) -> &'static str {
+        let analysis = self.results().manifest().analysis.to_ascii_lowercase();
+        if analysis.contains("ac")
+            || analysis.contains("noise")
+            || analysis.contains("sp")
+            || analysis.contains("xf")
+        {
+            "Hz"
+        } else if analysis.contains("tran") || analysis.contains("pss") || analysis.contains("hb") {
+            "s"
+        } else if analysis.contains("dc") {
+            "V"
+        } else {
+            ""
+        }
+    }
+
+    /// Returns the primary vertical axis unit (`"dB"` in log scale, or shared signal unit).
+    pub fn y_axis_unit(&self) -> String {
+        if self.scale_mode() == ScaleMode::LogDb {
+            return "dB".to_string();
+        }
+        let mut shared: Option<String> = None;
+        for name in self.visible() {
+            if let Some(sig) = self.signal(name)
+                && !sig.unit.trim().is_empty()
+            {
+                match &shared {
+                    None => shared = Some(sig.unit.trim().to_string()),
+                    Some(prev) if prev != sig.unit.trim() => return String::new(),
+                    Some(_) => {}
+                }
+            }
+        }
+        shared.unwrap_or_default()
+    }
+
+    /// Computes major/minor gridlines and engineering axis ticks for `(width, height)`.
+    pub fn grid(&self, width: f32, height: f32, target_major: usize) -> WaveformGrid {
+        let inner_width = (width - 2.0 * PLOT_PADDING).max(0.0);
+        let inner_height = (height - 2.0 * PLOT_PADDING).max(0.0);
+        let x_unit = self.x_axis_unit().to_string();
+        let y_unit = self.y_axis_unit();
+
+        let mut x_lines = Vec::new();
+        if let Some((x_min, x_max)) = self.x_range() {
+            let ticks = nice_ticks(x_min, x_max, target_major.max(3), &x_unit);
+            push_axis_gridlines(&ticks, &mut x_lines, |norm| {
+                PLOT_PADDING + norm * inner_width
+            });
+        }
+
+        let mut y_lines = Vec::new();
+        let mut strips = Vec::new();
+        match self.layout_mode() {
+            LayoutMode::Overlay => {
+                let y_range = match self.scale_mode() {
+                    ScaleMode::Linear => self.y_range(),
+                    ScaleMode::LogDb => Some((LOG_DB_FLOOR, 0.0)),
+                };
+                if let Some((y_min, y_max)) = y_range {
+                    let ticks = nice_ticks(y_min, y_max, target_major.max(3), &y_unit);
+                    push_axis_gridlines(&ticks, &mut y_lines, |norm| {
+                        PLOT_PADDING + (1.0 - norm) * inner_height
+                    });
+                    y_lines.sort_by(|a, b| a.coord.total_cmp(&b.coord));
+                }
+            }
+            LayoutMode::Strips => {
+                for strip in self.strip_ranges() {
+                    let unit = if self.scale_mode() == ScaleMode::LogDb {
+                        "dB".to_string()
+                    } else {
+                        self.signal(&strip.signal)
+                            .map(|s| s.unit.trim().to_string())
+                            .unwrap_or_default()
+                    };
+                    let band_top = PLOT_PADDING + (1.0 - strip.y_max as f32) * inner_height;
+                    let band_bottom = PLOT_PADDING + (1.0 - strip.y_min as f32) * inner_height;
+                    let band_height = (band_bottom - band_top).max(0.0);
+                    let ticks = nice_ticks(strip.value_min, strip.value_max, 3, &unit);
+                    let mut band_lines = Vec::new();
+                    push_axis_gridlines(&ticks, &mut band_lines, |norm| {
+                        band_bottom - norm * band_height
+                    });
+                    y_lines.extend(band_lines.iter().cloned());
+                    strips.push(StripTicks {
+                        signal: strip.signal,
+                        unit,
+                        y_top: band_top,
+                        y_bottom: band_bottom,
+                        y_lines: band_lines,
+                    });
+                }
+                y_lines.sort_by(|a, b| a.coord.total_cmp(&b.coord));
+            }
+        }
+
+        WaveformGrid {
+            x_lines,
+            y_lines,
+            strips,
+            x_unit,
+            y_unit,
+        }
+    }
+
+    /// Computes formatted ViVA A/B cursor delta readouts (`dX`, `dY`, and `1/dX`).
+    pub fn cursor_summary(&self) -> CursorSummary {
+        let x_unit = self.x_axis_unit().to_string();
+        let x_a = self.cursors().a();
+        let x_b = self.cursors().b();
+        let dx = x_b - x_a;
+        let inv_dx = if dx.abs() > 1e-18 {
+            Some(1.0 / dx)
+        } else {
+            None
+        };
+        let inv_unit = if x_unit == "s" {
+            "Hz".to_string()
+        } else if x_unit == "Hz" {
+            "s".to_string()
+        } else if !x_unit.is_empty() {
+            format!("1/{x_unit}")
+        } else {
+            String::new()
+        };
+
+        let signals = self
+            .cursor_readout()
+            .into_iter()
+            .map(|row| {
+                let slope_unit = match (row.unit.trim(), x_unit.as_str()) {
+                    ("", _) | (_, "") => String::new(),
+                    (yu, xu) => format!("{yu}/{xu}"),
+                };
+                CursorSignalDelta {
+                    signal: row.signal,
+                    a_text: row
+                        .value_a
+                        .map_or_else(|| "--".to_string(), |v| format_eng(v, &row.unit)),
+                    b_text: row
+                        .value_b
+                        .map_or_else(|| "--".to_string(), |v| format_eng(v, &row.unit)),
+                    dy_text: row
+                        .delta
+                        .map_or_else(|| "--".to_string(), |v| format_eng(v, &row.unit)),
+                    slope_text: row
+                        .slope
+                        .map_or_else(|| "--".to_string(), |v| format_eng(v, &slope_unit)),
+                    unit: row.unit,
+                    value_a: row.value_a,
+                    value_b: row.value_b,
+                    dy: row.delta,
+                    slope: row.slope,
+                }
+            })
+            .collect();
+
+        CursorSummary {
+            x_a,
+            x_b,
+            dx,
+            inv_dx,
+            x_a_text: format_eng(x_a, &x_unit),
+            x_b_text: format_eng(x_b, &x_unit),
+            dx_text: format_eng(dx, &x_unit),
+            inv_dx_text: inv_dx.map_or_else(|| "--".to_string(), |f| format_eng(f, &inv_unit)),
+            x_unit,
+            signals,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4696,5 +5197,133 @@ mod tests {
         // One visible run is never family mode.
         view.toggle_family_run("run-b");
         assert!(!view.in_family_mode());
+    }
+
+    #[test]
+    fn format_eng_renders_si_prefixes_cleanly() {
+        assert_eq!(format_eng(2.5e-12, "s"), "2.5 ps");
+        assert_eq!(format_eng(12.5e-9, "s"), "12.5 ns");
+        assert_eq!(format_eng(1.0e-6, "s"), "1 us");
+        assert_eq!(format_eng(-45.0e-3, "V"), "-45 mV");
+        assert_eq!(format_eng(1.8, "V"), "1.8 V");
+        assert_eq!(format_eng(500.0, "Hz"), "500 Hz");
+        assert_eq!(format_eng(25.0e3, "Hz"), "25 kHz");
+        assert_eq!(format_eng(120.0e6, "Hz"), "120 MHz");
+        assert_eq!(format_eng(0.0, "V"), "0 V");
+        assert_eq!(format_eng(-20.0, "dB"), "-20 dB");
+    }
+
+    #[test]
+    fn nice_ticks_and_grid_produce_engineering_axis_labels() {
+        let set = ResultSet::new(
+            RunManifest {
+                run_id: "tran-1".to_string(),
+                project_id: "proj".to_string(),
+                project_revision: 1,
+                analysis: "tran".to_string(),
+                input_hash: "h".to_string(),
+                solver: "icstudio-spice".to_string(),
+                solver_version: "0.1".to_string(),
+            },
+            [Signal {
+                name: "v(out)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 5e-9, 10e-9],
+                values: vec![0.0, 0.9, 1.8],
+            }],
+        )
+        .expect("result set");
+        let view = WaveformView::new(set);
+        let grid = view.grid(800.0, 400.0, 5);
+        assert_eq!(grid.x_unit, "s");
+        assert_eq!(grid.y_unit, "V");
+        let x_majors: Vec<&GridLine> = grid.x_lines.iter().filter(|g| g.major).collect();
+        let y_majors: Vec<&GridLine> = grid.y_lines.iter().filter(|g| g.major).collect();
+        assert!(x_majors.len() >= 3);
+        assert!(x_majors.iter().any(|g| g.label.contains("ns")));
+        assert!(y_majors.len() >= 3);
+        assert!(y_majors.iter().any(|g| g.label.ends_with("V")));
+
+        // Verify AC analysis reports Hz/kHz/MHz ticks and LogDb switches Y unit to dB.
+        let mut ac_view = WaveformView::new(
+            ResultSet::new(
+                RunManifest {
+                    run_id: "ac-1".to_string(),
+                    project_id: "proj".to_string(),
+                    project_revision: 1,
+                    analysis: "ac".to_string(),
+                    input_hash: "h".to_string(),
+                    solver: "icstudio-spice".to_string(),
+                    solver_version: "0.1".to_string(),
+                },
+                [Signal {
+                    name: "v(out)".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![1e3, 1e6, 10e6],
+                    values: vec![1.0, 0.707, 0.1],
+                }],
+            )
+            .expect("ac set"),
+        );
+        ac_view.set_scale_mode(ScaleMode::LogDb);
+        let ac_grid = ac_view.grid(800.0, 400.0, 5);
+        assert_eq!(ac_grid.x_unit, "Hz");
+        assert_eq!(ac_grid.y_unit, "dB");
+        assert!(ac_grid.x_lines.iter().any(|g| g.label.contains("MHz")));
+        assert!(ac_grid.y_lines.iter().any(|g| g.label.ends_with("dB")));
+    }
+
+    #[test]
+    fn trace_palettes_meet_wcag_aa_contrast_for_light_and_dark() {
+        for i in 0..8 {
+            let light_c = contrast_ratio(trace_color(i, false), 0xFFFFFF);
+            assert!(
+                light_c >= 4.5,
+                "light trace {i} contrast {light_c} < 4.5 on #FFFFFF"
+            );
+            let dark_c = contrast_ratio(trace_color(i, true), 0x11161F);
+            assert!(
+                dark_c >= 4.5,
+                "dark trace {i} contrast {dark_c} < 4.5 on #11161F"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_summary_computes_dx_dy_and_inverse_dx() {
+        let results = ResultSet::new(
+            RunManifest {
+                run_id: "tran-cur".to_string(),
+                project_id: "proj".to_string(),
+                project_revision: 1,
+                analysis: "tran".to_string(),
+                input_hash: "h".to_string(),
+                solver: "icstudio-spice".to_string(),
+                solver_version: "0.1".to_string(),
+            },
+            [Signal {
+                name: "v(out)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 2.5e-9, 5.0e-9],
+                values: vec![0.0, 0.9, 1.8],
+            }],
+        )
+        .expect("results");
+        let mut view = WaveformView::new(results);
+        if view.cursors().shared() {
+            view.toggle_cursor_shared();
+        }
+        view.set_cursor_x(CursorId::A, 0.0);
+        view.set_cursor_x(CursorId::B, 2.5e-9);
+        let summary = view.cursor_summary();
+        assert_eq!(summary.dx_text, "2.5 ns");
+        assert_eq!(summary.inv_dx_text, "400 MHz");
+        assert_eq!(summary.signals.len(), 1);
+        assert_eq!(summary.signals[0].dy_text, "900 mV");
+        // Verify when cursors are linked/shared, inv_dx is None and formatted as "--".
+        view.toggle_cursor_shared();
+        let shared_summary = view.cursor_summary();
+        assert_eq!(shared_summary.inv_dx, None);
+        assert_eq!(shared_summary.inv_dx_text, "--");
     }
 }
