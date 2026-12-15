@@ -134,6 +134,13 @@ fn main() -> ExitCode {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            let component_mode = match workbench.theme_mode() {
+                icstudio_ui::design_system::ThemeMode::Dark => gpui_kit::component::ThemeMode::Dark,
+                icstudio_ui::design_system::ThemeMode::Light => {
+                    gpui_kit::component::ThemeMode::Light
+                }
+            };
+            gpui_kit::component::Theme::change(component_mode, None, cx);
             gpui_kit::open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {

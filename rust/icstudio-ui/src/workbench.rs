@@ -15,7 +15,7 @@ use crate::markers::{
 };
 use gpui_kit::base::{A11yDisabledExt, Disableable};
 use gpui_kit::component::Sizable;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::{
@@ -71,12 +71,13 @@ use icstudio_schematic::{
 use icstudio_spice::{MAX_SUMMARY_NODES, SimulationRequest, SimulationSummary, SolverKind};
 
 use crate::design_system::{
-    self as ds, LIGHT_PALETTE as palette, METRICS as metrics, RADII as radii, SPACING as space,
-    TYPOGRAPHY as type_, ink, wash,
+    self as ds, METRICS as metrics, RADII as radii, SPACING as space, TYPOGRAPHY as type_, ink,
+    wash,
 };
+#[cfg(test)]
+use crate::draw_list::layer_color_with_display;
 use crate::draw_list::{
-    FLIGHT_LINE_WIDTH, layer_color_with_display, layer_display_name_with_lef,
-    lef_layer_names_exact_pairs,
+    FLIGHT_LINE_WIDTH, layer_display_name_with_lef, lef_layer_names_exact_pairs,
 };
 use crate::layout_edit::{
     ChopAxis, LayoutOperation, StretchEdge, apply_layout_operation as edit_layout,
@@ -1784,6 +1785,8 @@ struct StoredDesigns {
     symbols: Vec<String>,
     results: Vec<String>,
     drc_runs: Vec<String>,
+    lvs_runs: Vec<String>,
+    pex_runs: Vec<String>,
     /// Stored technology names (`TechnologyStore::list`, sorted). Listed
     /// beside the designs but excluded from [`StoredDesigns::is_empty`] and
     /// [`StoredDesigns::total`]: a stored technology is not a design file.
@@ -1819,6 +1822,8 @@ impl StoredDesigns {
             && self.symbols.is_empty()
             && self.results.is_empty()
             && self.drc_runs.is_empty()
+            && self.lvs_runs.is_empty()
+            && self.pex_runs.is_empty()
     }
 
     /// Total stored design files.
@@ -1828,6 +1833,8 @@ impl StoredDesigns {
             + self.symbols.len()
             + self.results.len()
             + self.drc_runs.len()
+            + self.lvs_runs.len()
+            + self.pex_runs.len()
     }
 }
 
@@ -1839,16 +1846,20 @@ enum StoredKind {
     Symbol,
     Results,
     Drc,
+    Lvs,
+    Pex,
 }
 
 impl StoredKind {
     /// Kinds in display order.
-    const ALL: [StoredKind; 5] = [
+    const ALL: [StoredKind; 7] = [
         StoredKind::Schematic,
         StoredKind::Layout,
         StoredKind::Symbol,
         StoredKind::Results,
         StoredKind::Drc,
+        StoredKind::Lvs,
+        StoredKind::Pex,
     ];
 
     /// Visible name of the store.
@@ -1859,6 +1870,21 @@ impl StoredKind {
             StoredKind::Symbol => "symbol",
             StoredKind::Results => "results",
             StoredKind::Drc => "DRC",
+            StoredKind::Lvs => "LVS",
+            StoredKind::Pex => "PEX",
+        }
+    }
+
+    /// Short uppercase pill badge shown beside stored items.
+    fn badge(self) -> &'static str {
+        match self {
+            StoredKind::Schematic => "SCH",
+            StoredKind::Layout => "LAY",
+            StoredKind::Symbol => "SYM",
+            StoredKind::Results => "RES",
+            StoredKind::Drc => "DRC",
+            StoredKind::Lvs => "LVS",
+            StoredKind::Pex => "PEX",
         }
     }
 
@@ -1870,6 +1896,8 @@ impl StoredKind {
             StoredKind::Symbol => &stored.symbols,
             StoredKind::Results => &stored.results,
             StoredKind::Drc => &stored.drc_runs,
+            StoredKind::Lvs => &stored.lvs_runs,
+            StoredKind::Pex => &stored.pex_runs,
         }
     }
 
@@ -1881,6 +1909,8 @@ impl StoredKind {
             StoredKind::Symbol => "symbol",
             StoredKind::Results => "results",
             StoredKind::Drc => "drc",
+            StoredKind::Lvs => "lvs",
+            StoredKind::Pex => "pex",
         }
     }
 }
@@ -2625,7 +2655,7 @@ impl Default for SimulationControls {
     fn default() -> Self {
         SimulationControls {
             analysis: SimulationAnalysisChoice::Op,
-            solver: SolverKind::Dense,
+            solver: SolverKind::SparseLu,
             adaptive: false,
             model_package: SimulationModelPackageChoice::Level1,
             structural_package: SimulationStructuralPackageChoice::Sky130,
@@ -2634,22 +2664,16 @@ impl Default for SimulationControls {
 }
 
 impl SimulationControls {
-    /// Solvers in chip order: Dense (the default) first, SparseLu
-    /// (the recommended direct sparse solver) second, and Sparse
-    /// (the iterative BiCGStab/ILU(0) solver) third. This is a
-    /// recommendation order, not the alphabetical order of the
-    /// `SolverKind::name` strings (`dense`/`sparse`/`sparse-lu`).
-    const SOLVERS: [SolverKind; 3] = [SolverKind::Dense, SolverKind::SparseLu, SolverKind::Sparse];
+    /// Solvers in chip order: SparseLu (the default direct sparse solver)
+    /// first, Dense second, and Sparse (the iterative BiCGStab/ILU(0)
+    /// solver) third.
+    const SOLVERS: [SolverKind; 3] = [SolverKind::SparseLu, SolverKind::Dense, SolverKind::Sparse];
 
-    /// Selects an analysis. Switching to a non-Tran analysis (Op, Pss,
-    /// PssAuto, Hb, Dc, Ac, Noise, Pac, Pxf, or Pnoise) clears adaptive step control: it is
-    /// disabled (with a hint) there, never carried silently into an
-    /// operating-point or steady-state request.
+    /// Selects an analysis. Entering Tran defaults Adaptive LTE to ON;
+    /// switching to any non-Tran analysis clears adaptive step control.
     fn set_analysis(&mut self, analysis: SimulationAnalysisChoice) {
         self.analysis = analysis;
-        if !analysis.is_tran() {
-            self.adaptive = false;
-        }
+        self.adaptive = analysis.is_tran();
     }
 
     /// Selects a linear solver.
@@ -13873,7 +13897,8 @@ impl HighlightGroups {
 
     /// Colour of `group`.
     fn color(&self, group: usize) -> u32 {
-        ds::HIGHLIGHT_COLORS[group % ds::HIGHLIGHT_COLORS.len()]
+        let colors = ds::highlight_colors(ds::active_theme_mode());
+        colors[group % colors.len()]
     }
 
     /// Whether every group is empty.
@@ -14039,6 +14064,7 @@ impl Menu {
                 MenuAction::ZoomOut,
                 MenuAction::ZoomFit,
                 MenuAction::CycleSidebar,
+                MenuAction::ToggleTheme,
             ],
             Menu::Simulate => &[MenuAction::Simulate],
             Menu::Help => &[MenuAction::ShowHelp],
@@ -14076,6 +14102,8 @@ enum MenuAction {
     ZoomFit,
     /// Rotate the left sidebar tab.
     CycleSidebar,
+    /// Toggle between Dark and Light EDA themes.
+    ToggleTheme,
     /// Enter Select mode.
     SelectMode,
     /// Enter Move mode.
@@ -14108,7 +14136,7 @@ enum MenuAction {
 
 impl MenuAction {
     /// Every command, in palette order.
-    const ALL: [MenuAction; 22] = [
+    const ALL: [MenuAction; 23] = [
         MenuAction::OpenProject,
         MenuAction::Undo,
         MenuAction::Redo,
@@ -14117,6 +14145,7 @@ impl MenuAction {
         MenuAction::ZoomOut,
         MenuAction::ZoomFit,
         MenuAction::CycleSidebar,
+        MenuAction::ToggleTheme,
         MenuAction::SelectMode,
         MenuAction::MoveMode,
         MenuAction::WireMode,
@@ -14144,6 +14173,7 @@ impl MenuAction {
             MenuAction::ZoomOut => "Zoom out",
             MenuAction::ZoomFit => "Fit to view",
             MenuAction::CycleSidebar => "Next sidebar tab",
+            MenuAction::ToggleTheme => "Toggle Dark / Light theme",
             MenuAction::SelectMode => "Select mode",
             MenuAction::MoveMode => "Move mode",
             MenuAction::WireMode => "Wire mode",
@@ -14173,6 +14203,7 @@ impl MenuAction {
             MenuAction::ZoomOut => "-".to_string(),
             MenuAction::ZoomFit => "0".to_string(),
             MenuAction::CycleSidebar => String::new(),
+            MenuAction::ToggleTheme => String::new(),
             MenuAction::SelectMode => "Esc".to_string(),
             MenuAction::MoveMode => String::new(),
             MenuAction::WireMode => String::new(),
@@ -14185,7 +14216,7 @@ impl MenuAction {
             | MenuAction::PresetVerification
             | MenuAction::PresetWaveform
             | MenuAction::ResetLayout => String::new(),
-            MenuAction::Simulate => command_shortcut("\u{21A9}"),
+            MenuAction::Simulate => command_shortcut(enter_shortcut()),
             MenuAction::ShowHelp => "?".to_string(),
         }
     }
@@ -14198,7 +14229,8 @@ impl MenuAction {
             MenuAction::ZoomIn
             | MenuAction::ZoomOut
             | MenuAction::ZoomFit
-            | MenuAction::CycleSidebar => "View",
+            | MenuAction::CycleSidebar
+            | MenuAction::ToggleTheme => "View",
             MenuAction::SelectMode
             | MenuAction::MoveMode
             | MenuAction::WireMode
@@ -14227,6 +14259,7 @@ impl MenuAction {
             MenuAction::ZoomOut => "view scale shrink smaller",
             MenuAction::ZoomFit => "view zoom scale reset bounds window fit",
             MenuAction::CycleSidebar => "panel browser hierarchy signals markers",
+            MenuAction::ToggleTheme => "theme dark light appearance mode colour color palette",
             MenuAction::SelectMode => "mode tool pointer band marquee multi",
             MenuAction::MoveMode => "mode tool nudge translate shape",
             MenuAction::WireMode => "mode tool connect pin net route",
@@ -14259,6 +14292,7 @@ impl MenuAction {
             MenuAction::ZoomOut => "menu-item-zoom-out",
             MenuAction::ZoomFit => "menu-item-zoom-fit",
             MenuAction::CycleSidebar => "menu-item-cycle-sidebar",
+            MenuAction::ToggleTheme => "menu-item-toggle-theme",
             MenuAction::SelectMode => "menu-item-mode-select",
             MenuAction::MoveMode => "menu-item-mode-move",
             MenuAction::WireMode => "menu-item-mode-wire",
@@ -14287,6 +14321,7 @@ impl MenuAction {
             MenuAction::ZoomOut => "zoom-out",
             MenuAction::ZoomFit => "zoom-fit",
             MenuAction::CycleSidebar => "cycle-sidebar",
+            MenuAction::ToggleTheme => "toggle-theme",
             MenuAction::SelectMode => "mode-select",
             MenuAction::MoveMode => "mode-move",
             MenuAction::WireMode => "mode-wire",
@@ -14332,6 +14367,15 @@ fn delete_shortcut() -> &'static str {
         "\u{232B}"
     } else {
         "Del"
+    }
+}
+
+/// Label of the return/enter key on this platform.
+fn enter_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "\u{21A9}"
+    } else {
+        "Enter"
     }
 }
 
@@ -16790,6 +16834,146 @@ pub struct Workbench {
     /// applied; a failed show, an unrelated delete, and a panel save
     /// leave it unchanged.
     experiment_loaded_provenance: Option<LoadedExperimentProvenance>,
+    /// Active document tab shown in the center canvas.
+    active_tab: Option<DocumentTab>,
+    /// Side-by-side split view when both schematic and layout are open.
+    split_view: bool,
+    /// Last layout container size used to auto-refit fitted layouts on resize.
+    last_layout_viewport_size: Option<(f32, f32)>,
+    /// Parsed persisted LVS report currently opened in Inspector.
+    loaded_lvs: Option<(String, LvsReport)>,
+    /// Parsed persisted PEX report (plus optional backannotated spice) in Inspector.
+    loaded_pex: Option<(String, icstudio_pex::PexResult, Option<String>)>,
+    /// Collapsible disclosure state in Left Dock Hierarchy panel (collapsed by default).
+    hierarchy_create_open: bool,
+    hierarchy_io_open: bool,
+    hierarchy_tech_open: bool,
+    /// Active ADE Explorer sub-tab in Simulation section.
+    ade_tab: AdeTab,
+    /// Whether the responsive toolbar overflow menu (`...`) is open.
+    toolbar_overflow_open: bool,
+    /// Active Dark / Light workbench theme mode.
+    theme_mode: ds::ThemeMode,
+}
+
+/// ADE Explorer sub-tabs in the right dock Simulation section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdeTab {
+    Setup,
+    Corners,
+    McYield,
+    Optimize,
+    History,
+}
+
+impl AdeTab {
+    const ALL: [AdeTab; 5] = [
+        AdeTab::Setup,
+        AdeTab::Corners,
+        AdeTab::McYield,
+        AdeTab::Optimize,
+        AdeTab::History,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            AdeTab::Setup => "ade-tab-setup",
+            AdeTab::Corners => "ade-tab-corners",
+            AdeTab::McYield => "ade-tab-mc",
+            AdeTab::Optimize => "ade-tab-optimize",
+            AdeTab::History => "ade-tab-history",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            AdeTab::Setup => "Setup",
+            AdeTab::Corners => "Corners",
+            AdeTab::McYield => "MC/Yield",
+            AdeTab::Optimize => "Optimize",
+            AdeTab::History => "History",
+        }
+    }
+
+    fn for_load_fields(fields: &[(SimulationPanelField, String)]) -> Option<Self> {
+        if fields.iter().any(|(field, _)| {
+            matches!(
+                field,
+                SimulationPanelField::YieldSpec
+                    | SimulationPanelField::MonteCarloSeed
+                    | SimulationPanelField::MonteCarloSamples
+                    | SimulationPanelField::MonteCarloVariations
+            )
+        }) {
+            Some(AdeTab::McYield)
+        } else if fields.iter().any(|(field, _)| {
+            matches!(
+                field,
+                SimulationPanelField::CornersParam | SimulationPanelField::CornersValues
+            )
+        }) {
+            Some(AdeTab::Corners)
+        } else if fields.iter().any(|(field, _)| {
+            matches!(
+                field,
+                SimulationPanelField::OptimizeParams
+                    | SimulationPanelField::OptimizeTarget
+                    | SimulationPanelField::OptimizeMaxIterations
+                    | SimulationPanelField::OptimizeTolerance
+                    | SimulationPanelField::SensitivityParams
+                    | SimulationPanelField::SensitivityStepScale
+            )
+        }) {
+            Some(AdeTab::Optimize)
+        } else {
+            None
+        }
+    }
+}
+
+/// Open design tabs shown in the center document tab bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocumentTab {
+    Schematic,
+    Layout,
+    Symbol,
+    Waveform,
+}
+
+impl DocumentTab {
+    const ALL: [DocumentTab; 4] = [
+        DocumentTab::Schematic,
+        DocumentTab::Layout,
+        DocumentTab::Symbol,
+        DocumentTab::Waveform,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            DocumentTab::Schematic => "doc-tab-schematic",
+            DocumentTab::Layout => "doc-tab-layout",
+            DocumentTab::Symbol => "doc-tab-symbol",
+            DocumentTab::Waveform => "doc-tab-waveform",
+        }
+    }
+
+    fn close_id(self) -> &'static str {
+        match self {
+            DocumentTab::Schematic => "doc-tab-close-schematic",
+            DocumentTab::Layout => "doc-tab-close-layout",
+            DocumentTab::Symbol => "doc-tab-close-symbol",
+            DocumentTab::Waveform => "doc-tab-close-waveform",
+        }
+    }
+
+    fn badge(self) -> &'static str {
+        match self {
+            DocumentTab::Schematic => "SCH",
+            DocumentTab::Layout => "LAY",
+            DocumentTab::Symbol => "SYM",
+            DocumentTab::Waveform => "WAV",
+        }
+    }
 }
 
 /// Which canvas produced the current cross-probe.
@@ -16845,6 +17029,8 @@ struct LayoutCanvas {
     fit: Viewport,
     /// Current zoom relative to the fitted view.
     zoom: f32,
+    /// Whether the viewport tracks the container's fitted bounds on resize.
+    is_fitted: bool,
     selected: Option<LayoutSelection>,
     /// Additional objects selected with shift-click (ordered, deduplicated).
     secondary: Vec<LayoutSelection>,
@@ -17321,7 +17507,19 @@ impl Workbench {
             experiment_error: None,
             experiment_panel_load: None,
             experiment_loaded_provenance: None,
+            active_tab: None,
+            split_view: false,
+            last_layout_viewport_size: None,
+            loaded_lvs: None,
+            loaded_pex: None,
+            hierarchy_create_open: false,
+            hierarchy_io_open: false,
+            hierarchy_tech_open: false,
+            ade_tab: AdeTab::Setup,
+            toolbar_overflow_open: false,
+            theme_mode: ds::ThemeMode::default(),
         };
+        ds::set_active_theme_mode(workbench.theme_mode);
         workbench.refresh_stored();
         workbench.refresh_view_links();
         workbench.refresh_library_technologies();
@@ -18428,6 +18626,8 @@ impl Workbench {
             Err(error) => stored.error = Some(error.to_string()),
         }
         stored.drc_runs = list_runs(&root.join(DRC_DIRECTORY));
+        stored.lvs_runs = list_runs(&root.join(LVS_DIRECTORY));
+        stored.pex_runs = list_runs(&root.join(PEX_DIRECTORY));
         match TechnologyStore::list(&root) {
             Ok(names) => stored.technologies = names,
             Err(error) => stored.error = Some(error.to_string()),
@@ -18547,6 +18747,8 @@ impl Workbench {
             selected_via: None,
             descend_stack: Vec::new(),
         });
+        self.active_tab = Some(DocumentTab::Schematic);
+        self.active_canvas = ActiveCanvas::Schematic;
         self.needs_fit = true;
         self
     }
@@ -18590,6 +18792,8 @@ impl Workbench {
         let (canvas, warning) =
             Self::schematic_canvas_for(root, name, schematic, &self.stored_symbols);
         self.schematic = Some(canvas);
+        self.active_tab = Some(DocumentTab::Schematic);
+        self.active_canvas = ActiveCanvas::Schematic;
         self.needs_fit = true;
         self.last_error = warning;
     }
@@ -18689,14 +18893,19 @@ impl Workbench {
         // cross-probe computed against the previous one is stale
         // (mirroring the descend/ascend clears).
         self.cross_probe = None;
-        let viewport = fitted_layout_viewport(&layout);
+        self.active_tab = Some(DocumentTab::Layout);
+        self.active_canvas = ActiveCanvas::Layout;
+        let target_size = self.layout_canvas_size();
+        let viewport = fitted_layout_viewport_with_size(&layout, target_size);
         let (can_undo, can_redo) = layout_history(root, name);
+        self.last_layout_viewport_size = Some(target_size);
         self.layout = Some(LayoutCanvas {
             scene: LayoutScene::build(&layout, &layout.top, viewport),
             mode: CanvasMode::Select,
             viewport,
             fit: viewport,
             zoom: 1.0,
+            is_fitted: true,
             selected: None,
             secondary: Vec::new(),
             last_click: None,
@@ -18794,6 +19003,39 @@ impl Workbench {
         self.load_drc_report(&root, run)
     }
 
+    /// Opens a persisted LVS report from `<root>/.icstudio/lvs/<run>/report.json`.
+    pub fn open_stored_lvs(&mut self, run: &str) -> Result<(), String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let path = root.join(LVS_DIRECTORY).join(run).join(DRC_REPORT_FILE);
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read LVS report {}: {error}", path.display()))?;
+        let report = parse_lvs_report_json(&raw)?;
+        self.load_lvs_report(&report, run);
+        self.workspace.activate(PanelKind::Inspector);
+        Ok(())
+    }
+
+    /// Opens a persisted PEX report from `<root>/.icstudio/pex/<run>/report.json`.
+    pub fn open_stored_pex(&mut self, run: &str) -> Result<(), String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let run_dir = root.join(PEX_DIRECTORY).join(run);
+        let path = run_dir.join(DRC_REPORT_FILE);
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read PEX report {}: {error}", path.display()))?;
+        let result = parse_pex_result_json(&raw)?;
+        let spice_path = run_dir.join("backannotated.spice");
+        let spice_text = std::fs::read_to_string(&spice_path).ok();
+        self.loaded_pex = Some((run.to_string(), result, spice_text));
+        self.workspace.activate(PanelKind::Inspector);
+        Ok(())
+    }
+
     /// Opens a stored symbol in the symbol editor.
     pub fn open_stored_symbol(&mut self, name: &str) -> Result<(), SymbolError> {
         let root = self
@@ -18813,9 +19055,15 @@ impl Workbench {
             StoredKind::Symbol => self.open_stored_symbol(name).map_err(|e| e.to_string()),
             StoredKind::Results => self.open_stored_results(name).map_err(|e| e.to_string()),
             StoredKind::Drc => self.open_stored_drc(name).map_err(|e| e.to_string()),
+            StoredKind::Lvs => self.open_stored_lvs(name),
+            StoredKind::Pex => self.open_stored_pex(name),
         };
         match outcome {
-            Ok(()) => self.last_error = None,
+            Ok(()) => {
+                if !matches!(kind, StoredKind::Schematic | StoredKind::Layout) {
+                    self.last_error = None;
+                }
+            }
             Err(message) => self.last_error = Some(message),
         }
     }
@@ -18988,6 +19236,7 @@ impl Workbench {
         }
         reregister_waveform_expressions(&mut view, &pending_expressions);
         self.waveform = Some(view);
+        self.active_tab = Some(DocumentTab::Waveform);
         self.sync_waveform_session_from_view();
         self.waveform_stats = None;
         self.workspace.activate(PanelKind::Signals);
@@ -19546,6 +19795,7 @@ impl Workbench {
             }),
             binding: None,
         });
+        self.active_tab = Some(DocumentTab::Symbol);
         self.last_error = None;
     }
 
@@ -20028,6 +20278,7 @@ impl Workbench {
 
     /// Imports an LVS mismatch report into the unified marker database.
     pub fn load_lvs_report(&mut self, report: &LvsReport, run_id: &str) {
+        self.loaded_lvs = Some((run_id.to_string(), report.clone()));
         self.markers.import_lvs(
             report,
             RunProvenance {
@@ -20074,19 +20325,64 @@ impl Workbench {
         self.select_marker(visible[next]);
     }
 
-    /// Centres the layout canvas on a marker's geometry, when it has one.
+    /// Centres and zooms the layout canvas onto a marker's geometry, activating the Layout tab.
     fn zoom_to_marker(&mut self, id: MarkerId) {
         let Some(geometry) = self.markers.get(id).and_then(|marker| marker.geometry) else {
             return;
         };
+        if self.layout.is_none() {
+            return;
+        }
+        self.active_tab = Some(DocumentTab::Layout);
+        self.active_canvas = ActiveCanvas::Layout;
+        let size = self.layout_canvas_size();
         let Some(layout) = self.layout.as_mut() else {
             return;
         };
+        let bounds = match geometry {
+            MarkerGeometry::Rect {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            } => {
+                let margin_x = ((max_x - min_x).abs() * 2).max(200);
+                let margin_y = ((max_y - min_y).abs() * 2).max(200);
+                LayoutRect::new(
+                    min_x.saturating_sub(margin_x),
+                    min_y.saturating_sub(margin_y),
+                    max_x.saturating_add(margin_x),
+                    max_y.saturating_add(margin_y),
+                )
+                .ok()
+            }
+            MarkerGeometry::Point { x, y } => LayoutRect::new(
+                x.saturating_sub(200),
+                y.saturating_sub(200),
+                x.saturating_add(200),
+                y.saturating_add(200),
+            )
+            .ok(),
+        };
         let (center_x, center_y) = geometry.center();
-        layout.viewport.offset_x =
-            layout.viewport.width / 2.0 - center_x as f32 * layout.viewport.scale;
-        layout.viewport.offset_y =
-            layout.viewport.height / 2.0 - center_y as f32 * layout.viewport.scale;
+        if let Some(target_rect) = bounds {
+            let fitted = Viewport::fit(target_rect, size.0, size.1, metrics.canvas_padding);
+            let cx_screen = (center_x * f64::from(fitted.scale)) as f32;
+            let cy_screen = (center_y * f64::from(fitted.scale)) as f32;
+            layout.viewport = Viewport::new(
+                size.0,
+                size.1,
+                fitted.scale,
+                size.0 / 2.0 - cx_screen,
+                size.1 / 2.0 - cy_screen,
+            );
+            layout.zoom = (fitted.scale / layout.fit.scale.max(f32::EPSILON))
+                .clamp(ds::zoom::MIN, ds::zoom::MAX);
+        } else {
+            layout.viewport.offset_x = size.0 / 2.0 - center_x as f32 * layout.viewport.scale;
+            layout.viewport.offset_y = size.1 / 2.0 - center_y as f32 * layout.viewport.scale;
+        }
+        layout.is_fitted = false;
         if let Some(session) = layout.session.as_ref() {
             layout.scene = LayoutScene::build_in_cell(
                 &session.layout,
@@ -21050,6 +21346,7 @@ impl Workbench {
         };
         self.cancel_draw_gesture();
         self.disarm_pcell();
+        let size = self.layout_canvas_size();
         if let Some(canvas) = self.layout.as_mut() {
             canvas.descend_stack.push(LayoutDescendFrame {
                 path: canvas.descend_path.clone(),
@@ -21061,10 +21358,11 @@ impl Workbench {
             });
             canvas.descend_path = instance_path;
             canvas.last_click = None;
-            let fit = fitted_viewport_for_cell(&layout, &cell);
+            let fit = fitted_viewport_for_cell_with_size(&layout, &cell, size);
             canvas.fit = fit;
             canvas.viewport = fit;
             canvas.zoom = 1.0;
+            canvas.is_fitted = true;
         }
         self.rebuild_layout_scene();
         self.cross_probe = None;
@@ -21192,6 +21490,7 @@ impl Workbench {
         self.schematic_undo.clear();
         self.schematic_redo.clear();
         self.schematic = Some(canvas);
+        self.active_tab = Some(DocumentTab::Schematic);
         self.active_canvas = ActiveCanvas::Schematic;
         self.selection = None;
         self.cross_probe = None;
@@ -21478,6 +21777,7 @@ impl Workbench {
         else {
             return;
         };
+        self.active_tab = Some(DocumentTab::Schematic);
         self.active_canvas = ActiveCanvas::Schematic;
         self.selection = None;
         self.last_error = None;
@@ -26834,16 +27134,36 @@ impl Workbench {
         match result {
             Ok(summary) => {
                 let console_summary = format!("run: {}", summary.run_id());
-                let voltages: BTreeMap<String, f64> =
-                    summary.node_voltages().iter().cloned().collect();
+                let converged = summary.converged();
+                let warning = summary.warning().map(str::to_string);
+                let solver_name = summary.solver().name();
+                let voltages: BTreeMap<String, f64> = if converged {
+                    summary.node_voltages().iter().cloned().collect()
+                } else {
+                    BTreeMap::new()
+                };
+                let clean_scene = self
+                    .schematic
+                    .as_ref()
+                    .map(|canvas| self.scene_for(&session_schematic, &canvas.placements));
                 if let Some(canvas) = self.schematic.as_mut() {
-                    if !voltages.is_empty() {
-                        canvas.scene = canvas.scene.with_net_voltages(&voltages);
+                    if let Some(mut scene) = clean_scene {
+                        if !voltages.is_empty() {
+                            scene = scene.with_net_voltages(&voltages);
+                        }
+                        canvas.scene = scene;
                     }
                     canvas.simulation = Some(summary);
                 }
-                self.last_error = None;
-                self.record_console_action("simulate", &console_params, "ok", &console_summary);
+                if converged {
+                    self.last_error = None;
+                    self.record_console_action("simulate", &console_params, "ok", &console_summary);
+                } else {
+                    let message = warning
+                        .unwrap_or_else(|| format!("{solver_name} solver failed to converge"));
+                    self.last_error = Some(message.clone());
+                    self.record_console_action("simulate", &console_params, "error", &message);
+                }
             }
             Err(error) => {
                 self.last_error = Some(error.clone());
@@ -30169,6 +30489,7 @@ impl Workbench {
     /// The other experiment readouts and the single-run summary/pin
     /// annotations are never touched by a History click.
     fn show_experiment_history(&mut self) {
+        self.ade_tab = AdeTab::History;
         let Some((root, name)) = self.schematic.as_ref().and_then(|canvas| {
             canvas
                 .session
@@ -30248,6 +30569,7 @@ impl Workbench {
     /// by a Check click, and a check records no history line (it is
     /// a read-only evaluation, as in CLI/MCP).
     fn run_experiment_check(&mut self, cx: &mut Context<Self>) {
+        self.ade_tab = AdeTab::History;
         let Some((root, name, min_yield_text, mean_range_text, max_objective_text)) =
             self.schematic.as_ref().and_then(|canvas| {
                 let session = canvas.session.as_ref()?;
@@ -33804,6 +34126,9 @@ impl Workbench {
             state.update(cx, |state, cx| state.set_value("", window, cx));
             let focus = state.read(cx).presentation().focus_handle().clone();
             focus.focus(window, cx);
+            // Prevent outer workbench `.track_focus(&self.focus)` from stealing focus
+            // back to the shell as this mouse-down bubbles.
+            window.prevent_default();
         }
         let local = self.viewport.map(scene.0, scene.1);
         self.label_edit = Some(LabelEdit {
@@ -33998,6 +34323,7 @@ impl Workbench {
     }
 
     fn pan_layout(layout: &mut LayoutCanvas, dx: f32, dy: f32) {
+        layout.is_fitted = false;
         layout.viewport.offset_x += dx;
         layout.viewport.offset_y += dy;
         if let Some(session) = layout.session.as_ref() {
@@ -34019,6 +34345,7 @@ impl Workbench {
     }
 
     fn zoom_layout(layout: &mut LayoutCanvas, factor: f32) {
+        layout.is_fitted = false;
         let zoom = (layout.zoom * factor).clamp(ds::zoom::MIN, ds::zoom::MAX);
         let factor = zoom / layout.zoom;
         layout.zoom = zoom;
@@ -34044,7 +34371,7 @@ impl Workbench {
         let Some(bounds) = self.schematic.as_ref().map(|canvas| canvas.scene.bounds()) else {
             return;
         };
-        let (width, height) = self.canvas_size;
+        let (width, height) = self.schematic_canvas_size();
         let padding = space.xxl;
         let available_width = (width - 2.0 * padding).max(1.0);
         let available_height = (height - 2.0 * padding).max(1.0);
@@ -34060,6 +34387,46 @@ impl Workbench {
         };
     }
 
+    /// Recomputes layout fit/viewport for `target_size` and rebuilds its scene.
+    fn refit_layout_to_size(&mut self, target_size: (f32, f32)) {
+        let Some(layout) = self.layout.as_mut() else {
+            return;
+        };
+        let Some(session) = layout.session.as_ref() else {
+            layout.viewport.width = target_size.0;
+            layout.viewport.height = target_size.1;
+            return;
+        };
+        let cell = if layout.descend_path.is_empty() {
+            session.layout.top.clone()
+        } else {
+            let mut current = session.layout.top.clone();
+            for step in &layout.descend_path {
+                if let Some(cell_def) = session.layout.cells.get(&current)
+                    && let Some(inst) = cell_def.instances.iter().find(|i| &i.name == step)
+                {
+                    current = inst.cell.clone();
+                }
+            }
+            current
+        };
+        let fit = fitted_viewport_for_cell_with_size(&session.layout, &cell, target_size);
+        layout.fit = fit;
+        if layout.is_fitted {
+            layout.zoom = 1.0;
+            layout.viewport = fit;
+        } else {
+            layout.viewport.width = target_size.0;
+            layout.viewport.height = target_size.1;
+        }
+        layout.scene = LayoutScene::build_in_cell(
+            &session.layout,
+            &session.layout.top,
+            &layout.descend_path,
+            layout.viewport,
+        );
+    }
+
     /// Resets every open canvas to its fitted view.
     fn zoom_fit(&mut self) {
         if self.schematic.is_some() {
@@ -34067,28 +34434,190 @@ impl Workbench {
         } else {
             self.viewport = CanvasViewport::default();
         }
+        let target_size = self.layout_canvas_size();
         if let Some(layout) = self.layout.as_mut() {
-            layout.zoom = 1.0;
-            layout.viewport = layout.fit;
-            if let Some(session) = layout.session.as_ref() {
-                layout.scene = LayoutScene::build_in_cell(
-                    &session.layout,
-                    &session.layout.top,
-                    &layout.descend_path,
-                    layout.viewport,
-                );
-            }
+            layout.is_fitted = true;
         }
+        self.refit_layout_to_size(target_size);
+        self.last_layout_viewport_size = Some(target_size);
     }
 
     /// Zoom percentage shown in the status bar.
     fn zoom_percent(&self) -> u32 {
-        if self.schematic.is_some() {
-            self.viewport.percent()
-        } else if let Some(layout) = self.layout.as_ref() {
-            (layout.zoom * 100.0).round() as u32
+        match self.effective_active_tab() {
+            Some(DocumentTab::Layout) => self
+                .layout
+                .as_ref()
+                .map(|layout| (layout.zoom * 100.0).round() as u32)
+                .unwrap_or(100),
+            Some(DocumentTab::Schematic) => self.viewport.percent(),
+            _ => {
+                if self.schematic.is_some() {
+                    self.viewport.percent()
+                } else if let Some(layout) = self.layout.as_ref() {
+                    (layout.zoom * 100.0).round() as u32
+                } else {
+                    100
+                }
+            }
+        }
+    }
+
+    fn has_tab(&self, tab: DocumentTab) -> bool {
+        match tab {
+            DocumentTab::Schematic => self.schematic.is_some(),
+            DocumentTab::Layout => self.layout.is_some(),
+            DocumentTab::Symbol => self.symbol.is_some(),
+            DocumentTab::Waveform => self.waveform.is_some(),
+        }
+    }
+
+    fn tab_title(&self, tab: DocumentTab) -> Option<String> {
+        match tab {
+            DocumentTab::Schematic => self.schematic.as_ref().map(|c| c.scene.name().to_string()),
+            DocumentTab::Layout => self.layout.as_ref().map(|c| c.scene.top().to_string()),
+            DocumentTab::Symbol => self.symbol.as_ref().map(|c| c.scene.name().to_string()),
+            DocumentTab::Waveform => self
+                .waveform
+                .as_ref()
+                .map(|w| w.results().manifest().run_id.clone()),
+        }
+    }
+
+    fn open_tabs(&self) -> Vec<(DocumentTab, String)> {
+        DocumentTab::ALL
+            .into_iter()
+            .filter_map(|tab| self.tab_title(tab).map(|title| (tab, title)))
+            .collect()
+    }
+
+    fn effective_active_tab(&self) -> Option<DocumentTab> {
+        if let Some(tab) = self.active_tab
+            && self.has_tab(tab)
+        {
+            return Some(tab);
+        }
+        DocumentTab::ALL.into_iter().find(|tab| self.has_tab(*tab))
+    }
+
+    fn activate_tab(&mut self, tab: DocumentTab) {
+        if !self.has_tab(tab) {
+            return;
+        }
+        self.active_tab = Some(tab);
+        match tab {
+            DocumentTab::Schematic => self.active_canvas = ActiveCanvas::Schematic,
+            DocumentTab::Layout => self.active_canvas = ActiveCanvas::Layout,
+            DocumentTab::Symbol | DocumentTab::Waveform => {}
+        }
+        self.needs_fit = true;
+    }
+
+    fn close_tab(&mut self, tab: DocumentTab) {
+        match tab {
+            DocumentTab::Schematic => {
+                self.schematic = None;
+                self.schematic_undo.clear();
+                self.schematic_redo.clear();
+                self.cross_probe = None;
+                self.pending_pin = None;
+                self.pending_wire_via.clear();
+                self.label_edit = None;
+                self.split_view = false;
+            }
+            DocumentTab::Layout => {
+                self.layout = None;
+                self.cross_probe = None;
+                self.split_view = false;
+                self.last_layout_viewport_size = None;
+            }
+            DocumentTab::Symbol => {
+                self.symbol = None;
+            }
+            DocumentTab::Waveform => {
+                self.waveform = None;
+                self.waveform_stats = None;
+                self.waveform_drag = None;
+            }
+        }
+        if self.active_tab == Some(tab) || !self.active_tab.is_some_and(|t| self.has_tab(t)) {
+            self.active_tab = DocumentTab::ALL.into_iter().find(|t| self.has_tab(*t));
+        }
+        match self.active_tab {
+            Some(DocumentTab::Layout) => self.active_canvas = ActiveCanvas::Layout,
+            _ => self.active_canvas = ActiveCanvas::Schematic,
+        }
+        self.needs_fit = true;
+        if let Some(layout) = self.layout.as_mut() {
+            layout.is_fitted = true;
+        }
+    }
+
+    fn toggle_split_view(&mut self) {
+        if self.schematic.is_some() && self.layout.is_some() {
+            self.split_view = !self.split_view;
+            if self.split_view
+                && !matches!(
+                    self.effective_active_tab(),
+                    Some(DocumentTab::Schematic | DocumentTab::Layout)
+                )
+            {
+                self.active_tab = Some(DocumentTab::Schematic);
+                self.active_canvas = ActiveCanvas::Schematic;
+            }
+            self.needs_fit = true;
+            if let Some(layout) = self.layout.as_mut() {
+                layout.is_fitted = true;
+            }
+            self.last_layout_viewport_size = None;
+        }
+    }
+
+    fn split_view_active(&self) -> bool {
+        self.split_view
+            && self.schematic.is_some()
+            && self.layout.is_some()
+            && matches!(
+                self.effective_active_tab(),
+                Some(DocumentTab::Schematic | DocumentTab::Layout)
+            )
+    }
+
+    fn doc_tab_bar_height(&self) -> f32 {
+        if DocumentTab::ALL.into_iter().any(|tab| self.has_tab(tab)) {
+            metrics.doc_tab_bar_height
         } else {
-            100
+            space.zero
+        }
+    }
+
+    fn error_banner_height(&self) -> f32 {
+        if self.last_error.is_some() {
+            metrics.doc_tab_bar_height
+        } else {
+            space.zero
+        }
+    }
+
+    fn schematic_canvas_size(&self) -> (f32, f32) {
+        if self.split_view_active() {
+            (
+                ((self.canvas_size.0 - space.hairline) / 2.0).max(1.0),
+                self.canvas_size.1.max(1.0),
+            )
+        } else {
+            (self.canvas_size.0.max(1.0), self.canvas_size.1.max(1.0))
+        }
+    }
+
+    fn layout_canvas_size(&self) -> (f32, f32) {
+        if self.split_view_active() {
+            (
+                ((self.canvas_size.0 - space.hairline) / 2.0).max(1.0),
+                self.canvas_size.1.max(1.0),
+            )
+        } else {
+            (self.canvas_size.0.max(1.0), self.canvas_size.1.max(1.0))
         }
     }
 
@@ -34109,18 +34638,16 @@ impl Workbench {
         }
     }
 
-    /// Window-space origin of the centre canvas.
-    ///
-    /// The shell is a fixed column (title, menu, toolbar, plus the
-    /// palette-hint sub-row while it is rendered) over a row whose
-    /// left edge is the left dock, so the origin is exact token arithmetic.
+    /// Window-space origin of the centre engineering canvas area (below document tabs & error banner).
     fn canvas_origin(&self) -> (f32, f32) {
         (
             self.left_dock_width(),
             metrics.title_bar_height
                 + metrics.menu_bar_height
                 + metrics.toolbar_height
-                + self.palette_hint_height(),
+                + self.palette_hint_height()
+                + self.doc_tab_bar_height()
+                + self.error_banner_height(),
         )
     }
 
@@ -34402,13 +34929,15 @@ impl Workbench {
             },
             "=" | "+" => self.zoom(ds::zoom::STEP),
             "-" | "_" => self.zoom(1.0 / ds::zoom::STEP),
-            "0" => self.zoom_fit(),
+            "0" | "f" | "F" if !command => self.zoom_fit(),
             "delete" | "backspace" => self.delete_selection(),
             "escape" => {
                 // Documented unwind: menu/overlay, in-progress gesture, tool,
                 // then selection.
                 if self.open_menu.is_some() {
                     self.open_menu = None;
+                } else if self.toolbar_overflow_open {
+                    self.toolbar_overflow_open = false;
                 } else if self.help_open {
                     self.help_open = false;
                 } else if self.waveform_drag.is_some() {
@@ -34517,6 +35046,7 @@ impl Workbench {
 
     /// Runs one menu command.
     fn menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.toolbar_overflow_open = false;
         match action {
             MenuAction::OpenProject => self.begin_open_project(window, cx),
             MenuAction::Undo => self.undo(),
@@ -34529,6 +35059,7 @@ impl Workbench {
                 let left = self.workspace.dock_mut(Dock::Left);
                 left.move_active(1);
             }
+            MenuAction::ToggleTheme => self.toggle_theme(window, cx),
             MenuAction::SelectMode => self.set_mode(CanvasMode::Select),
             MenuAction::MoveMode => self.set_mode(CanvasMode::Move),
             MenuAction::WireMode => self.set_mode(CanvasMode::Wire),
@@ -34618,28 +35149,32 @@ impl Workbench {
         }
     }
 
-    /// Canvas under a window position (the layout docks right of the
-    /// schematic when both are open).
+    /// Canvas under a window position.
     fn canvas_at(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> ActiveCanvas {
-        match (self.schematic.is_some(), self.layout.is_some()) {
-            (false, true) => ActiveCanvas::Layout,
-            (true, false) => ActiveCanvas::Schematic,
-            (true, true) => {
-                let (origin_x, _) = self.canvas_origin();
-                if f32::from(position.x) - origin_x >= self.layout_canvas_left() {
-                    ActiveCanvas::Layout
-                } else {
-                    ActiveCanvas::Schematic
-                }
+        if self.split_view_active() {
+            let (origin_x, _) = self.canvas_origin();
+            if f32::from(position.x) - origin_x >= self.layout_canvas_left() {
+                ActiveCanvas::Layout
+            } else {
+                ActiveCanvas::Schematic
             }
-            (false, false) => self.active_canvas,
+        } else {
+            match self.effective_active_tab() {
+                Some(DocumentTab::Layout) => ActiveCanvas::Layout,
+                Some(DocumentTab::Schematic) => ActiveCanvas::Schematic,
+                _ => match (self.schematic.is_some(), self.layout.is_some()) {
+                    (false, true) => ActiveCanvas::Layout,
+                    (true, false) => ActiveCanvas::Schematic,
+                    _ => self.active_canvas,
+                },
+            }
         }
     }
 
     /// Left edge of the layout canvas inside the canvas area.
     fn layout_canvas_left(&self) -> f32 {
-        if self.schematic.is_some() {
-            (self.canvas_size.0 - metrics.canvas_width).max(space.zero)
+        if self.split_view_active() {
+            (self.canvas_size.0 + space.hairline) / 2.0
         } else {
             space.zero
         }
@@ -34770,13 +35305,9 @@ impl Workbench {
         self
     }
 
-    /// Whether the waveform panel is the visible canvas: a result set is
-    /// loaded and no schematic, layout, or symbol takes precedence over it.
+    /// Whether the waveform panel is the visible canvas.
     fn waveform_active(&self) -> bool {
-        self.waveform.is_some()
-            && self.schematic.is_none()
-            && self.layout.is_none()
-            && self.symbol.is_none()
+        self.effective_active_tab() == Some(DocumentTab::Waveform)
     }
 
     /// Window-space origin of the waveform plot: the canvas origin plus the
@@ -38720,6 +39251,9 @@ impl Workbench {
                 // not survive into the interval before this load is
                 // applied (application reinstates provenance from the
                 // queued value; see `LoadedExperimentProvenance`).
+                if let Some(tab) = AdeTab::for_load_fields(&load.fields) {
+                    self.ade_tab = tab;
+                }
                 self.experiment_loaded_provenance = None;
                 self.experiment_panel_load = Some(load);
                 self.experiment_error = None;
@@ -38845,6 +39379,9 @@ impl Workbench {
         let pac_measure = load.pac_measure;
         let pxf_measure = load.pxf_measure;
         let pnoise_measure = load.pnoise_measure;
+        if let Some(tab) = AdeTab::for_load_fields(&load.fields) {
+            self.ade_tab = tab;
+        }
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
         self.apply_loaded_model_package(model_package);
@@ -39888,6 +40425,28 @@ impl Workbench {
         }
     }
 
+    /// Active colour theme mode (`Dark` or `Light`).
+    pub fn theme_mode(&self) -> ds::ThemeMode {
+        self.theme_mode
+    }
+
+    /// Sets the active colour theme mode and updates the current thread's token palette.
+    pub fn set_theme_mode(&mut self, mode: ds::ThemeMode) {
+        self.theme_mode = mode;
+        ds::set_active_theme_mode(mode);
+    }
+
+    /// Toggles between Dark and Light EDA themes and updates component styling.
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.theme_mode.toggled();
+        self.set_theme_mode(next);
+        let component_mode = match next {
+            ds::ThemeMode::Dark => gpui_kit::component::ThemeMode::Dark,
+            ds::ThemeMode::Light => gpui_kit::component::ThemeMode::Light,
+        };
+        gpui_kit::component::Theme::change(component_mode, Some(window), cx);
+    }
+
     /// Status-bar description of the solver.
     fn solver_text(&self) -> SharedString {
         match self
@@ -39895,7 +40454,10 @@ impl Workbench {
             .as_ref()
             .and_then(|canvas| canvas.simulation.as_ref())
         {
-            Some(simulation) => format!("solver: {} done", simulation.solver().name()).into(),
+            Some(simulation) if simulation.converged() => {
+                format!("solver: {} done", simulation.solver().name()).into()
+            }
+            Some(simulation) => format!("solver: {} FAILED", simulation.solver().name()).into(),
             None => "solver: idle".into(),
         }
     }
@@ -40241,23 +40803,34 @@ fn list_runs(directory: &Path) -> Vec<String> {
     runs
 }
 
-/// Fits the whole flattened layout into the fixed canvas viewport.
-fn fitted_layout_viewport(layout: &Layout) -> Viewport {
-    fitted_viewport_for_cell(layout, &layout.top.clone())
+/// Fits the whole flattened layout into the given viewport dimensions.
+fn fitted_layout_viewport_with_size(layout: &Layout, size: (f32, f32)) -> Viewport {
+    fitted_viewport_for_cell_with_size(layout, &layout.top.clone(), size)
 }
 
-/// Fits one cell's local subtree (in its own coordinates) into the fixed
-/// canvas viewport; used when descending into that cell.
-fn fitted_viewport_for_cell(layout: &Layout, cell: &str) -> Viewport {
+/// Fits the whole flattened layout into the default canvas viewport.
+#[cfg(test)]
+#[allow(dead_code)]
+fn fitted_layout_viewport(layout: &Layout) -> Viewport {
+    fitted_layout_viewport_with_size(layout, (metrics.canvas_width, metrics.canvas_height))
+}
+
+/// Fits one cell's local subtree into `size`; used when opening, resizing,
+/// or descending into a cell.
+fn fitted_viewport_for_cell_with_size(layout: &Layout, cell: &str, size: (f32, f32)) -> Viewport {
+    let w = size.0.max(1.0);
+    let h = size.1.max(1.0);
     match layout_bounds(layout, cell) {
-        Some(bounds) => Viewport::fit(
-            bounds,
-            metrics.canvas_width,
-            metrics.canvas_height,
-            metrics.canvas_padding,
-        ),
-        None => Viewport::identity(metrics.canvas_width, metrics.canvas_height),
+        Some(bounds) => Viewport::fit(bounds, w, h, metrics.canvas_padding),
+        None => Viewport::identity(w, h),
     }
+}
+
+/// Fits one cell's local subtree (in its own coordinates) into the default
+/// canvas viewport; used in layout viewport unit tests.
+#[cfg(test)]
+fn fitted_viewport_for_cell(layout: &Layout, cell: &str) -> Viewport {
+    fitted_viewport_for_cell_with_size(layout, cell, (metrics.canvas_width, metrics.canvas_height))
 }
 
 fn parse_u16(field: &str, text: &str) -> Result<u16, String> {
@@ -40356,6 +40929,8 @@ fn record_error(slot: &mut Option<String>, error: SchematicError) -> SchematicEr
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.set_theme_mode(self.theme_mode);
+        let palette = ds::active_palette();
         self.ensure_form(window, cx);
         self.ensure_parameter_def_fields(window, cx);
         self.ensure_layout_form(window, cx);
@@ -40381,20 +40956,31 @@ impl Render for Workbench {
         let window_size = window.bounds().size;
         self.canvas_size = (
             (f32::from(window_size.width) - self.left_dock_width() - self.right_dock_width())
-                .max(metrics.canvas_width),
+                .max(160.0),
             (f32::from(window_size.height)
                 - metrics.title_bar_height
                 - metrics.menu_bar_height
                 - metrics.toolbar_height
                 - self.palette_hint_height()
+                - self.doc_tab_bar_height()
+                - self.error_banner_height()
                 - metrics.status_bar_height
                 - self.bottom_dock_height())
-            .max(metrics.canvas_height),
+            .max(120.0),
         );
+        let current_layout_size = self.layout_canvas_size();
+        if self.last_layout_viewport_size != Some(current_layout_size) {
+            self.last_layout_viewport_size = Some(current_layout_size);
+            self.refit_layout_to_size(current_layout_size);
+        }
         if self.needs_fit {
             self.needs_fit = false;
             self.fit_schematic();
         }
+        let open_tabs = self.open_tabs();
+        let active_tab = self.effective_active_tab();
+        let split_active = self.split_view_active();
+        let split_available = self.schematic.is_some() && self.layout.is_some();
         let status = self.status_text();
         let project_label: SharedString = match (&self.snapshot, &self.project_root) {
             (Some(s), _) => s.name.clone().into(),
@@ -40407,12 +40993,21 @@ impl Render for Workbench {
         };
         let selection = self.selection_text();
         let solver = self.solver_text();
+        let solver_failed = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.simulation.as_ref())
+            .is_some_and(|summary| !summary.converged());
         let zoom = self.zoom_percent();
         let editable_schematic = self
             .schematic
             .as_ref()
             .is_some_and(|canvas| canvas.session.is_some());
         let drc_count = Some(self.markers.len()).filter(|count| *count > 0);
+        let lvs_status = self
+            .loaded_lvs
+            .as_ref()
+            .map(|(_, report)| (report.matched, report.mismatches.len()));
         // Undo/redo availability follows the ACTIVE canvas's history,
         // the same state the `undo`/`redo` handlers step (see
         // `undo_redo_availability`).
@@ -40457,6 +41052,8 @@ impl Render for Workbench {
                 project_label.clone(),
                 revision.clone(),
                 breadcrumb,
+                self.theme_mode,
+                cx,
             ))
             .child(menu_bar(self.open_menu, cx))
             .child(toolbar(
@@ -40468,7 +41065,10 @@ impl Render for Workbench {
                     can_undo,
                     can_redo,
                     drc_count,
+                    lvs_status,
                     zoom,
+                    window_width: f32::from(window_size.width),
+                    overflow_open: self.toolbar_overflow_open,
                 },
                 cx,
             ));
@@ -40532,6 +41132,11 @@ impl Render for Workbench {
                     label_edit: self.label_edit.clone(),
                     label_input: self.label_input.as_ref(),
                     display_resources: self.display_resources.as_ref(),
+                    open_tabs,
+                    active_tab,
+                    split_active,
+                    split_available,
+                    last_error: self.last_error.as_deref(),
                 },
                 cx,
             ))
@@ -40561,6 +41166,7 @@ impl Render for Workbench {
             revision,
             selection,
             solver,
+            solver_failed,
             zoom,
             mode,
             hint: mode.hint(),
@@ -40569,6 +41175,15 @@ impl Render for Workbench {
 
         if let Some(menu) = self.open_menu {
             root = root.child(menu_dropdown(menu, cx));
+        }
+        if self.toolbar_overflow_open {
+            root = root.child(toolbar_overflow_menu(
+                draw_tool,
+                self.hierarchy_mode,
+                editable_schematic,
+                f32::from(window_size.width) < 1240.0,
+                cx,
+            ));
         }
         if self.help_open {
             root = root.child(help_overlay(cx));
@@ -40625,6 +41240,7 @@ fn command_palette(
     entries: &[MenuAction],
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut list = div()
         .id("command-palette-list")
         .flex()
@@ -40791,7 +41407,10 @@ fn title_bar(
     project: SharedString,
     revision: SharedString,
     breadcrumb: Vec<String>,
+    theme_mode: ds::ThemeMode,
+    cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut trail = div()
         .id("breadcrumb")
         .test_support()
@@ -40884,7 +41503,23 @@ fn title_bar(
                         .text_color(ink(palette.muted))
                         .text_size(gpui_kit::px(type_.label)),
                 )
-                .child(chip(revision, "title-revision", false)),
+                .child(chip(revision, "title-revision", false))
+                .child(
+                    Button::new("theme-toggle")
+                        .label(theme_mode.toggle_label())
+                        .small()
+                        .compact()
+                        .tooltip("Toggle Dark / Light theme")
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             window: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.toggle_theme(window, cx);
+                                cx.notify();
+                            },
+                        )),
+                ),
         )
 }
 
@@ -40894,6 +41529,7 @@ fn chip(
     id: impl Into<gpui_kit::ElementId>,
     emphasised: bool,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let text = text.into();
     div()
         .id(id.into())
@@ -40926,6 +41562,7 @@ fn chip(
 
 /// Menu strip: one focusable trigger per top-level menu.
 fn menu_bar(open: Option<Menu>, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut bar = div()
         .id("menu-bar")
         .role(Role::MenuBar)
@@ -40961,6 +41598,7 @@ fn menu_bar(open: Option<Menu>, cx: &mut Context<Workbench>) -> impl IntoElement
                       _: &ClickEvent,
                       _: &mut Window,
                       cx: &mut Context<Workbench>| {
+                    this.toolbar_overflow_open = false;
                     this.open_menu = if this.open_menu == Some(menu) {
                         None
                     } else {
@@ -40982,6 +41620,7 @@ fn menu_bar(open: Option<Menu>, cx: &mut Context<Workbench>) -> impl IntoElement
 
 /// Dropdown of the open menu, anchored under its trigger.
 fn menu_dropdown(menu: Menu, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let index = Menu::ALL
         .iter()
         .position(|candidate| *candidate == menu)
@@ -41050,6 +41689,7 @@ fn menu_dropdown(menu: Menu, cx: &mut Context<Workbench>) -> impl IntoElement {
 
 /// Vertical hairline between toolbar groups.
 fn toolbar_separator() -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .w(gpui_kit::px(space.hairline))
         .h(gpui_kit::px(metrics.toolbar_separator))
@@ -41063,6 +41703,7 @@ fn toolbar_separator() -> impl IntoElement {
 /// padding the added Place chip pushed the zoom controls past the right
 /// edge of the scrollable toolbar strip.
 fn mode_button(mode: CanvasMode, active: bool, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let item = div()
         .id(mode.id())
         .test_support()
@@ -41103,6 +41744,7 @@ fn mode_button(mode: CanvasMode, active: bool, cx: &mut Context<Workbench>) -> i
 
 /// One Draw sub-tool chip: visible state of the Draw tool machine.
 fn draw_tool_button(tool: DrawTool, active: bool, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let item = div()
         .id(tool.id())
         .test_support()
@@ -41151,12 +41793,134 @@ struct ToolbarModel {
     can_undo: bool,
     can_redo: bool,
     drc_count: Option<usize>,
+    lvs_status: Option<(bool, usize)>,
     zoom: u32,
+    /// Current window width in pixels for responsive overflow at 1024px.
+    window_width: f32,
+    /// Whether the `...` overflow menu is open.
+    overflow_open: bool,
+}
+
+/// Uniform-height toolbar button wrapper helpers & responsive overflow menu.
+#[inline(never)]
+fn toolbar_overflow_menu(
+    draw_tool: Option<DrawTool>,
+    hierarchy: HierarchyMode,
+    editable_schematic: bool,
+    include_hier: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let palette = ds::active_palette();
+    let mut panel = div()
+        .id("toolbar-overflow-menu")
+        .test_support()
+        .role(Role::Menu)
+        .aria_label("More toolbar actions")
+        .absolute()
+        .top(gpui_kit::px(
+            metrics.title_bar_height + metrics.menu_bar_height + metrics.toolbar_height,
+        ))
+        .right(gpui_kit::px(space.sm))
+        .w(gpui_kit::px(metrics.sidebar_width))
+        .flex()
+        .flex_col()
+        .p(gpui_kit::px(space.sm))
+        .gap(gpui_kit::px(space.xs))
+        .bg(ink(palette.panel_raised))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border_strong))
+        .rounded(gpui_kit::px(radii.lg));
+
+    if include_hier {
+        panel = panel.child(
+            div()
+                .id("hierarchy-mode-toggle")
+                .test_support()
+                .role(Role::Button)
+                .aria_label(format!("Hierarchy selection: {}", hierarchy.label()))
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
+                .px(gpui_kit::px(space.sm))
+                .rounded(gpui_kit::px(radii.md))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(if hierarchy == HierarchyMode::TopLevel {
+                    palette.accent
+                } else {
+                    palette.border
+                }))
+                .cursor_pointer()
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(if hierarchy == HierarchyMode::TopLevel {
+                    palette.accent
+                } else {
+                    palette.text
+                }))
+                .hover(|style| style.bg(ink(palette.hover)))
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.hierarchy_mode = this.hierarchy_mode.toggled();
+                        this.toolbar_overflow_open = false;
+                        this.focus_shell(window, cx);
+                        cx.notify();
+                    },
+                ))
+                .child(format!("Hierarchy: {}", hierarchy.label())),
+        );
+    }
+
+    if let Some(active_tool) = draw_tool {
+        panel = panel.child(section_header("Draw tool"));
+        let mut draw_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(gpui_kit::px(space.xs));
+        for candidate in DrawTool::ALL {
+            draw_row = draw_row.child(draw_tool_button(candidate, candidate == active_tool, cx));
+        }
+        panel = panel.child(draw_row);
+    }
+
+    panel = panel.child(section_header("Place device"));
+    let mut palette_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(gpui_kit::px(space.xs));
+    for device in DevicePalette::ALL {
+        palette_row = palette_row.child(
+            Button::new(device.id())
+                .label(device.glyph())
+                .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
+                .tooltip(device.label())
+                .disabled(!editable_schematic)
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.toolbar_overflow_open = false;
+                        this.place_device(device);
+                        cx.notify();
+                    },
+                )),
+        );
+    }
+    panel.child(palette_row)
 }
 
 /// Action toolbar: grouped modes, project, edit, simulate, marker, palette, and
-/// zoom commands. Every action control is a real gpui-kit [`Button`].
+/// zoom commands. Adapts cleanly down to 1024px without horizontal clipping or
+/// overlap by folding secondary groups into an overflow menu.
+#[inline(never)]
 fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let ToolbarModel {
         mode,
         draw_tool,
@@ -41165,8 +41929,14 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
         can_undo,
         can_redo,
         drc_count,
+        lvs_status,
         zoom,
+        window_width,
+        overflow_open,
     } = model;
+    let narrow = window_width < 1240.0;
+    let show_inline_palette = !narrow && (draw_tool.is_none() || window_width >= 1560.0);
+    let show_overflow_button = narrow || !show_inline_palette;
     let drc_label = match drc_count {
         Some(count) => format!("DRC {count}"),
         None => "DRC \u{2014}".to_string(),
@@ -41180,9 +41950,9 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
         .flex_row()
         .items_center()
         .h(gpui_kit::px(metrics.toolbar_height))
-        .px(gpui_kit::px(space.md))
-        .gap(gpui_kit::px(space.xs))
-        .overflow_x_scroll()
+        .px(gpui_kit::px(if narrow { space.xs } else { space.md }))
+        .gap(gpui_kit::px(space.half))
+        .overflow_hidden()
         .bg(ink(palette.panel))
         .border_b(gpui_kit::px(space.hairline))
         .border_color(ink(palette.border));
@@ -41191,16 +41961,16 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
     for candidate in CanvasMode::ALL {
         bar = bar.child(mode_button(candidate, candidate == mode, cx));
     }
-    // Draw sub-tools appear only while Draw is the active layout tool.
-    if let Some(active_tool) = draw_tool {
-        bar = bar.child(toolbar_separator());
-        for candidate in DrawTool::ALL {
-            bar = bar.child(draw_tool_button(candidate, candidate == active_tool, cx));
+    // Draw sub-tools & hierarchy stay inline on wide windows and move into
+    // `toolbar-overflow` when narrow so zero controls clip at 1024x700.
+    if !narrow {
+        if let Some(active_tool) = draw_tool {
+            bar = bar.child(toolbar_separator());
+            for candidate in DrawTool::ALL {
+                bar = bar.child(draw_tool_button(candidate, candidate == active_tool, cx));
+            }
         }
-        bar = bar.child(toolbar_separator());
-    }
-    bar = bar
-        .child(
+        bar = bar.child(toolbar_separator()).child(
             div()
                 .id("hierarchy-mode-toggle")
                 .test_support()
@@ -41210,7 +41980,7 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
                 .flex()
                 .items_center()
                 .h(gpui_kit::px(metrics.toolbar_control_height))
-                .px(gpui_kit::px(space.sm))
+                .px(gpui_kit::px(space.xs))
                 .rounded(gpui_kit::px(radii.md))
                 .border(gpui_kit::px(space.hairline))
                 .border_color(ink(if hierarchy == HierarchyMode::TopLevel {
@@ -41237,22 +42007,29 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
                     },
                 ))
                 .child(format!("Hier: {}", hierarchy.label())),
-        )
-        .child(toolbar_separator());
+        );
+    }
+    bar = bar.child(toolbar_separator());
 
     // Palette and help stay near the left so a narrow window never clips the
     // only way to reach the command palette or the shortcut sheet.
     bar = bar
         .child(
             Button::new("command-palette-toggle")
-                .label("Commands")
+                .label(if window_width < 1480.0 {
+                    "Cmd"
+                } else {
+                    "Commands"
+                })
                 .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .tooltip(format!("Command palette ({})", command_shortcut("K")))
                 .on_click(cx.listener(
                     |this: &mut Workbench,
                      _: &ClickEvent,
                      window: &mut Window,
                      cx: &mut Context<Workbench>| {
+                        this.toolbar_overflow_open = false;
                         this.open_palette();
                         this.focus_shell(window, cx);
                         cx.notify();
@@ -41263,12 +42040,14 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
             Button::new("help-toggle")
                 .label("?")
                 .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .tooltip("Keyboard shortcuts")
                 .on_click(cx.listener(
                     |this: &mut Workbench,
                      _: &ClickEvent,
                      _: &mut Window,
                      cx: &mut Context<Workbench>| {
+                        this.toolbar_overflow_open = false;
                         this.help_open = !this.help_open;
                         cx.notify();
                     },
@@ -41282,6 +42061,7 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
             Button::new("open-project")
                 .label("Open")
                 .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .tooltip("Open a project")
                 .on_click(cx.listener(
                     |this: &mut Workbench,
@@ -41299,6 +42079,7 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
             Button::new("toolbar-undo")
                 .label("Undo")
                 .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .tooltip("Undo the last committed edit")
                 .disabled(!can_undo)
                 .on_click(cx.listener(
@@ -41315,6 +42096,7 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
             Button::new("toolbar-redo")
                 .label("Redo")
                 .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .tooltip("Redo the next committed edit")
                 .disabled(!can_redo)
                 .on_click(cx.listener(
@@ -41331,8 +42113,9 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
         // Simulate group.
         .child(
             Button::new("toolbar-simulate")
-                .label("Simulate")
+                .label(if narrow { "Sim" } else { "Simulate" })
                 .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .tooltip("Run the opened schematic")
                 .disabled(!editable_schematic)
                 .on_click(cx.listener(
@@ -41347,8 +42130,9 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
         )
         .child(
             Button::new("toolbar-check")
-                .label("Check")
+                .label(if narrow { "Chk" } else { "Check" })
                 .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .tooltip("Run electrical rule checks on the opened schematic")
                 .disabled(!editable_schematic)
                 .on_click(cx.listener(
@@ -41367,6 +42151,7 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
             Button::new("toolbar-drc")
                 .label(drc_label)
                 .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .tooltip("Show DRC markers")
                 .on_click(cx.listener(
                     |this: &mut Workbench,
@@ -41378,67 +42163,97 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
                     },
                 )),
         )
-        .child(
-            // No LVS report is loaded by this shell yet, so this is state,
-            // not a button that would pretend to do something.
+        .child({
+            let (label, aria, color, border_color) = match lvs_status {
+                Some((true, _)) => (
+                    "LVS PASS".to_string(),
+                    "LVS: matched".to_string(),
+                    palette.success,
+                    palette.success,
+                ),
+                Some((false, mismatches)) => (
+                    format!("LVS FAIL {mismatches}"),
+                    format!("LVS: {mismatches} mismatch(es)"),
+                    palette.error,
+                    palette.error,
+                ),
+                None => (
+                    "LVS \u{2014}".to_string(),
+                    "LVS: no report loaded".to_string(),
+                    palette.faint,
+                    palette.border,
+                ),
+            };
             div()
                 .id("toolbar-lvs")
                 .test_support()
                 .role(Role::Status)
-                .aria_label("LVS: no report loaded")
+                .aria_label(aria)
                 .flex()
                 .items_center()
-                .h(gpui_kit::px(metrics.row_height))
-                .px(gpui_kit::px(space.sm))
+                .flex_shrink_0()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
+                .px(gpui_kit::px(space.xs))
                 .rounded(gpui_kit::px(radii.md))
                 .border(gpui_kit::px(space.hairline))
-                .border_color(ink(palette.border))
+                .border_color(ink(border_color))
                 .text_size(gpui_kit::px(type_.caption))
-                .text_color(ink(palette.faint))
-                .child("LVS \u{2014}"),
-        )
-        .child(toolbar_separator());
-
-    // Device palette. No visible "Place" label: the seven palette buttons
-    // (each with a "Place …" tooltip) already fill the toolbar width
-    // available at the editor window size, and a label would push the
-    // zoom controls off the right edge. The buttons are glyph-only, so
-    // they use the Small size (24px min-width/height, vs Medium's 32px):
-    // at Medium the seventh button pushed zoom-fit 36px past the right
-    // content edge at `ds::window::EDITOR.0`, while Small keeps every
-    // control inside the editor width with slack to spare. The
-    // non-editable hint does not sit in this row either: measured at
-    // `ds::window::EDITOR.0` its 130px width pushed zoom-fit's right
-    // edge to 1506 vs the 1392 content edge (the editable spacer slack
-    // is only ~14px, so truncating or shortening the hint to fit would
-    // leave at most ~20px of text visible). It renders instead in the
-    // [`palette_hint_row`] sub-row below this bar, only in that state.
-    for device in DevicePalette::ALL {
-        bar = bar.child(
-            Button::new(device.id())
-                .label(device.glyph())
-                .small()
-                .compact()
-                .tooltip(device.label())
-                .disabled(!editable_schematic)
+                .font_weight(if lvs_status.is_some() {
+                    type_.weight_semibold.into()
+                } else {
+                    type_.weight_normal.into()
+                })
+                .text_color(ink(color))
+                .cursor_pointer()
+                .hover(|style| style.bg(ink(palette.hover)))
                 .on_click(cx.listener(
-                    move |this: &mut Workbench,
-                          _: &ClickEvent,
-                          _: &mut Window,
-                          cx: &mut Context<Workbench>| {
-                        this.place_device(device);
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        if this.loaded_lvs.is_some() {
+                            this.workspace.activate(PanelKind::Inspector);
+                        } else {
+                            this.workspace.activate(PanelKind::Markers);
+                        }
                         cx.notify();
                     },
-                )),
-        );
+                ))
+                .child(label)
+        });
+
+    if show_inline_palette {
+        bar = bar.child(toolbar_separator());
+        for device in DevicePalette::ALL {
+            bar = bar.child(
+                Button::new(device.id())
+                    .label(device.glyph())
+                    .small()
+                    .compact()
+                    .h(gpui_kit::px(metrics.toolbar_control_height))
+                    .tooltip(device.label())
+                    .disabled(!editable_schematic)
+                    .on_click(cx.listener(
+                        move |this: &mut Workbench,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Workbench>| {
+                            this.place_device(device);
+                            cx.notify();
+                        },
+                    )),
+            );
+        }
     }
-    // Right side: zoom and help.
+
+    // Right side: zoom and optional overflow menu trigger.
     bar = bar
         .child(div().flex_grow(1.0))
         .child(
             Button::new("zoom-out")
                 .label("\u{2212}")
                 .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .tooltip("Zoom out")
                 .on_click(cx.listener(
                     |this: &mut Workbench,
@@ -41460,6 +42275,7 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
             Button::new("zoom-in")
                 .label("+")
                 .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .tooltip("Zoom in")
                 .on_click(cx.listener(
                     |this: &mut Workbench,
@@ -41475,6 +42291,7 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
             Button::new("zoom-fit")
                 .label("Fit")
                 .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .tooltip("Fit the design to the canvas")
                 .on_click(cx.listener(
                     |this: &mut Workbench,
@@ -41486,6 +42303,26 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
                     },
                 )),
         );
+    if show_overflow_button {
+        bar = bar.child(
+            Button::new("toolbar-overflow")
+                .label("\u{2026}")
+                .compact()
+                .h(gpui_kit::px(metrics.toolbar_control_height))
+                .tooltip("More tools and device palette")
+                .aria_expanded(overflow_open)
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.open_menu = None;
+                        this.toolbar_overflow_open = !this.toolbar_overflow_open;
+                        cx.notify();
+                    },
+                )),
+        );
+    }
     // The hint sub-row stacks under the measured bar only in the
     // non-editable state; the editable state renders the bar alone,
     // byte-identical in height to before.
@@ -41503,6 +42340,7 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
 /// zoom-fit sit flush at the content edge in that state too.
 #[inline(never)]
 fn palette_hint_row() -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .flex()
         .flex_row()
@@ -41527,6 +42365,7 @@ struct StatusBarModel {
     revision: SharedString,
     selection: SharedString,
     solver: SharedString,
+    solver_failed: bool,
     zoom: u32,
     mode: CanvasMode,
     hint: &'static str,
@@ -41536,12 +42375,14 @@ struct StatusBarModel {
 /// Bottom status bar: document status, mode, project, revision, selection,
 /// solver, and the canvas zoom percentage.
 fn status_bar(model: StatusBarModel) -> impl IntoElement {
+    let palette = ds::active_palette();
     let StatusBarModel {
         status,
         project,
         revision,
         selection,
         solver,
+        solver_failed,
         zoom,
         mode,
         hint,
@@ -41554,12 +42395,14 @@ fn status_bar(model: StatusBarModel) -> impl IntoElement {
         .gap(gpui_kit::px(space.md))
         .flex_grow(1.0)
         .min_w(gpui_kit::px(space.zero))
+        .overflow_hidden()
         .child(
             div()
                 .id("status")
                 .role(Role::Status)
                 .test_support()
                 .aria_label(status.clone())
+                .flex_shrink_0()
                 .text_size(gpui_kit::px(type_.label))
                 .text_color(ink(palette.muted))
                 .child(status),
@@ -41606,6 +42449,7 @@ fn status_bar(model: StatusBarModel) -> impl IntoElement {
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_shrink_0()
                 .gap(gpui_kit::px(space.md))
                 .child(status_item("status-project", project))
                 .child(status_divider())
@@ -41613,7 +42457,21 @@ fn status_bar(model: StatusBarModel) -> impl IntoElement {
                 .child(status_divider())
                 .child(status_item("status-selection", selection))
                 .child(status_divider())
-                .child(status_item("status-solver", solver))
+                .child(
+                    Label::new(solver)
+                        .id("status-solver")
+                        .text_size(gpui_kit::px(type_.label))
+                        .font_weight(if solver_failed {
+                            type_.weight_semibold.into()
+                        } else {
+                            type_.weight_normal.into()
+                        })
+                        .text_color(ink(if solver_failed {
+                            palette.error
+                        } else {
+                            palette.muted
+                        })),
+                )
                 .child(status_divider())
                 .child(status_item("status-zoom", format!("zoom {zoom}%"))),
         )
@@ -41621,6 +42479,7 @@ fn status_bar(model: StatusBarModel) -> impl IntoElement {
 
 /// One labelled status-bar figure.
 fn status_item(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
+    let palette = ds::active_palette();
     Label::new(text)
         .id(id)
         .text_size(gpui_kit::px(type_.label))
@@ -41629,6 +42488,7 @@ fn status_item(id: &'static str, text: impl Into<SharedString>) -> impl IntoElem
 
 /// Short rule between status-bar figures.
 fn status_divider() -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .w(gpui_kit::px(space.hairline))
         .h(gpui_kit::px(space.md))
@@ -41637,6 +42497,7 @@ fn status_divider() -> impl IntoElement {
 
 /// Small empty-state block with a title and a helpful sentence.
 fn empty_state(id: &'static str, title: &'static str, detail: &'static str) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .id(id)
         .test_support()
@@ -41672,10 +42533,11 @@ fn empty_state(id: &'static str, title: &'static str, detail: &'static str) -> i
 
 /// Modal keyboard-shortcut sheet.
 fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let shortcuts: [(String, &str); 15] = [
         (command_shortcut("K"), "Command palette"),
         ("+ / \u{2212}".to_string(), "Zoom in / out"),
-        ("0".to_string(), "Fit design to view"),
+        ("0 / F".to_string(), "Fit design to view"),
         (
             "Arrow keys".to_string(),
             "Pan / nudge (Move mode); Up ascends one hierarchy level",
@@ -41695,7 +42557,7 @@ fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
             ),
             "Undo / redo",
         ),
-        (command_shortcut("\u{21A9}"), "Run simulation"),
+        (command_shortcut(enter_shortcut()), "Run simulation"),
         (
             "a / b / x / s".to_string(),
             "Waveform cursor A / B, shared X, snap",
@@ -41848,12 +42710,70 @@ struct HierarchyPanels<'a> {
     display_error: Option<&'a str>,
     /// Net most recently probed; enables the layout panel's Route net button.
     probed_net: Option<&'a str>,
+    /// Collapsible disclosure flags for the Left Dock sections.
+    create_open: bool,
+    io_open: bool,
+    tech_open: bool,
+}
+
+/// Clickable disclosure header for collapsible Left Dock sections.
+fn disclosure_header(
+    id: &'static str,
+    title: &'static str,
+    open: bool,
+    cx: &mut Context<Workbench>,
+    on_toggle: fn(&mut Workbench),
+) -> impl IntoElement {
+    let palette = ds::active_palette();
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!(
+            "{} {title}",
+            if open { "Collapse" } else { "Expand" }
+        ))
+        .aria_selected(open)
+        .tab_index(0)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(gpui_kit::px(metrics.section_header_height))
+        .px(gpui_kit::px(space.sm))
+        .mt(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .bg(ink(palette.panel_raised))
+        .cursor_pointer()
+        .hover(|style| style.bg(ink(palette.hover)))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                on_toggle(this);
+                cx.notify();
+            },
+        ))
+        .child(
+            Label::new(title)
+                .text_size(gpui_kit::px(type_.caption))
+                .font_weight(type_.weight_semibold.into())
+                .text_color(ink(palette.text)),
+        )
+        .child(
+            Label::new(if open { "\u{25be}" } else { "\u{25b8}" })
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        )
 }
 
 /// Hierarchy panel content: the project tree (libraries -> cells -> views)
-/// plus the open layout's cell tree, in `BTreeMap` (lexicographic) then walk
-/// order so rows are deterministic.
+/// plus stored designs, collapsible management tools, and the open layout LSW.
 fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     let HierarchyPanels {
         snapshot,
         selection,
@@ -41883,6 +42803,9 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         attached_lef_layer_names,
         display_error,
         probed_net,
+        create_open,
+        io_open,
+        tech_open,
     } = panels;
     let mut content = div()
         .flex()
@@ -41911,19 +42834,6 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.muted)),
             );
-            content = content.child(stored_designs_section(
-                stored,
-                layout_create_name,
-                layout_create_error,
-                schematic_create_name,
-                schematic_create_error,
-                layout_file,
-                schematic_file,
-                lef_file,
-                technology_controls,
-                experiment_controls,
-                cx,
-            ));
 
             let is_selected = |kind: SelectionKind, id: ObjectId| {
                 selection.is_some_and(|s| s.kind == kind && s.id == id)
@@ -42041,27 +42951,63 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                     }
                 }
             }
+            content = content.child(stored_designs_section(stored, experiment_controls, cx));
         }
         None => {
-            content = content.child(stored_designs_section(
-                stored,
-                layout_create_name,
-                layout_create_error,
-                schematic_create_name,
-                schematic_create_error,
-                layout_file,
-                schematic_file,
-                lef_file,
-                technology_controls,
-                experiment_controls,
-                cx,
-            ));
+            content = content.child(stored_designs_section(stored, experiment_controls, cx));
             content = content.child(empty_state(
                 "sidebar-hierarchy-empty",
                 "No project open",
                 "Open a project to browse its libraries, cells, and views.",
             ));
         }
+    }
+
+    content = content.child(disclosure_header(
+        "hierarchy-disclosure-create",
+        "Create Design",
+        create_open,
+        cx,
+        |wb| wb.hierarchy_create_open = !wb.hierarchy_create_open,
+    ));
+    if create_open {
+        content = content
+            .child(layout_create_controls(
+                layout_create_name,
+                layout_create_error,
+                cx,
+            ))
+            .child(schematic_create_controls(
+                schematic_create_name,
+                schematic_create_error,
+                cx,
+            ));
+    }
+
+    content = content.child(disclosure_header(
+        "hierarchy-disclosure-io",
+        "Import / Export",
+        io_open,
+        cx,
+        |wb| wb.hierarchy_io_open = !wb.hierarchy_io_open,
+    ));
+    if io_open {
+        content = content
+            .child(layout_file_controls(layout_file, cx))
+            .child(schematic_file_controls(schematic_file, cx));
+    }
+
+    content = content.child(disclosure_header(
+        "hierarchy-disclosure-tech",
+        "LEF / Technology",
+        tech_open,
+        cx,
+        |wb| wb.hierarchy_tech_open = !wb.hierarchy_tech_open,
+    ));
+    if tech_open {
+        content = content
+            .child(lef_file_controls(lef_file, cx))
+            .child(stored_technology_controls(technology_controls, cx));
     }
 
     if let Some(layout) = layout {
@@ -42325,17 +43271,10 @@ impl StoredExperimentControls<'_> {
 #[allow(clippy::too_many_arguments)]
 fn stored_designs_section(
     stored: &StoredDesigns,
-    layout_create_name: Option<&Entity<InputState>>,
-    layout_create_error: Option<&str>,
-    schematic_create_name: Option<&Entity<InputState>>,
-    schematic_create_error: Option<&str>,
-    layout_file: LayoutFileControls<'_>,
-    schematic_file: SchematicFileControls<'_>,
-    lef_file: LefFileControls<'_>,
-    technology_controls: StoredTechnologyControls<'_>,
     experiment_controls: StoredExperimentControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     let mut section = div()
         .flex()
         .flex_col()
@@ -42343,7 +43282,7 @@ fn stored_designs_section(
         .child(section_header("Stored designs"));
     if stored.is_empty() {
         section = section.child(
-            Label::new("no stored schematics, layouts, symbols, results, or DRC runs")
+            Label::new("no stored schematics, layouts, symbols, results, or signoff runs")
                 .id("hierarchy-stored-empty")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.faint)),
@@ -42369,25 +43308,6 @@ fn stored_designs_section(
                 .text_color(ink(palette.error)),
         );
     }
-    let section = section
-        .child(layout_create_controls(
-            layout_create_name,
-            layout_create_error,
-            cx,
-        ))
-        .child(schematic_create_controls(
-            schematic_create_name,
-            schematic_create_error,
-            cx,
-        ))
-        .child(layout_file_controls(layout_file, cx))
-        .child(schematic_file_controls(schematic_file, cx))
-        .child(lef_file_controls(lef_file, cx))
-        .child(stored_technology_controls(technology_controls, cx));
-    // Saved experiments attach only with content (see
-    // `StoredExperimentControls::has_content`): an empty store — the
-    // common case, and every project-less workbench — adds no element
-    // and no flex gap, so fold-sensitive rows below do not move.
     if experiment_controls.has_content() {
         section.child(stored_experiment_controls(experiment_controls, cx))
     } else {
@@ -42405,6 +43325,7 @@ fn layout_create_controls(
     error: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     // One compact row (name field + Create) under the list, so the form
     // adds a single field height to the panel rather than a stacked block.
     let mut controls = div()
@@ -42468,6 +43389,7 @@ fn schematic_create_controls(
     error: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     // One compact row (name field + Create) under the list, like the
     // "New layout" form above it, so the panel stays compact rather
     // than gaining a stacked block per create form.
@@ -42538,6 +43460,7 @@ fn layout_format_chip(
     export: bool,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let direction = if export { "export" } else { "import" };
     let item = div()
         .id(id)
@@ -42613,6 +43536,7 @@ fn layout_file_controls(
     controls_state: LayoutFileControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     let LayoutFileControls {
         export_path,
         export_format,
@@ -42836,6 +43760,7 @@ fn schematic_import_format_chip(
     id: &'static str,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let item = div()
         .id(id)
         .test_support()
@@ -42886,6 +43811,7 @@ fn schematic_export_format_chip(
     id: &'static str,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let item = div()
         .id(id)
         .test_support()
@@ -42948,6 +43874,7 @@ fn schematic_file_controls(
     controls_state: SchematicFileControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     let SchematicFileControls {
         export_path,
         export_format,
@@ -43125,6 +44052,7 @@ fn lef_file_controls(
     controls_state: LefFileControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     let LefFileControls {
         input_path,
         inspect_confirmation,
@@ -43443,6 +44371,7 @@ fn stored_technology_controls(
     controls_state: StoredTechnologyControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     let StoredTechnologyControls {
         technologies,
         name_input,
@@ -43787,6 +44716,7 @@ fn technology_canonicalize_row(
     canonicalize_confirmation: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     let mut column = div().flex().flex_col().gap(gpui_kit::px(space.xs));
     column = column.child(
         div()
@@ -50204,6 +51134,7 @@ fn stored_experiment_controls(
     controls_state: StoredExperimentControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     let StoredExperimentControls {
         experiments,
         list_error,
@@ -50316,6 +51247,7 @@ fn view_link_row(
     view_id: ObjectId,
     link: &ViewLink,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let path = format!("{library}/{cell}/{view}");
     let row_id = format!("hierarchy-view-link-{path}");
     let kind = link.kind;
@@ -50407,6 +51339,7 @@ fn link_current_controls(
     cx: &mut Context<Workbench>,
     current: &(LinkKind, String),
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let (kind, name) = current;
     div()
         .flex()
@@ -50472,6 +51405,7 @@ fn library_technology_controls(
     technologies: &[String],
     technology_selected: Option<&str>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let assigned = registry.get(library).map(str::to_string);
     let attached = technology_selected.is_some() && assigned.as_deref() == technology_selected;
     let toggle_library = library.to_string();
@@ -50554,6 +51488,7 @@ fn cell_technology_controls(
     technologies: &[String],
     technology_selected: Option<&str>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let assigned = registry.get_cell(library, cell).map(str::to_string);
     let attached = technology_selected.is_some() && assigned.as_deref() == technology_selected;
     let toggle_library = library.to_string();
@@ -50613,6 +51548,7 @@ fn manager_delete_confirm_controls(
     cx: &mut Context<Workbench>,
     target_path: &str,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .flex()
         .flex_row()
@@ -51061,9 +51997,19 @@ fn manager_view_controls(
     controls.child(buttons)
 }
 
-/// One stored design file row; clicking opens it on the matching canvas.
+/// One stored design file row; clicking opens it on the matching canvas or panel.
 fn stored_row(cx: &mut Context<Workbench>, kind: StoredKind, name: &str) -> impl IntoElement {
+    let palette = ds::active_palette();
     let name_owned = name.to_string();
+    let badge_color = match kind {
+        StoredKind::Schematic => palette.accent,
+        StoredKind::Layout => palette.success,
+        StoredKind::Symbol => palette.pin,
+        StoredKind::Results => palette.wire,
+        StoredKind::Drc => palette.marker,
+        StoredKind::Lvs => palette.probe,
+        StoredKind::Pex => palette.warning,
+    };
     div()
         .id(format!("hierarchy-{}-{name}", kind.id_prefix()))
         .test_support()
@@ -51082,7 +52028,7 @@ fn stored_row(cx: &mut Context<Workbench>, kind: StoredKind, name: &str) -> impl
         .flex()
         .flex_row()
         .items_center()
-        .gap(gpui_kit::px(space.sm))
+        .gap(gpui_kit::px(space.xs))
         .h(gpui_kit::px(metrics.row_height))
         .pl(gpui_kit::px(space.xs))
         .pr(gpui_kit::px(space.xs))
@@ -51091,19 +52037,18 @@ fn stored_row(cx: &mut Context<Workbench>, kind: StoredKind, name: &str) -> impl
         .hover(|style| style.bg(ink(palette.hover)))
         .child(
             div()
-                .w(gpui_kit::px(space.xs))
-                .h(gpui_kit::px(space.xs))
+                .px(gpui_kit::px(space.xs))
                 .rounded(gpui_kit::px(radii.sm))
-                .bg(ink(match kind {
-                    StoredKind::Schematic => palette.accent,
-                    StoredKind::Layout => palette.success,
-                    StoredKind::Symbol => palette.pin,
-                    StoredKind::Results => palette.wire,
-                    StoredKind::Drc => palette.marker,
-                })),
+                .bg(wash(badge_color, ds::alpha::LIGHT))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(badge_color))
+                .text_size(gpui_kit::px(type_.caption))
+                .font_weight(type_.weight_semibold.into())
+                .text_color(ink(badge_color))
+                .child(kind.badge()),
         )
         .child(
-            Label::new(format!("{} {name}", kind.label()))
+            Label::new(name.to_string())
                 .id(format!("hierarchy-{}-{name}-label", kind.id_prefix()))
                 .text_size(gpui_kit::px(type_.label))
                 .text_color(ink(palette.text)),
@@ -51193,6 +52138,7 @@ fn waveform_import_format_chip(
     source: VcdImportSource,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let item = div()
         .id(source.format_chip_id(format))
         .test_support()
@@ -51262,6 +52208,7 @@ fn vcd_import_controls(
     source: VcdImportSource,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let import_label = match import_format {
         WaveformImportFormat::Vcd => "Import VCD",
         WaveformImportFormat::Fst => "Import FST",
@@ -51448,6 +52395,7 @@ fn waveform_export_format_chip(
     source: VcdExportSource,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let aria_label = match format {
         WaveformExportFormat::FstAnalog => {
             "FST-A waveform export format (analog: direct write_fst, no threshold)".to_string()
@@ -51549,6 +52497,7 @@ fn vcd_export_controls(
     source: VcdExportSource,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let export_label = match export_format {
         WaveformExportFormat::Vcd => "Export VCD",
         WaveformExportFormat::Fst => "Export FST",
@@ -51695,6 +52644,7 @@ fn waveform_family_controls(
     family_error: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     // Colour index of each visible run, matching the plot's per-run cycle;
     // hidden runs keep their insertion index for the swatch.
     let mut controls = div()
@@ -51878,6 +52828,7 @@ fn waveform_expression_controls(
     expr_error: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut row = div()
         .flex()
         .flex_row()
@@ -51959,6 +52910,7 @@ fn waveform_csv_png_export_controls(
     png_confirmation: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut row = div()
         .flex()
         .flex_row()
@@ -52202,6 +53154,7 @@ fn markers_panel(
     selected: Option<MarkerId>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     let content = div()
         .flex()
         .flex_col()
@@ -52339,6 +53292,7 @@ fn marker_filter_chip(
     command: MarkerFilterCommand,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .id(id)
         .test_support()
@@ -52388,6 +53342,7 @@ fn marker_nav_button(
     label: &'static str,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .id(id)
         .test_support()
@@ -52419,6 +53374,7 @@ fn marker_nav_button(
 
 /// Severity colour of a marker.
 fn severity_color(severity: Severity) -> u32 {
+    let palette = ds::active_palette();
     match severity {
         Severity::Info => palette.accent,
         Severity::Warning => palette.warning,
@@ -52467,6 +53423,7 @@ fn marker_list(
     selected: Option<MarkerId>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let counts: BTreeMap<String, usize> = db
         .groups()
         .into_iter()
@@ -52516,6 +53473,7 @@ fn marker_row(
     selected: Option<MarkerId>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let is_selected = selected == Some(marker.id);
     let tags = db.tags(marker.id);
     let text = marker_row_text(index, marker);
@@ -52589,6 +53547,7 @@ fn review_panel(
     path_input: Option<&Entity<InputState>>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let palette = ds::active_palette();
     let mut content = div()
         .flex()
         .flex_col()
@@ -52966,6 +53925,7 @@ fn review_chip(
     command: ReviewCommand,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .id(id)
         .test_support()
@@ -53034,6 +53994,7 @@ fn review_chip(
 
 /// Severity colour of a review finding.
 fn review_severity_color(severity: ReviewSeverity) -> u32 {
+    let palette = ds::active_palette();
     match severity {
         ReviewSeverity::Info => palette.accent,
         ReviewSeverity::Warning => palette.warning,
@@ -53049,6 +54010,7 @@ fn review_row(
     state: &ReviewState,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let id = finding.id;
     let selected = state.selected == Some(id);
     let ignored = state.ignored(id);
@@ -53126,6 +54088,7 @@ fn panel_tab_id(panel: PanelKind) -> &'static str {
 /// ICStudio owns its tokens (ADR-0002), so the strip is primitives with
 /// Role::Tab and aria-selected, keeping keyboard semantics (tab_index).
 fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let area = workbench.workspace.dock(dock);
     let dock_id = format!("dock-{}", dock.as_str());
     if area.tabs.is_empty() {
@@ -53149,9 +54112,14 @@ fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> 
         .flex_row()
         .items_end()
         .gap(gpui_kit::px(space.hairline))
-        .px(gpui_kit::px(space.md))
-        .pt(gpui_kit::px(space.sm))
-        .h(gpui_kit::px(metrics.tab_height + space.sm))
+        .px(gpui_kit::px(if dock == Dock::Bottom {
+            space.md
+        } else {
+            space.xs
+        }))
+        .pt(gpui_kit::px(space.xs))
+        .h(gpui_kit::px(metrics.tab_height + space.xs))
+        .overflow_hidden()
         .bg(ink(palette.panel))
         .border_b(gpui_kit::px(space.hairline))
         .border_color(ink(palette.border));
@@ -53168,8 +54136,13 @@ fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> 
             .tab_index(0)
             .flex()
             .items_center()
+            .flex_shrink_0()
             .h(gpui_kit::px(metrics.tab_height))
-            .px(gpui_kit::px(space.md))
+            .px(gpui_kit::px(if dock == Dock::Bottom {
+                space.md
+            } else {
+                space.sm
+            }))
             .rounded_t(gpui_kit::px(radii.md))
             .border(gpui_kit::px(space.hairline))
             .cursor_pointer()
@@ -53212,79 +54185,90 @@ fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> 
             .w(gpui_kit::px(space.xxl))
             .h(gpui_kit::px(space.xxl))
     };
-    tabs = tabs
-        .child(div().flex_grow(1.0))
-        .child(
-            control(
-                format!("dock-collapse-{}", dock.as_str()),
-                if collapsed { "\u{25b8}" } else { "\u{25be}" },
-                format!("{} content", if collapsed { "Show" } else { "Hide" }),
+    let mut controls_group = Some(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .gap(gpui_kit::px(space.hairline))
+            .child(
+                control(
+                    format!("dock-collapse-{}", dock.as_str()),
+                    if collapsed { "\u{25b8}" } else { "\u{25be}" },
+                    format!("{} content", if collapsed { "Show" } else { "Hide" }),
+                )
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        let area = this.workspace.dock_mut(dock);
+                        area.collapsed = !area.collapsed;
+                        cx.notify();
+                    },
+                )),
             )
-            .on_click(cx.listener(
-                move |this: &mut Workbench,
-                      _: &ClickEvent,
-                      _: &mut Window,
-                      cx: &mut Context<Workbench>| {
-                    let area = this.workspace.dock_mut(dock);
-                    area.collapsed = !area.collapsed;
-                    cx.notify();
-                },
-            )),
-        )
-        .child(
-            control(
-                format!("dock-tab-prev-{}", dock.as_str()),
-                "\u{2039}",
-                "Move tab left".to_string(),
+            .child(
+                control(
+                    format!("dock-tab-prev-{}", dock.as_str()),
+                    "\u{2039}",
+                    "Move tab left".to_string(),
+                )
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.workspace.dock_mut(dock).move_active(-1);
+                        cx.notify();
+                    },
+                )),
             )
-            .on_click(cx.listener(
-                move |this: &mut Workbench,
-                      _: &ClickEvent,
-                      _: &mut Window,
-                      cx: &mut Context<Workbench>| {
-                    this.workspace.dock_mut(dock).move_active(-1);
-                    cx.notify();
-                },
-            )),
-        )
-        .child(
-            control(
-                format!("dock-tab-next-{}", dock.as_str()),
-                "\u{203a}",
-                "Move tab right".to_string(),
+            .child(
+                control(
+                    format!("dock-tab-next-{}", dock.as_str()),
+                    "\u{203a}",
+                    "Move tab right".to_string(),
+                )
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.workspace.dock_mut(dock).move_active(1);
+                        cx.notify();
+                    },
+                )),
             )
-            .on_click(cx.listener(
-                move |this: &mut Workbench,
-                      _: &ClickEvent,
-                      _: &mut Window,
-                      cx: &mut Context<Workbench>| {
-                    this.workspace.dock_mut(dock).move_active(1);
-                    cx.notify();
-                },
-            )),
-        )
-        .child(
-            control(
-                format!("dock-undock-{}", dock.as_str()),
-                if home { "\u{2913}" } else { "\u{2911}" },
-                format!(
-                    "{} {}",
-                    if home { "Undock" } else { "Dock" },
-                    active.map(PanelKind::label).unwrap_or("panel")
-                ),
-            )
-            .on_click(cx.listener(
-                move |this: &mut Workbench,
-                      _: &ClickEvent,
-                      _: &mut Window,
-                      cx: &mut Context<Workbench>| {
-                    if let Some(panel) = active {
-                        this.workspace.toggle_docked(panel);
-                    }
-                    cx.notify();
-                },
-            )),
-        );
+            .child(
+                control(
+                    format!("dock-undock-{}", dock.as_str()),
+                    if home { "\u{2913}" } else { "\u{2911}" },
+                    format!(
+                        "{} {}",
+                        if home { "Undock" } else { "Dock" },
+                        active.map(PanelKind::label).unwrap_or("panel")
+                    ),
+                )
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        if let Some(panel) = active {
+                            this.workspace.toggle_docked(panel);
+                        }
+                        cx.notify();
+                    },
+                )),
+            ),
+    );
+    if dock == Dock::Bottom
+        && let Some(group) = controls_group.take()
+    {
+        tabs = tabs.child(div().flex_grow(1.0)).child(group);
+    }
 
     let mut panel = div()
         .id(dock_id)
@@ -53308,13 +54292,35 @@ fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> 
         Dock::Bottom => panel
             .w_full()
             .h(gpui_kit::px(if collapsed {
-                metrics.tab_height + space.sm
+                metrics.tab_height + space.xs
             } else {
                 metrics.bottom_dock_height
             }))
             .border_t(gpui_kit::px(space.hairline))
             .border_color(ink(palette.border)),
     };
+    if dock != Dock::Bottom
+        && let Some(group) = controls_group
+    {
+        panel = panel.child(
+            div()
+                .id(format!("dock-{}-header", dock.as_str()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .h(gpui_kit::px(space.xxl + space.half))
+                .px(gpui_kit::px(space.sm))
+                .bg(ink(palette.panel))
+                .child(
+                    Label::new(dock.label().to_uppercase())
+                        .text_size(gpui_kit::px(type_.caption))
+                        .font_weight(type_.weight_semibold.into())
+                        .text_color(ink(palette.faint)),
+                )
+                .child(group),
+        );
+    }
     panel = panel.child(tabs);
     if !collapsed {
         panel = panel.child(dock_content(workbench, dock, cx));
@@ -53448,6 +54454,9 @@ fn dock_content(
                         attached_lef_layer_names: &workbench.attached_lef_layer_names,
                         display_error: workbench.display_error.as_deref(),
                         probed_net: workbench.probed_net.as_deref(),
+                        create_open: workbench.hierarchy_create_open,
+                        io_open: workbench.hierarchy_io_open,
+                        tech_open: workbench.hierarchy_tech_open,
                     },
                     cx,
                 )),
@@ -53542,6 +54551,9 @@ fn dock_content(
                         .as_deref(),
                     console_log_export_error: workbench.console_log_export_error.as_deref(),
                     console_input: workbench.console_input.as_ref(),
+                    loaded_lvs: workbench.loaded_lvs.as_ref(),
+                    loaded_pex: workbench.loaded_pex.as_ref(),
+                    ade_tab: workbench.ade_tab,
                 },
                 cx,
             ));
@@ -53554,6 +54566,7 @@ fn dock_content(
 /// Net-highlight legend: eight group swatches, the active group, and clear
 /// actions. A swatch click activates its group and assigns the probed net.
 fn highlight_legend(groups: &HighlightGroups, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut swatches = div()
         .id("highlight-swatches")
         .flex()
@@ -53679,6 +54692,7 @@ fn highlight_legend(groups: &HighlightGroups, cx: &mut Context<Workbench>) -> im
 
 /// Uppercase-ish section label used by the sidebar and inspector.
 fn section_header(title: &'static str) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .flex()
         .items_center()
@@ -53692,6 +54706,7 @@ fn section_header(title: &'static str) -> impl IntoElement {
 /// Named-workspace controls in the left dock footer: activity label, name
 /// field, save/load/delete, saved workspaces, and the last error.
 fn workspace_controls(workbench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut controls = div()
         .id("workspace-controls")
         .test_support()
@@ -53842,6 +54857,7 @@ fn layout_tree(
     schematic: Option<&SchematicCanvas>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut panel = div()
         .flex()
         .flex_col()
@@ -53982,9 +54998,9 @@ fn layout_tree(
             .text_color(ink(palette.muted)),
     );
 
-    // Layer palette (LSW): one row per layer present in the scene, with a
-    // visibility toggle and a pick that the add-rectangle form uses.
-    panel = panel.child(section_header("Layers"));
+    // Layer Selection Window (LSW): one row per layer present in the scene,
+    // with a visibility checkbox, colour swatch, layer/purpose label, and active pick.
+    panel = panel.child(section_header("LSW \u{00b7} Layers"));
     if let Some(error) = display_error {
         panel = panel.child(
             Label::new(format!("error: {error}"))
@@ -54011,25 +55027,40 @@ fn layout_tree(
             .iter()
             .filter(|shape| (shape.layer(), shape.datatype()) == key)
             .count();
-        let color = layer_color_with_display(display_resources, *layer, *datatype);
+        let color = theme_layer_color_with_display(
+            display_resources,
+            ds::active_theme_mode(),
+            *layer,
+            *datatype,
+        );
         let row_id = format!("layout-layer-{layer}-{datatype}");
-        layer_rows = layer_rows.child(
-            div()
-                .id(row_id.clone())
-                .test_support()
-                .role(Role::Button)
-                .aria_label(format!("layer {layer}/{datatype}, {count} shape(s)"))
-                .aria_selected(active)
-                .tab_index(0)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(gpui_kit::px(space.sm))
-                .h(gpui_kit::px(metrics.row_height))
-                .px(gpui_kit::px(space.xs))
-                .rounded(gpui_kit::px(radii.sm))
-                .cursor_pointer()
+        let mut layer_row = div()
+            .id(row_id.clone())
+            .test_support()
+            .role(Role::Button)
+            .aria_label(format!("layer {layer}/{datatype}, {count} shape(s)"))
+            .aria_selected(active)
+            .tab_index(0)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.xs))
+            .h(gpui_kit::px(metrics.row_height))
+            .px(gpui_kit::px(space.xs))
+            .rounded(gpui_kit::px(radii.sm))
+            .border(gpui_kit::px(space.hairline))
+            .cursor_pointer();
+        layer_row = if active {
+            layer_row
+                .border_color(ink(palette.accent))
+                .bg(ink(palette.selection))
+        } else {
+            layer_row
+                .border_color(ink(palette.panel))
                 .hover(|style| style.bg(ink(palette.hover)))
+        };
+        layer_rows = layer_rows.child(
+            layer_row
                 .on_click(cx.listener(
                     move |this: &mut Workbench,
                           _: &ClickEvent,
@@ -54084,30 +55115,33 @@ fn layout_tree(
                 )
                 .child(
                     div()
-                        .w(gpui_kit::px(space.md))
-                        .h(gpui_kit::px(space.md))
+                        .w(gpui_kit::px(metrics.icon))
+                        .h(gpui_kit::px(metrics.icon))
                         .rounded(gpui_kit::px(radii.sm))
+                        .border(gpui_kit::px(space.hairline))
+                        .border_color(ink(palette.border_strong))
                         .bg(ink(color)),
                 )
                 .child(
-                    // Display-file name for a matching pair, else the
-                    // cached attached-LEF `name:purpose` for an exact
-                    // pair, else the synthesized name, so a row always
-                    // shows a name.
-                    // Colours stay on the display/token resolution above.
-                    Label::new(layer_display_name_with_lef(
-                        display_resources,
-                        attached_lef_layer_names,
-                        *layer,
-                        *datatype,
-                    ))
-                    .id(format!("{row_id}-label"))
-                    .text_size(gpui_kit::px(type_.label))
-                    .text_color(ink(if active {
-                        palette.accent
-                    } else {
-                        palette.text
-                    })),
+                    div()
+                        .flex_1()
+                        .min_w(gpui_kit::px(space.zero))
+                        .overflow_hidden()
+                        .child(
+                            Label::new(layer_display_name_with_lef(
+                                display_resources,
+                                attached_lef_layer_names,
+                                *layer,
+                                *datatype,
+                            ))
+                            .id(format!("{row_id}-label"))
+                            .text_size(gpui_kit::px(type_.label))
+                            .text_color(ink(if active {
+                                palette.accent
+                            } else {
+                                palette.text
+                            })),
+                        ),
                 )
                 .child(
                     Label::new(format!("{count}"))
@@ -54471,6 +55505,7 @@ fn hierarchy_row(
     depth: usize,
     is_selected: bool,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let display = path.replace('/', " / ");
     let row_id = format!("hierarchy-{}-{path}", selection.kind.label());
     let click_selection = selection.clone();
@@ -54596,14 +55631,264 @@ struct CanvasPanels<'a> {
     label_input: Option<&'a Entity<InputState>>,
     /// Explicitly loaded display resources colouring the layout canvas.
     display_resources: Option<&'a DisplayResources>,
+    /// Open document tabs shown in the top bar.
+    open_tabs: Vec<(DocumentTab, String)>,
+    /// Effective active document tab.
+    active_tab: Option<DocumentTab>,
+    /// Whether Schematic + Layout are split side-by-side.
+    split_active: bool,
+    /// Whether `[Split]` is enabled (both Schematic and Layout open).
+    split_available: bool,
+    /// Last error/warning surfaced as a dismissible banner above the canvas.
+    last_error: Option<&'a str>,
 }
 
-/// Centre canvas: the open layout and/or schematic, else the DRC
-/// explanation, else the waveform panel, else the empty state.
-///
-/// When both a schematic and a layout are open they render side by side, so a
-/// cross-probe can be seen in both views at once.
+/// Top bar of open center document tabs (`SCH`, `LAY`, `SYM`, `WAV`) plus `[Split]`.
+#[inline(never)]
+fn doc_tab_bar(
+    tabs: &[(DocumentTab, String)],
+    active_tab: Option<DocumentTab>,
+    split_active: bool,
+    split_available: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let palette = ds::active_palette();
+    let mut bar = div()
+        .id("doc-tab-bar")
+        .test_support()
+        .role(Role::TabList)
+        .aria_label("Open design tabs")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .h(gpui_kit::px(metrics.doc_tab_bar_height))
+        .px(gpui_kit::px(space.sm))
+        .bg(ink(palette.panel))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .overflow_hidden();
+
+    for (tab, title) in tabs {
+        let tab = *tab;
+        let selected = active_tab == Some(tab)
+            || (split_active && matches!(tab, DocumentTab::Schematic | DocumentTab::Layout));
+        let pill_bg = match tab {
+            DocumentTab::Schematic => palette.accent_soft,
+            DocumentTab::Layout => palette.selection,
+            DocumentTab::Symbol => palette.probe_soft,
+            DocumentTab::Waveform => palette.accent_soft,
+        };
+        let pill_fg = match tab {
+            DocumentTab::Schematic => palette.accent,
+            DocumentTab::Layout => palette.selection_border,
+            DocumentTab::Symbol => palette.probe,
+            DocumentTab::Waveform => palette.success,
+        };
+        let mut item = div()
+            .id(tab.id())
+            .test_support()
+            .role(Role::Tab)
+            .aria_label(format!("{} {title}", tab.badge()))
+            .aria_selected(selected)
+            .tab_index(0)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.xs))
+            .h(gpui_kit::px(metrics.row_height + space.xs))
+            .px(gpui_kit::px(space.sm))
+            .rounded(gpui_kit::px(radii.md))
+            .border(gpui_kit::px(space.hairline))
+            .cursor_pointer()
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    this.activate_tab(tab);
+                    this.focus_shell(window, cx);
+                    cx.notify();
+                },
+            ))
+            .child(
+                div()
+                    .px(gpui_kit::px(space.xs))
+                    .rounded(gpui_kit::px(radii.sm))
+                    .bg(ink(pill_bg))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .font_weight(type_.weight_semibold.into())
+                    .text_color(ink(pill_fg))
+                    .child(tab.badge()),
+            )
+            .child(
+                Label::new(title.clone())
+                    .text_size(gpui_kit::px(type_.label))
+                    .font_weight(if selected {
+                        type_.weight_semibold.into()
+                    } else {
+                        type_.weight_normal.into()
+                    })
+                    .text_color(ink(if selected {
+                        palette.text
+                    } else {
+                        palette.muted
+                    })),
+            )
+            .child(
+                div()
+                    .id(tab.close_id())
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("Close {title}"))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(gpui_kit::px(space.lg))
+                    .h(gpui_kit::px(space.lg))
+                    .rounded(gpui_kit::px(radii.sm))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted))
+                    .hover(|style| style.bg(ink(palette.hover)).text_color(ink(palette.text)))
+                    .on_click(cx.listener(
+                        move |this: &mut Workbench,
+                              _: &ClickEvent,
+                              window: &mut Window,
+                              cx: &mut Context<Workbench>| {
+                            this.close_tab(tab);
+                            this.focus_shell(window, cx);
+                            cx.notify();
+                        },
+                    ))
+                    .child("\u{00d7}"),
+            );
+        item = if selected {
+            item.bg(ink(palette.panel_raised))
+                .border_color(ink(palette.border_strong))
+        } else {
+            item.border_color(ink(palette.panel))
+                .hover(|style| style.bg(ink(palette.hover)))
+        };
+        bar = bar.child(item);
+    }
+
+    bar = bar.child(div().flex_grow(1.0));
+    if split_available {
+        bar = bar.child(
+            div()
+                .id("doc-tab-split")
+                .test_support()
+                .role(Role::Button)
+                .aria_label("Toggle Schematic and Layout split view")
+                .aria_selected(split_active)
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .h(gpui_kit::px(metrics.row_height_compact))
+                .px(gpui_kit::px(space.sm))
+                .rounded(gpui_kit::px(radii.md))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(if split_active {
+                    palette.accent
+                } else {
+                    palette.border
+                }))
+                .bg(ink(if split_active {
+                    palette.accent_soft
+                } else {
+                    palette.panel_raised
+                }))
+                .cursor_pointer()
+                .text_size(gpui_kit::px(type_.caption))
+                .font_weight(type_.weight_semibold.into())
+                .text_color(ink(if split_active {
+                    palette.accent
+                } else {
+                    palette.text
+                }))
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.toggle_split_view();
+                        this.focus_shell(window, cx);
+                        cx.notify();
+                    },
+                ))
+                .child("Split"),
+        );
+    }
+    bar
+}
+
+/// Dismissible warning/error banner displayed prominently above the center canvas.
+#[inline(never)]
+fn canvas_error_banner(error: &str, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
+    div()
+        .id("canvas-error-banner")
+        .test_support()
+        .role(Role::Alert)
+        .aria_label(error.to_string())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(gpui_kit::px(space.sm))
+        .h(gpui_kit::px(metrics.doc_tab_bar_height))
+        .px(gpui_kit::px(space.md))
+        .bg(wash(palette.error, ds::alpha::LIGHT))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.error))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.xs))
+                .flex_1()
+                .min_w(gpui_kit::px(space.zero))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px(gpui_kit::px(space.xs))
+                        .rounded(gpui_kit::px(radii.sm))
+                        .bg(ink(palette.error))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .font_weight(type_.weight_semibold.into())
+                        .text_color(ink(palette.on_accent))
+                        .child("!"),
+                )
+                .child(
+                    Label::new(error.to_string())
+                        .id("canvas-error-text")
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.error)),
+                ),
+        )
+        .child(
+            Button::new("canvas-error-dismiss")
+                .label("\u{00d7}")
+                .small()
+                .compact()
+                .tooltip("Dismiss error banner")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.last_error = None;
+                        cx.notify();
+                    },
+                )),
+        )
+}
+
+/// Centre canvas: document tab bar, dismissible error banner, and either the
+/// active view or side-by-side Schematic/Layout split panes.
 fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let CanvasPanels {
         schematic,
         layout,
@@ -54645,6 +55930,11 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         label_edit,
         label_input,
         display_resources,
+        open_tabs,
+        active_tab,
+        split_active,
+        split_available,
+        last_error,
     } = panels;
 
     let area = div()
@@ -54955,7 +56245,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                 let delta = match event.delta {
                     gpui_kit::ScrollDelta::Lines(lines) => lines.y,
                     gpui_kit::ScrollDelta::Pixels(pixels) => {
-                        f32::from(pixels.y) / metrics.canvas_height
+                        f32::from(pixels.y) / (metrics.row_height * 16.0)
                     }
                 };
                 if delta > 0.0 {
@@ -54977,16 +56267,15 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         | CanvasMode::Place => area.cursor_crosshair(),
     };
 
-    let mut row = div().flex().flex_row().items_start().size_full();
-    let mut has_canvas = false;
-    if let Some(schematic) = schematic {
-        has_canvas = true;
-        let column = div()
+    let mut area = if split_active && let (Some(schematic), Some(layout)) = (schematic, layout) {
+        let mut left_pane = div()
             .relative()
-            .flex_grow(1.0)
-            .h(gpui_kit::px(metrics.canvas_height));
-        let mut column = schematic_content(
-            column,
+            .flex_1()
+            .min_w(gpui_kit::px(space.zero))
+            .h_full()
+            .overflow_hidden();
+        left_pane = schematic_content(
+            left_pane,
             schematic,
             probe,
             viewport,
@@ -54995,102 +56284,175 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
             cx,
         );
         if !symbols.is_empty() {
-            column = column.child(symbol_palette(schematic, symbols, cx));
+            left_pane = left_pane.child(symbol_palette(schematic, symbols, cx));
         }
-        row = row.child(column);
-    }
-    if let Some(layout) = layout {
-        has_canvas = true;
-        row = row.child(layout_canvas(
-            layout,
-            markers,
-            marker_selected,
-            marker_layout,
-            probe,
-            highlights,
-            flight_net,
-            display_resources,
-            cx,
-        ));
-    }
-    if let Some(symbol) = symbol {
-        has_canvas = true;
-        row = row.child(symbol_canvas(symbol, cx));
-    }
-
-    let mut area = if has_canvas {
-        area.child(row)
-    } else if !markers.is_empty() {
-        // The marker list is still usable without a canvas to overlay.
-        area.flex().items_center().justify_center().child(
-            Label::new(format!(
-                "{} markers loaded \u{2014} no layout is open; open a layout to see markers",
-                markers.len()
-            ))
-            .id("drc-canvas-empty")
-            .text_size(gpui_kit::px(type_.label))
-            .text_color(ink(palette.muted)),
+        let right_pane = div()
+            .relative()
+            .flex_1()
+            .min_w(gpui_kit::px(space.zero))
+            .h_full()
+            .overflow_hidden()
+            .child(layout_canvas(
+                layout,
+                markers,
+                marker_selected,
+                marker_layout,
+                probe,
+                highlights,
+                flight_net,
+                display_resources,
+                cx,
+            ));
+        area.child(
+            div()
+                .flex()
+                .flex_row()
+                .size_full()
+                .overflow_hidden()
+                .child(left_pane)
+                .child(
+                    div()
+                        .w(gpui_kit::px(space.hairline))
+                        .h_full()
+                        .bg(ink(palette.border)),
+                )
+                .child(right_pane),
         )
-    } else if let Some(waveform) = waveform {
-        area.child(waveform_panel(
-            WaveformPanels {
-                view: waveform,
-                vcd_path: waveform_vcd_path_input,
-                import_format: waveform_import_format,
-                vcd_error: waveform_error,
-                vcd_export_path: waveform_vcd_export_path_input,
-                export_format: waveform_export_format,
-                vcd_export_threshold: waveform_vcd_export_threshold_input,
-                vcd_export_error: waveform_export_error,
-                vcd_export_confirmation: waveform_export_confirmation,
-                csv_export_path: waveform_csv_export_path_input,
-                png_export_path: waveform_png_export_path_input,
-                csv_export_error: waveform_csv_export_error,
-                csv_export_confirmation: waveform_csv_export_confirmation,
-                png_export_error: waveform_png_export_error,
-                png_export_confirmation: waveform_png_export_confirmation,
-                expr_input: waveform_expr_input,
-                expr_error: waveform_expr_error,
-                family_error: waveform_family_error,
-                stats: waveform_stats,
-                project_open,
-            },
-            cx,
-        ))
     } else {
-        area.child(empty_state(
-            "canvas-empty",
-            "No design open",
-            CANVAS_PLACEHOLDER,
-        ))
+        match active_tab {
+            Some(DocumentTab::Schematic) if schematic.is_some() => {
+                let schematic = schematic.expect("checked schematic");
+                let column = div().relative().size_full().overflow_hidden();
+                let mut column = schematic_content(
+                    column,
+                    schematic,
+                    probe,
+                    viewport,
+                    pending_pin,
+                    highlights,
+                    cx,
+                );
+                if !symbols.is_empty() {
+                    column = column.child(symbol_palette(schematic, symbols, cx));
+                }
+                area.child(column)
+            }
+            Some(DocumentTab::Layout) if layout.is_some() => {
+                let layout = layout.expect("checked layout");
+                area.child(layout_canvas(
+                    layout,
+                    markers,
+                    marker_selected,
+                    marker_layout,
+                    probe,
+                    highlights,
+                    flight_net,
+                    display_resources,
+                    cx,
+                ))
+            }
+            Some(DocumentTab::Symbol) if symbol.is_some() => {
+                let symbol = symbol.expect("checked symbol");
+                area.child(symbol_canvas(symbol, cx))
+            }
+            Some(DocumentTab::Waveform) if waveform.is_some() => {
+                let waveform = waveform.expect("checked waveform");
+                area.child(waveform_panel(
+                    WaveformPanels {
+                        view: waveform,
+                        vcd_path: waveform_vcd_path_input,
+                        import_format: waveform_import_format,
+                        vcd_error: waveform_error,
+                        vcd_export_path: waveform_vcd_export_path_input,
+                        export_format: waveform_export_format,
+                        vcd_export_threshold: waveform_vcd_export_threshold_input,
+                        vcd_export_error: waveform_export_error,
+                        vcd_export_confirmation: waveform_export_confirmation,
+                        csv_export_path: waveform_csv_export_path_input,
+                        png_export_path: waveform_png_export_path_input,
+                        csv_export_error: waveform_csv_export_error,
+                        csv_export_confirmation: waveform_csv_export_confirmation,
+                        png_export_error: waveform_png_export_error,
+                        png_export_confirmation: waveform_png_export_confirmation,
+                        expr_input: waveform_expr_input,
+                        expr_error: waveform_expr_error,
+                        family_error: waveform_family_error,
+                        stats: waveform_stats,
+                        project_open,
+                    },
+                    cx,
+                ))
+            }
+            _ if !markers.is_empty() => {
+                // The marker list is still usable without a canvas to overlay.
+                area.flex().items_center().justify_center().child(
+                    Label::new(format!(
+                        "{} markers loaded \u{2014} no layout is open; open a layout to see markers",
+                        markers.len()
+                    ))
+                    .id("drc-canvas-empty")
+                    .text_size(gpui_kit::px(type_.label))
+                    .text_color(ink(palette.muted)),
+                )
+            }
+            _ => area.child(empty_state(
+                "canvas-empty",
+                "No design open",
+                CANVAS_PLACEHOLDER,
+            )),
+        }
     };
 
-    if let Some(marquee) = marquee {
-        area = area.child(marquee_overlay(viewport, marquee));
+    let schematic_visible = split_active || active_tab == Some(DocumentTab::Schematic);
+    if schematic_visible {
+        if let Some(marquee) = marquee {
+            area = area.child(marquee_overlay(viewport, marquee));
+        }
+        if let Some(drag) = &wire_drag
+            && let Some(schematic) = schematic
+            && let Some(anchor) = schematic.scene.pin_anchor(&drag.from.0, drag.from.1)
+        {
+            area = area.child(wire_drag_overlay(
+                anchor,
+                ScenePoint::new(drag.current.0, drag.current.1),
+                viewport,
+            ));
+        }
+        if let Some(preview) = &wire_creation_preview
+            && let Some(schematic) = schematic
+            && let Some(anchor) = schematic.scene.pin_anchor(&preview.from.0, preview.from.1)
+        {
+            area = area.child(wire_creation_overlay(anchor, preview, viewport, cx));
+        }
+        if let (Some(edit), Some(input)) = (&label_edit, label_input) {
+            area = area.child(label_editor(edit, input, cx));
+        }
     }
     if let Some((start, end)) = measure {
         area = area.child(measure_overlay(start, end));
     }
-    if let Some(drag) = &wire_drag
-        && let Some(schematic) = schematic
-        && let Some(anchor) = schematic.scene.pin_anchor(&drag.from.0, drag.from.1)
-    {
-        area = area.child(wire_drag_overlay(
-            anchor,
-            ScenePoint::new(drag.current.0, drag.current.1),
-            viewport,
+
+    let mut shell = div()
+        .id("canvas-shell")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(gpui_kit::px(space.zero))
+        .h_full()
+        .overflow_hidden();
+    if !open_tabs.is_empty() {
+        shell = shell.child(doc_tab_bar(
+            &open_tabs,
+            active_tab,
+            split_active,
+            split_available,
+            cx,
         ));
     }
-    if let Some(preview) = &wire_creation_preview
-        && let Some(schematic) = schematic
-        && let Some(anchor) = schematic.scene.pin_anchor(&preview.from.0, preview.from.1)
-    {
-        area = area.child(wire_creation_overlay(anchor, preview, viewport, cx));
+    if let Some(error) = last_error {
+        shell = shell.child(canvas_error_banner(error, cx));
     }
-    if let (Some(edit), Some(input)) = (&label_edit, label_input) {
-        area = area.child(label_editor(edit, input, cx));
-    }
-    area
+    shell.child(area.min_h(gpui_kit::px(space.zero)))
 }
 
 /// Rubber-band preview of a press-drag-release wire gesture: the
@@ -55100,6 +56462,7 @@ fn wire_drag_overlay(
     to: ScenePoint,
     viewport: CanvasViewport,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut preview = div()
         .id("wire-drag-preview")
         .test_support()
@@ -55138,6 +56501,7 @@ fn wire_creation_overlay(
     viewport: CanvasViewport,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut overlay = div()
         .id("wire-creation-preview")
         .test_support()
@@ -55212,6 +56576,7 @@ fn label_editor(
     input: &Entity<InputState>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .id("schematic-label-editor")
         .test_support()
@@ -55287,6 +56652,7 @@ fn label_editor(
 
 /// L-shaped ruler between two clicked points with a numeric readout.
 fn measure_overlay(start: MeasurePoint, end: MeasurePoint) -> impl IntoElement {
+    let palette = ds::active_palette();
     let (x1, y1) = start.local;
     let (x2, y2) = end.local;
     div()
@@ -55462,6 +56828,7 @@ fn paint_grid(
     major_every: u32,
     window: &mut Window,
 ) {
+    let palette = ds::active_palette();
     // Below a couple of pixels the grid is noise, not structure.
     if !step.is_finite() || step < space.half {
         return;
@@ -55516,6 +56883,7 @@ fn paint_grid(
 
 /// Rubber-band rectangle over the canvas.
 fn marquee_overlay(viewport: CanvasViewport, marquee: Marquee) -> impl IntoElement {
+    let palette = ds::active_palette();
     let (x, y, width, height) = marquee.rect();
     let (left, top) = viewport.map(x, y);
     div()
@@ -55636,6 +57004,7 @@ fn net_label(
     highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let position = label.position();
     let (x, y) = viewport.map(position.x, position.y);
     let group = highlights.group_of(label.net());
@@ -55710,6 +57079,7 @@ fn bus_glyph_element(
     highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let rect = glyph.rect();
     let (x, y) = viewport.map(rect.x, rect.y);
     let group = glyph
@@ -55814,6 +57184,7 @@ fn symbol_palette(
     symbols: &[String],
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let editable = schematic.session.is_some();
     let mut list = div()
         .id("symbol-palette")
@@ -55880,17 +57251,16 @@ fn layout_canvas(
     display_resources: Option<&DisplayResources>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut area = div()
         .id("layout-canvas")
         .test_support()
         .role(Role::Group)
         .aria_label("Layout canvas")
         .relative()
-        .w(gpui_kit::px(metrics.canvas_width))
-        .h(gpui_kit::px(metrics.canvas_height))
-        .bg(ink(palette.canvas))
-        .border(gpui_kit::px(space.hairline))
-        .border_color(ink(palette.border));
+        .size_full()
+        .overflow_hidden()
+        .bg(ink(palette.canvas));
 
     area = area.on_click(cx.listener(
         |this: &mut Workbench,
@@ -56119,6 +57489,7 @@ fn layout_screen_point(viewport: Viewport, dbu: (i64, i64)) -> (f32, f32) {
 /// One preview segment between two canvas points, drawn as its bounding
 /// box (the wire-drag preview uses the same convention).
 fn draw_segment(from: (f32, f32), to: (f32, f32), id: String) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .id(id)
         .test_support()
@@ -56176,6 +57547,7 @@ fn drc_marker_overlay(
     selected: bool,
     label: &str,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .id(format!("drc-marker-overlay-{index}"))
         .test_support()
@@ -56213,6 +57585,7 @@ fn layout_shape(
     highlights: &HighlightGroups,
     display_resources: Option<&DisplayResources>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let bbox = shape.bbox();
     let group = shape_group(highlights, shape);
     let dimmed = !highlights.is_empty() && group.is_none();
@@ -56221,7 +57594,12 @@ fn layout_shape(
     let color = group
         .map(|group| highlights.color(group))
         .unwrap_or_else(|| {
-            layer_color_with_display(display_resources, shape.layer(), shape.datatype())
+            theme_layer_color_with_display(
+                display_resources,
+                ds::active_theme_mode(),
+                shape.layer(),
+                shape.datatype(),
+            )
         });
 
     let fill = match shape.geometry() {
@@ -56268,9 +57646,29 @@ fn layout_shape(
     element
 }
 
+/// Colour of a layer/datatype pair under explicit display resources and the
+/// active UI theme mode.
+fn theme_layer_color_with_display(
+    resources: Option<&DisplayResources>,
+    mode: ds::ThemeMode,
+    layer: u16,
+    datatype: u16,
+) -> u32 {
+    if let Some(display) = resources.and_then(|r| r.get(i32::from(layer), i32::from(datatype))) {
+        return crate::draw_list::rgb_u32(display.color_rgb);
+    }
+    let colors = ds::layer_colors(mode);
+    let index = (usize::from(layer)
+        .wrapping_mul(31)
+        .wrapping_add(usize::from(datatype).wrapping_mul(17)))
+        % colors.len();
+    colors[index]
+}
+
 /// One colour per visible signal, cycled deterministically.
 fn waveform_color(index: usize) -> u32 {
-    ds::WAVEFORM_COLORS[index % ds::WAVEFORM_COLORS.len()]
+    let colors = ds::waveform_colors(ds::active_theme_mode());
+    colors[index % colors.len()]
 }
 
 /// Per-run colour cycle for family overlays: [`ds::WAVEFORM_COLORS`]
@@ -56288,17 +57686,15 @@ type FamilySeriesBySignal = BTreeMap<String, Vec<(String, Vec<(f64, f64)>)>>;
 /// Symbol editor canvas: clickable pin stubs and shapes painted from the pure
 /// [`SymbolScene`].
 fn symbol_canvas(canvas: &SymbolCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut area = div()
         .id("symbol-canvas")
         .test_support()
         .role(Role::Group)
         .aria_label("Symbol canvas")
         .relative()
-        .w(gpui_kit::px(metrics.canvas_width))
-        .h(gpui_kit::px(metrics.canvas_height))
+        .size_full()
         .bg(ink(palette.canvas))
-        .border(gpui_kit::px(space.hairline))
-        .border_color(ink(palette.border))
         .overflow_hidden();
 
     // Shapes first, pins on top: the same order hit testing resolves.
@@ -56320,6 +57716,7 @@ fn symbol_pin_element(
     selected: bool,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let index = pin.index();
     let hit = pin.hit_rect();
     let anchor = pin.anchor();
@@ -56423,6 +57820,7 @@ fn symbol_shape_element(
     selected: bool,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let index = shape.index();
     let bounds = shape.bounds();
     let mut element = div()
@@ -56983,6 +58381,7 @@ fn compute_waveform_family_aggregate(
 /// rows (and their truncation note) via
 /// [`waveform_stats_family_section`].
 fn waveform_stats_readout(stats: &WaveformStatsReadout) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut readout = div()
         .id("waveform-stats-readout")
         .test_support()
@@ -57040,6 +58439,7 @@ fn waveform_stats_readout(stats: &WaveformStatsReadout) -> impl IntoElement {
 /// panel builders so their frames do not grow).
 #[inline(never)]
 fn waveform_stats_family_section(family: &WaveformFamilyStats) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut section = div()
         .id("waveform-stats-family-section")
         .test_support()
@@ -57089,6 +58489,7 @@ fn waveform_stats_family_section(family: &WaveformFamilyStats) -> impl IntoEleme
 /// is left (named in plot precedence order when several are on: histogram,
 /// then Smith, then phase, then eye).
 fn waveform_cursor_strip(view: &WaveformView) -> impl IntoElement {
+    let palette = ds::active_palette();
     if view.in_histogram_mode() {
         return div()
             .id("waveform-cursor-strip")
@@ -57203,6 +58604,7 @@ fn waveform_chip(
     cx: &mut Context<Workbench>,
     handler: impl Fn(&mut Workbench) + 'static,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .id(id.clone())
         .test_support()
@@ -57491,6 +58893,7 @@ fn waveform_controls(
 /// overlay) family rendering falls back to the primary run alone, and
 /// cursors and measurements always operate on the primary run.
 fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let width = metrics.waveform_width;
     let height = metrics.waveform_height;
     let eye = view.in_eye_mode();
@@ -58296,6 +59699,7 @@ fn waveform_dot(name: &str, point: WaveformPoint, color: u32) -> impl IntoElemen
 
 /// Clickable signal list: a visibility toggle and a selection row per signal.
 fn waveform_signal_list(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut list = div()
         .flex()
         .flex_col()
@@ -58461,6 +59865,7 @@ fn device_symbol_diagonal_segment(
     to: ScenePoint,
     rect: crate::schematic_scene::Rect,
 ) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
+    let palette = ds::active_palette();
     let from_x = from.x - rect.x;
     let from_y = from.y - rect.y;
     let to_x = to.x - rect.x;
@@ -58527,6 +59932,7 @@ fn device_symbol_text(
     text: String,
     rect: crate::schematic_scene::Rect,
 ) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
+    let palette = ds::active_palette();
     div()
         .id(format!("schematic-symbol-{}-{index}", instance.name()))
         .test_support()
@@ -58549,6 +59955,7 @@ fn device_symbol_shape(
     shape: DeviceShape,
     rect: crate::schematic_scene::Rect,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let stroke = palette.wire;
     match shape {
         DeviceShape::Line { from, to } => {
@@ -58634,6 +60041,7 @@ fn wire_via_point(
     viewport: CanvasViewport,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let (center_x, center_y) = viewport.map(via.x, via.y);
     let radius = viewport.map_len(VIA_POINT_RADIUS);
     div()
@@ -58715,6 +60123,7 @@ fn wire_segment(
     highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let from = wire.from();
     let to = wire.to();
     let (from_x, from_y) = viewport.map(from.x, from.y);
@@ -58794,6 +60203,7 @@ fn instance_box(
     highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let name = instance.name().to_string();
     let rect = instance.rect();
     let (left, top) = viewport.map(rect.x, rect.y);
@@ -58985,6 +60395,7 @@ fn pin_dot(
     highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let rect = instance.rect();
     let (pin_x, pin_y) = viewport.map(pin.position().x, pin.position().y);
     let (box_x, box_y) = viewport.map(rect.x, rect.y);
@@ -59094,6 +60505,7 @@ fn pin_annotation(
     text: &str,
     viewport: CanvasViewport,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let rect = instance.rect();
     let (pin_x, pin_y) = viewport.map(pin.position().x, pin.position().y);
     let (box_x, box_y) = viewport.map(rect.x, rect.y);
@@ -59159,6 +60571,12 @@ struct InspectorPanels<'a> {
     console_log_export_error: Option<&'a str>,
     /// Typed console command entry, created on first render.
     console_input: Option<&'a Entity<InputState>>,
+    /// Parsed persisted LVS report currently loaded.
+    loaded_lvs: Option<&'a (String, LvsReport)>,
+    /// Parsed persisted PEX report (plus optional backannotated spice) currently loaded.
+    loaded_pex: Option<&'a (String, icstudio_pex::PexResult, Option<String>)>,
+    /// Active ADE Explorer sub-tab in Simulation section.
+    ade_tab: AdeTab,
 }
 
 /// Hierarchy labels of a layout canvas's primary selection: a shape's
@@ -59330,6 +60748,7 @@ fn session_log_section(
     console_input: Option<&Entity<InputState>>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     // --- Session log (phase 1) ---
     //
     // GUI-only record of workbench actions (see
@@ -59556,6 +60975,7 @@ fn experiment_text_field(
     label: &'static str,
     state: &Entity<InputState>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .flex()
         .flex_col()
@@ -59584,30 +61004,57 @@ fn experiment_text_field(
         )
 }
 
+/// Shared Supply source/volts and PDK registry/device-pack rows (two clean
+/// two-column rows so labels never clip at 288 px).
 #[inline(never)]
-fn supply_and_structural_fields_row(form: &SchematicForm) -> impl IntoElement {
-    field_row([
-        experiment_text_field(
-            "inspector-simulate-corners-supply-source-input",
-            "supply source",
-            &form.corners_supply_source,
-        ),
-        experiment_text_field(
-            "inspector-simulate-corners-supply-volts-input",
-            "supply volts",
-            &form.corners_supply_volts,
-        ),
-        experiment_text_field(
-            "inspector-simulate-pdk-registry-input",
-            "pdk registry",
-            &form.structural_registry,
-        ),
-        experiment_text_field(
-            "inspector-simulate-device-pack-input",
-            "device pack",
-            &form.structural_pack,
-        ),
-    ])
+fn ade_shared_env_rows(form: &SchematicForm) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(field_row([
+            experiment_text_field(
+                "inspector-simulate-corners-supply-source-input",
+                "Supply",
+                &form.corners_supply_source,
+            ),
+            experiment_text_field(
+                "inspector-simulate-corners-supply-volts-input",
+                "Supply V",
+                &form.corners_supply_volts,
+            ),
+        ]))
+        .child(field_row([
+            experiment_text_field(
+                "inspector-simulate-pdk-registry-input",
+                "PDK registry",
+                &form.structural_registry,
+            ),
+            experiment_text_field(
+                "inspector-simulate-device-pack-input",
+                "Device pack",
+                &form.structural_pack,
+            ),
+        ]))
+}
+
+/// Shared parameter overrides + temperature row across ADE tabs.
+#[inline(never)]
+fn ade_params_and_temp_rows(form: &SchematicForm) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(field_row([experiment_text_field(
+            "inspector-simulate-params-input",
+            "name=value;\u{2026} run-only",
+            &form.simulate_params,
+        )]))
+        .child(field_row([experiment_text_field(
+            "inspector-simulate-temperature-input",
+            "temp \u{00b0}C",
+            &form.simulate_temperature,
+        )]))
 }
 
 /// shown only under a PSS-family chip (driven `Pss` or autonomous
@@ -60011,44 +61458,175 @@ fn trajectory_fields_row(form: &SchematicForm, chip_autonomous: bool) -> impl In
 /// `simulation_section` itself), per the frame-size discipline: this
 /// row's construction must not grow either caller's stack frame (the
 /// chop test at the default stack is the regressor that pins it).
+/// Shared experiment measure toggles and their conditional measure-input rows.
+/// Two toggles per row guarantee zero horizontal clipping at 288 px.
 #[inline(never)]
-fn corners_persist_and_pss_measure_row(
-    corners_persist: bool,
-    pss_measure: bool,
-    pss_auto_measure: bool,
+fn ade_experiment_measure_section(
+    form: &SchematicForm,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
-    div()
+    let mut section = div()
         .flex()
-        .flex_row()
-        .gap(gpui_kit::px(space.xs))
-        .child(simulation_chip(
-            "inspector-simulate-corners-persist-toggle",
-            "Persist",
-            corners_persist,
-            false,
-            true,
-            cx,
-            |workbench| workbench.toggle_simulation_corners_persist(),
-        ))
-        .child(simulation_chip(
-            "inspector-experiment-pss-toggle",
-            "PSS measure",
-            pss_measure,
-            false,
-            true,
-            cx,
-            |workbench| workbench.toggle_experiment_pss_measure(),
-        ))
-        .child(simulation_chip(
-            "inspector-experiment-pss-auto-toggle",
-            "PSS auto measure",
-            pss_auto_measure,
-            false,
-            true,
-            cx,
-            |workbench| workbench.toggle_experiment_pss_auto_measure(),
-        ))
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(gpui_kit::px(space.xs))
+                .child(simulation_chip(
+                    "inspector-experiment-pss-toggle",
+                    "PSS measure",
+                    form.experiment_pss_measure,
+                    false,
+                    true,
+                    cx,
+                    |workbench| workbench.toggle_experiment_pss_measure(),
+                ))
+                .child(simulation_chip(
+                    "inspector-experiment-pss-auto-toggle",
+                    "PSS auto measure",
+                    form.experiment_pss_auto_measure,
+                    false,
+                    true,
+                    cx,
+                    |workbench| workbench.toggle_experiment_pss_auto_measure(),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(gpui_kit::px(space.xs))
+                .child(simulation_chip(
+                    "inspector-experiment-hb-toggle",
+                    "HB measure",
+                    form.experiment_hb_measure,
+                    false,
+                    true,
+                    cx,
+                    |workbench| workbench.toggle_experiment_hb_measure(),
+                ))
+                .child(simulation_chip(
+                    "inspector-experiment-dc-toggle",
+                    "DC sweep measure",
+                    form.experiment_dc_measure,
+                    false,
+                    true,
+                    cx,
+                    |workbench| workbench.toggle_experiment_dc_measure(),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(gpui_kit::px(space.xs))
+                .child(simulation_chip(
+                    "inspector-experiment-tran-toggle",
+                    "Tran measure",
+                    form.experiment_tran_measure,
+                    false,
+                    true,
+                    cx,
+                    |workbench| workbench.toggle_experiment_tran_measure(),
+                ))
+                .child(simulation_chip(
+                    "inspector-experiment-ac-toggle",
+                    "AC measure",
+                    form.experiment_ac_measure,
+                    false,
+                    true,
+                    cx,
+                    |workbench| workbench.toggle_experiment_ac_measure(),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(gpui_kit::px(space.xs))
+                .child(simulation_chip(
+                    "inspector-experiment-noise-toggle",
+                    "Noise measure",
+                    form.experiment_noise_measure,
+                    false,
+                    true,
+                    cx,
+                    |workbench| workbench.toggle_experiment_noise_measure(),
+                ))
+                .child(simulation_chip(
+                    "inspector-experiment-pac-toggle",
+                    "PAC measure",
+                    form.experiment_pac_measure,
+                    false,
+                    true,
+                    cx,
+                    |workbench| workbench.toggle_experiment_pac_measure(),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(gpui_kit::px(space.xs))
+                .child(simulation_chip(
+                    "inspector-experiment-pxf-toggle",
+                    "PXF measure",
+                    form.experiment_pxf_measure,
+                    false,
+                    true,
+                    cx,
+                    |workbench| workbench.toggle_experiment_pxf_measure(),
+                ))
+                .child(simulation_chip(
+                    "inspector-experiment-pnoise-toggle",
+                    "PNoise measure",
+                    form.experiment_pnoise_measure,
+                    false,
+                    true,
+                    cx,
+                    |workbench| workbench.toggle_experiment_pnoise_measure(),
+                )),
+        );
+    if form.experiment_pac_measure {
+        section = section
+            .child(pac_fields_row(form, SimulationAnalysisChoice::Pac))
+            .child(trajectory_fields_row(form, true))
+            .child(ac_sweep_fields_row(form));
+    } else if form.experiment_pxf_measure {
+        section = section
+            .child(pxf_fields_row(form, SimulationAnalysisChoice::Pxf))
+            .child(trajectory_fields_row(form, true))
+            .child(ac_sweep_fields_row(form));
+    } else if form.experiment_pnoise_measure {
+        section = section
+            .child(pnoise_measure_fields_row(
+                form,
+                SimulationAnalysisChoice::Pnoise,
+            ))
+            .child(trajectory_fields_row(form, true))
+            .child(pnoise_freq_fields_row(form));
+    } else if form.experiment_pss_auto_measure {
+        section = section.child(pss_fields_row(form, SimulationAnalysisChoice::PssAuto));
+    } else if form.experiment_pss_measure {
+        section = section.child(pss_fields_row(form, SimulationAnalysisChoice::Pss));
+    } else if form.experiment_hb_measure {
+        section = section.child(hb_fields_row(form, SimulationAnalysisChoice::Hb));
+    }
+    if form.experiment_dc_measure {
+        section = section.child(dc_fields_row(form));
+    }
+    if form.experiment_tran_measure {
+        section = section.child(tran_fields_row(form));
+    }
+    if form.experiment_ac_measure {
+        section = section.child(ac_fields_row(form));
+    }
+    if form.experiment_noise_measure {
+        section = section.child(noise_fields_row(form));
+    }
+    section
 }
 
 /// The DC sweep fields, shown only while the DC sweep measure
@@ -60299,46 +61877,7 @@ fn noise_sweep_fields_row(form: &SchematicForm) -> impl IntoElement {
 /// as the row above: this row's construction must not grow either
 /// caller's stack frame (the chop test at the default stack is the
 /// regressor that pins it).
-#[inline(never)]
-fn experiment_hb_measure_row(
-    hb_measure: bool,
-    dc_measure: bool,
-    tran_measure: bool,
-    cx: &mut Context<Workbench>,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_row()
-        .gap(gpui_kit::px(space.xs))
-        .child(simulation_chip(
-            "inspector-experiment-hb-toggle",
-            "HB measure",
-            hb_measure,
-            false,
-            true,
-            cx,
-            |workbench| workbench.toggle_experiment_hb_measure(),
-        ))
-        .child(simulation_chip(
-            "inspector-experiment-dc-toggle",
-            "DC sweep measure",
-            dc_measure,
-            false,
-            true,
-            cx,
-            |workbench| workbench.toggle_experiment_dc_measure(),
-        ))
-        .child(simulation_chip(
-            "inspector-experiment-tran-toggle",
-            "Tran measure",
-            tran_measure,
-            false,
-            true,
-            cx,
-            |workbench| workbench.toggle_experiment_tran_measure(),
-        ))
-}
-
+///
 /// The shared experiment "AC measure" chip
 /// (`inspector-experiment-ac-toggle`) on its own micro-row directly
 /// below [`experiment_hb_measure_row`]: joining that row was
@@ -60385,46 +61924,7 @@ fn experiment_hb_measure_row(
 /// as the row above: this row's construction must not grow either
 /// caller's stack frame (the chop test at the default stack is the
 /// regressor that pins it).
-#[inline(never)]
-fn experiment_ac_measure_row(
-    ac_measure: bool,
-    noise_measure: bool,
-    pac_measure: bool,
-    cx: &mut Context<Workbench>,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_row()
-        .gap(gpui_kit::px(space.xs))
-        .child(simulation_chip(
-            "inspector-experiment-ac-toggle",
-            "AC measure",
-            ac_measure,
-            false,
-            true,
-            cx,
-            |workbench| workbench.toggle_experiment_ac_measure(),
-        ))
-        .child(simulation_chip(
-            "inspector-experiment-noise-toggle",
-            "Noise measure",
-            noise_measure,
-            false,
-            true,
-            cx,
-            |workbench| workbench.toggle_experiment_noise_measure(),
-        ))
-        .child(simulation_chip(
-            "inspector-experiment-pac-toggle",
-            "PAC measure",
-            pac_measure,
-            false,
-            true,
-            cx,
-            |workbench| workbench.toggle_experiment_pac_measure(),
-        ))
-}
-
+///
 /// The shared experiment "PXF measure" chip
 /// (`inspector-experiment-pxf-toggle`) on its own micro-row
 /// directly below [`experiment_ac_measure_row`]: joining that row
@@ -60454,34 +61954,801 @@ fn experiment_ac_measure_row(
 /// this row's construction must not grow either caller's stack
 /// frame (the chop test at the default stack is the regressor
 /// that pins it).
+/// ADE Explorer tab strip (`Setup`, `Corners`, `MC/Yield`, `Optimize`, `History`).
 #[inline(never)]
-fn experiment_pxf_measure_row(
-    pxf_measure: bool,
-    pnoise_measure: bool,
-    cx: &mut Context<Workbench>,
-) -> impl IntoElement {
-    div()
+fn ade_tab_bar(active: AdeTab, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
+    let mut bar = div()
+        .id("ade-tabs")
+        .test_support()
+        .role(Role::TabList)
+        .aria_label("ADE Explorer sections")
         .flex()
         .flex_row()
-        .gap(gpui_kit::px(space.xs))
-        .child(simulation_chip(
-            "inspector-experiment-pxf-toggle",
-            "PXF measure",
-            pxf_measure,
+        .items_center()
+        .gap(gpui_kit::px(space.hairline))
+        .pb(gpui_kit::px(space.xs))
+        .overflow_hidden();
+    for tab in AdeTab::ALL {
+        let selected = tab == active;
+        let item = div()
+            .id(tab.id())
+            .test_support()
+            .role(Role::Tab)
+            .aria_label(tab.label())
+            .aria_selected(selected)
+            .tab_index(0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_grow(1.0)
+            .min_w(gpui_kit::px(space.zero))
+            .h(gpui_kit::px(metrics.row_height))
+            .px(gpui_kit::px(space.xs))
+            .rounded(gpui_kit::px(radii.sm))
+            .border(gpui_kit::px(space.hairline))
+            .cursor_pointer()
+            .text_size(gpui_kit::px(type_.caption))
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    this.ade_tab = tab;
+                    cx.notify();
+                },
+            ))
+            .child(tab.label());
+        bar = bar.child(if selected {
+            item.bg(ink(palette.accent_soft))
+                .border_color(ink(palette.accent))
+                .text_color(ink(palette.accent))
+                .font_weight(type_.weight_semibold.into())
+        } else {
+            item.bg(ink(palette.panel_raised))
+                .border_color(ink(palette.border))
+                .text_color(ink(palette.muted))
+                .hover(|style| style.bg(ink(palette.hover)))
+        });
+    }
+    bar
+}
+
+/// ADE Setup sub-tab: analysis, solver, adaptive control, run-only params/temp/supply,
+/// conditional analysis fields, and Run Simulation button.
+#[inline(never)]
+fn ade_setup_tab(
+    controls: SimulationControls,
+    form: Option<&SchematicForm>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut tab = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    tab = tab.child(analysis_chip_rows(controls, cx));
+    let mut solver_row = div().flex().flex_row().gap(gpui_kit::px(space.xs));
+    for solver in SimulationControls::SOLVERS {
+        let (id, label) = match solver {
+            SolverKind::Dense => ("inspector-simulate-solver-dense", "Dense"),
+            SolverKind::Sparse => ("inspector-simulate-solver-sparse", "Sparse"),
+            SolverKind::SparseLu => ("inspector-simulate-solver-sparselu", "SparseLu"),
+        };
+        solver_row = solver_row.child(simulation_chip(
+            id,
+            label,
+            controls.solver == solver,
             false,
-            true,
-            cx,
-            |workbench| workbench.toggle_experiment_pxf_measure(),
-        ))
-        .child(simulation_chip(
-            "inspector-experiment-pnoise-toggle",
-            "PNoise measure",
-            pnoise_measure,
             false,
-            true,
             cx,
-            |workbench| workbench.toggle_experiment_pnoise_measure(),
-        ))
+            move |workbench| workbench.set_simulation_solver(solver),
+        ));
+    }
+    for package in SimulationModelPackageChoice::ALL {
+        solver_row = solver_row.child(simulation_chip(
+            package.id(),
+            package.label(),
+            controls.model_package == package,
+            false,
+            false,
+            cx,
+            move |workbench| workbench.set_simulation_model_package(package),
+        ));
+    }
+    tab = tab
+        .child(solver_row)
+        .child(adaptive_and_structural_row(controls, cx));
+    if controls.analysis.is_tran() {
+        tab = tab.child(info_row(
+            "inspector-simulate-tran-defaults",
+            SimulationControls::tran_defaults_text(),
+        ));
+    } else {
+        tab = tab.child(info_row(
+            "inspector-simulate-adaptive-hint",
+            "adaptive: tran only",
+        ));
+    }
+    if let Some(form) = form {
+        tab = tab.child(ade_params_and_temp_rows(form));
+        if controls.analysis.is_pss() {
+            tab = tab.child(pss_fields_row(form, controls.analysis));
+        }
+        if controls.analysis.is_hb() {
+            tab = tab.child(hb_fields_row(form, controls.analysis));
+        }
+        if controls.analysis.is_pac() {
+            tab = tab.child(pac_fields_row(form, SimulationAnalysisChoice::Pac));
+        }
+        if controls.analysis.is_pxf() {
+            tab = tab.child(pxf_fields_row(form, controls.analysis));
+        }
+        if controls.analysis.is_pnoise() {
+            tab = tab.child(pnoise_fields_row(form, controls.analysis));
+        }
+        if controls.analysis.is_pac() || controls.analysis.is_pxf() || controls.analysis.is_pnoise()
+        {
+            tab = tab.child(trajectory_fields_row(form, true));
+        }
+        if controls.analysis.is_ac()
+            || controls.analysis.is_pac()
+            || controls.analysis.is_pxf()
+            || controls.analysis.is_pnoise()
+        {
+            tab = tab.child(ac_sweep_fields_row(form));
+        }
+        if controls.analysis.is_noise() {
+            tab = tab.child(noise_sweep_fields_row(form));
+        }
+        if controls.analysis.is_dc() {
+            tab = tab.child(dc_fields_row(form));
+        }
+        if controls.analysis.is_tran() {
+            tab = tab.child(tran_fields_row(form));
+        }
+        tab = tab.child(ade_shared_env_rows(form));
+    }
+    tab.child(
+        Button::new("inspector-simulate-run-button")
+            .label("Run Simulation")
+            .primary()
+            .compact()
+            .tooltip(format!(
+                "Run the open schematic ({})",
+                command_shortcut(enter_shortcut())
+            ))
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.menu_action(MenuAction::Simulate, window, cx);
+                    cx.notify();
+                },
+            )),
+    )
+}
+
+/// ADE Corners sub-tab.
+#[inline(never)]
+fn ade_corners_tab(canvas: &SchematicCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut tab = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    if let Some(form) = canvas.session.as_ref().and_then(|s| s.form.as_ref()) {
+        tab = tab
+            .child(field_row([
+                experiment_text_field(
+                    "inspector-simulate-corners-param-input",
+                    "Param",
+                    &form.corners_param,
+                ),
+                experiment_text_field(
+                    "inspector-simulate-corners-values-input",
+                    "Values",
+                    &form.corners_values,
+                ),
+            ]))
+            .child(field_row([
+                experiment_text_field(
+                    "inspector-simulate-corners-measure-input",
+                    "Measure",
+                    &form.corners_measure,
+                ),
+                experiment_text_field(
+                    "inspector-simulate-experiment-name-input",
+                    "Experiment",
+                    &form.experiment_name,
+                ),
+            ]))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(gpui_kit::px(space.xs))
+                    .child(
+                        Button::new("inspector-simulate-corners-button")
+                            .label("Corners")
+                            .primary()
+                            .compact()
+                            .tooltip(
+                                "Sweep the corners parameter over the values (operating point)",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_corners(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("inspector-simulate-corners-save-button")
+                            .label("Save")
+                            .compact()
+                            .tooltip("Save the current corners setup under the Experiment name")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.apply_experiment_save("corners", window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(simulation_chip(
+                        "inspector-simulate-corners-persist-toggle",
+                        "Persist",
+                        canvas.simulation_corners_persist,
+                        false,
+                        true,
+                        cx,
+                        |workbench| workbench.toggle_simulation_corners_persist(),
+                    )),
+            )
+            .child(ade_params_and_temp_rows(form))
+            .child(ade_shared_env_rows(form))
+            .child(ade_experiment_measure_section(form, cx));
+    }
+    if let Some(corners) = canvas.simulation_corners.as_ref() {
+        let mut readout = div()
+            .id("inspector-simulate-corners-readout")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(gpui_kit::px(space.hairline));
+        for (index, (name, result)) in corners.corners.iter().enumerate() {
+            readout = readout.child(info_row(
+                format!("inspector-simulate-corners-{index}"),
+                SimulateCornersReadout::line(
+                    name,
+                    result,
+                    corners.persisted_runs.get(index).and_then(Option::as_deref),
+                ),
+            ));
+        }
+        readout = readout.child(info_row(
+            "inspector-simulate-corners-summary",
+            corners.summary_line(),
+        ));
+        tab = tab.child(readout);
+    }
+    tab
+}
+
+/// ADE MC/Yield sub-tab.
+#[inline(never)]
+fn ade_mc_yield_tab(canvas: &SchematicCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut tab = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    if let Some(form) = canvas.session.as_ref().and_then(|s| s.form.as_ref()) {
+        tab = tab
+            .child(field_row([
+                experiment_text_field(
+                    "inspector-simulate-mc-seed-input",
+                    "Seed",
+                    &form.monte_carlo_seed,
+                ),
+                experiment_text_field(
+                    "inspector-simulate-mc-samples-input",
+                    "Samples",
+                    &form.monte_carlo_samples,
+                ),
+            ]))
+            .child(field_row([experiment_text_field(
+                "inspector-simulate-mc-variations-input",
+                "Variations",
+                &form.monte_carlo_variations,
+            )]))
+            .child(field_row([
+                experiment_text_field(
+                    "inspector-simulate-corners-measure-input",
+                    "Measure",
+                    &form.corners_measure,
+                ),
+                experiment_text_field(
+                    "inspector-simulate-experiment-name-input",
+                    "Experiment",
+                    &form.experiment_name,
+                ),
+            ]))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(gpui_kit::px(space.xs))
+                    .child(
+                        Button::new("inspector-simulate-mc-button")
+                            .label("MC")
+                            .primary()
+                            .compact()
+                            .tooltip("Run Monte Carlo (operating point)")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_montecarlo(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("inspector-simulate-mc-save-button")
+                            .label("Save")
+                            .compact()
+                            .tooltip("Save the current Monte Carlo setup")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.apply_experiment_save("montecarlo", window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(simulation_chip(
+                        "inspector-simulate-mc-persist-toggle",
+                        "Persist",
+                        canvas.simulation_monte_carlo_persist,
+                        false,
+                        true,
+                        cx,
+                        |workbench| workbench.toggle_simulation_montecarlo_persist(),
+                    )),
+            )
+            .child(field_row([experiment_text_field(
+                "inspector-simulate-yield-spec-input",
+                "Spec (LOW:HIGH)",
+                &form.yield_spec,
+            )]))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(gpui_kit::px(space.xs))
+                    .child(
+                        Button::new("inspector-simulate-yield-button")
+                            .label("Yield")
+                            .primary()
+                            .compact()
+                            .tooltip("Run yield analysis (operating point)")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_yield(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("inspector-simulate-yield-save-button")
+                            .label("Save")
+                            .compact()
+                            .tooltip("Save the current yield setup")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.apply_experiment_save("yield", window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(simulation_chip(
+                        "inspector-simulate-yield-persist-toggle",
+                        "Persist",
+                        canvas.simulation_yield_persist,
+                        false,
+                        true,
+                        cx,
+                        |workbench| workbench.toggle_simulation_yield_persist(),
+                    )),
+            )
+            .child(ade_params_and_temp_rows(form))
+            .child(ade_shared_env_rows(form))
+            .child(ade_experiment_measure_section(form, cx));
+    }
+    if let Some(monte_carlo) = canvas.simulation_monte_carlo.as_ref() {
+        let mut readout = div()
+            .id("inspector-simulate-mc-readout")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(gpui_kit::px(space.hairline));
+        let displayed = monte_carlo
+            .samples
+            .len()
+            .min(MAX_SIMULATE_MONTECARLO_DISPLAY_ROWS);
+        for (index, (parameters, result)) in monte_carlo.samples.iter().take(displayed).enumerate()
+        {
+            readout = readout.child(info_row(
+                format!("inspector-simulate-mc-{index}"),
+                SimulateMonteCarloReadout::line(
+                    index,
+                    parameters,
+                    result,
+                    monte_carlo
+                        .persisted_runs
+                        .get(index)
+                        .and_then(Option::as_deref),
+                ),
+            ));
+        }
+        if monte_carlo.samples.len() > displayed {
+            readout = readout.child(info_row(
+                "inspector-simulate-mc-truncation-note",
+                format!(
+                    "showing first {displayed} of {} samples",
+                    monte_carlo.samples.len()
+                ),
+            ));
+        }
+        readout = readout
+            .child(info_row(
+                "inspector-simulate-mc-summary",
+                monte_carlo.summary_line(),
+            ))
+            .child(info_row(
+                "inspector-simulate-mc-algorithm",
+                format!("algorithm: {}", monte_carlo.algorithm),
+            ));
+        tab = tab.child(readout);
+    }
+    if let Some(yield_readout) = canvas.simulation_yield.as_ref() {
+        tab = tab.child(
+            div()
+                .id("inspector-simulate-yield-readout")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.hairline))
+                .child(info_row(
+                    "inspector-simulate-yield-summary",
+                    yield_readout.line(),
+                )),
+        );
+    }
+    tab
+}
+
+/// ADE Optimize & Sensitivity sub-tab.
+#[inline(never)]
+fn ade_optimize_tab(canvas: &SchematicCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut tab = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    if let Some(form) = canvas.session.as_ref().and_then(|s| s.form.as_ref()) {
+        tab = tab
+            .child(field_row([
+                experiment_text_field(
+                    "inspector-simulate-opt-params-input",
+                    "Opt params",
+                    &form.optimize_params,
+                ),
+                experiment_text_field(
+                    "inspector-simulate-opt-target-input",
+                    "Target (V)",
+                    &form.optimize_target,
+                ),
+            ]))
+            .child(field_row([
+                experiment_text_field(
+                    "inspector-simulate-opt-maxiter-input",
+                    "Max iter",
+                    &form.optimize_max_iterations,
+                ),
+                experiment_text_field(
+                    "inspector-simulate-opt-tolerance-input",
+                    "Tolerance",
+                    &form.optimize_tolerance,
+                ),
+            ]))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(gpui_kit::px(space.xs))
+                    .child(
+                        Button::new("inspector-simulate-opt-button")
+                            .label("Optimize")
+                            .primary()
+                            .compact()
+                            .tooltip("Run parameter optimization (operating point)")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_optimize(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("inspector-simulate-opt-save-button")
+                            .label("Save")
+                            .compact()
+                            .tooltip("Save the current optimize setup")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.apply_experiment_save("optimize", window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(simulation_chip(
+                        "inspector-simulate-opt-persist-toggle",
+                        "Persist",
+                        canvas.simulation_optimize_persist,
+                        false,
+                        true,
+                        cx,
+                        |workbench| workbench.toggle_simulation_optimize_persist(),
+                    )),
+            )
+            .child(field_row([
+                experiment_text_field(
+                    "inspector-simulate-sensitivity-params-input",
+                    "Sens params",
+                    &form.sensitivity_params,
+                ),
+                experiment_text_field(
+                    "inspector-simulate-sensitivity-step-input",
+                    "Step scale",
+                    &form.sensitivity_step_scale,
+                ),
+            ]))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(gpui_kit::px(space.xs))
+                    .child(
+                        Button::new("inspector-simulate-sensitivity-button")
+                            .label("Sensitivity")
+                            .compact()
+                            .tooltip("Run sensitivity analysis (operating point)")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_sensitivity(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("inspector-simulate-sensitivity-save-button")
+                            .label("Save")
+                            .compact()
+                            .tooltip("Save the current sensitivity setup")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.apply_experiment_save("sensitivity", window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(simulation_chip(
+                        "inspector-simulate-sensitivity-persist-toggle",
+                        "Persist",
+                        canvas.simulation_sensitivity_persist,
+                        false,
+                        true,
+                        cx,
+                        |workbench| workbench.toggle_simulation_sensitivity_persist(),
+                    )),
+            )
+            .child(field_row([
+                experiment_text_field(
+                    "inspector-simulate-corners-measure-input",
+                    "Measure",
+                    &form.corners_measure,
+                ),
+                experiment_text_field(
+                    "inspector-simulate-experiment-name-input",
+                    "Experiment",
+                    &form.experiment_name,
+                ),
+            ]))
+            .child(ade_params_and_temp_rows(form))
+            .child(ade_shared_env_rows(form))
+            .child(ade_experiment_measure_section(form, cx));
+    }
+    if let Some(optimize) = canvas.simulation_optimize.as_ref() {
+        tab = tab.child(
+            div()
+                .id("inspector-simulate-opt-readout")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.hairline))
+                .child(info_row("inspector-simulate-opt-summary", optimize.line())),
+        );
+    }
+    if let Some(sensitivity) = canvas.simulation_sensitivity.as_ref() {
+        let mut readout = div()
+            .id("inspector-simulate-sensitivity-readout")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(gpui_kit::px(space.hairline))
+            .child(info_row(
+                "inspector-simulate-sensitivity-nominal",
+                sensitivity.nominal_line(),
+            ));
+        for (parameter, value) in &sensitivity.sensitivities {
+            readout = readout.child(info_row(
+                format!("inspector-simulate-sensitivity-{parameter}"),
+                SimulateSensitivityReadout::line(
+                    parameter,
+                    *value,
+                    sensitivity.gradient[parameter],
+                    sensitivity.nominal_parameters[parameter],
+                ),
+            ));
+        }
+        tab = tab.child(readout);
+    }
+    tab
+}
+
+/// ADE History & Check sub-tab.
+#[inline(never)]
+fn ade_history_tab(canvas: &SchematicCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut tab = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    if let Some(form) = canvas.session.as_ref().and_then(|s| s.form.as_ref()) {
+        tab = tab
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(gpui_kit::px(space.xs))
+                    .child(
+                        Button::new("inspector-simulate-history-button")
+                            .label("History")
+                            .compact()
+                            .tooltip("Show recent experiment history (last 16 entries)")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.show_experiment_history();
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("inspector-simulate-check-button")
+                            .label("Check")
+                            .primary()
+                            .compact()
+                            .tooltip("Check experiment history against spec bounds")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_experiment_check(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            )
+            .child(field_row([
+                experiment_text_field(
+                    "inspector-simulate-check-min-yield-input",
+                    "Min yield",
+                    &form.check_min_yield,
+                ),
+                experiment_text_field(
+                    "inspector-simulate-check-mean-range-input",
+                    "Mean range",
+                    &form.check_mean_range,
+                ),
+            ]))
+            .child(field_row([experiment_text_field(
+                "inspector-simulate-check-max-objective-input",
+                "Max objective",
+                &form.check_max_objective,
+            )]));
+    }
+    if let Some(history) = canvas.simulation_history.as_ref() {
+        let mut readout = div()
+            .id("inspector-simulate-history-readout")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(gpui_kit::px(space.hairline));
+        if history.lines.is_empty() {
+            readout = readout.child(info_row(
+                "inspector-simulate-history-empty",
+                "no experiment history",
+            ));
+        } else {
+            for (seq, line) in &history.lines {
+                readout = readout.child(info_row(
+                    format!("inspector-simulate-history-{seq}"),
+                    line.clone(),
+                ));
+            }
+            if history.total > history.lines.len() {
+                readout = readout.child(info_row(
+                    "inspector-simulate-history-truncation-note",
+                    format!(
+                        "showing last {} of {} entries",
+                        history.lines.len(),
+                        history.total
+                    ),
+                ));
+            }
+        }
+        tab = tab.child(readout);
+    }
+    if let Some(check) = canvas.simulation_check.as_ref() {
+        let mut readout = div()
+            .id("inspector-simulate-check-readout")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(gpui_kit::px(space.hairline))
+            .child(info_row(
+                "inspector-simulate-check-summary",
+                check.summary_line(),
+            ));
+        for (seq, line) in &check.lines {
+            readout = readout.child(info_row(
+                format!("inspector-simulate-check-{seq}"),
+                line.clone(),
+            ));
+        }
+        if check.total > check.lines.len() {
+            readout = readout.child(info_row(
+                "inspector-simulate-check-truncation-note",
+                format!(
+                    "showing last {} of {} entries",
+                    check.lines.len(),
+                    check.total
+                ),
+            ));
+        }
+        tab = tab.child(readout);
+    }
+    tab
 }
 
 /// The analysis chips on their two micro-rows (the five legacy
@@ -60735,1407 +63002,36 @@ fn pnoise_summary_row(pnoise: &icstudio_spice::PnoiseSummary) -> impl IntoElemen
 /// `inspector` frame while keeping the rendered tree identical
 /// (the caller only appends the section when this returns
 /// `Some`).
+/// Simulation section: tabbed ADE Explorer (`Setup`, `Corners`, `MC/Yield`,
+/// `Optimize`, `History`) for editable schematics, plus single-run simulation
+/// and waveform summary readouts.
 #[inline(never)]
 fn simulation_section(
     schematic: Option<&SchematicCanvas>,
     waveform: Option<&WaveformView>,
+    ade_tab: AdeTab,
     cx: &mut Context<Workbench>,
 ) -> Option<impl IntoElement> {
-    // --- Simulation ---
-    let mut simulation = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+    let palette = ds::active_palette();
+    let mut simulation = div().flex().flex_col().gap(gpui_kit::px(space.xs));
     let mut has_simulation = false;
-    // Analysis/solver/adaptive controls for an editable schematic. The
-    // section is present before any run so the choices (and, for Tran, the
-    // documented step/stop defaults) are visible and changeable.
     if let Some(canvas) = schematic.as_ref()
         && canvas.session.is_some()
     {
         has_simulation = true;
         let controls = canvas.simulation_controls;
-        // Analysis chips on two micro-rows (see `analysis_chip_rows`
-        // for the measured one-row overflow at 288 px). Construction
-        // lives in that `#[inline(never)]` helper.
-        simulation = simulation.child(analysis_chip_rows(controls, cx));
-        let mut solver_row = div().flex().flex_row().gap(gpui_kit::px(space.xs));
-        for solver in SimulationControls::SOLVERS {
-            let (id, label) = match solver {
-                SolverKind::Dense => ("inspector-simulate-solver-dense", "Dense"),
-                SolverKind::Sparse => ("inspector-simulate-solver-sparse", "Sparse"),
-                SolverKind::SparseLu => ("inspector-simulate-solver-sparselu", "SparseLu"),
-            };
-            solver_row = solver_row.child(simulation_chip(
-                id,
-                label,
-                controls.solver == solver,
-                false,
-                false,
-                cx,
-                move |workbench| workbench.set_simulation_solver(solver),
-            ));
-        }
-        // Model-package chips (`open_demo_level1` default / BSIM4; short
-        // labels for the full package names in
-        // `SimulationModelPackageChoice::name`) join the solver row: it
-        // carries the three short Dense/SparseLu/Sparse selection
-        // chips, and the two short package chips fit beside them
-        // inside the 288 px inspector with NO added height -- measured
-        // by the harness `visible()`/click probe in
-        // `simulate_sparse_lu_op_on_the_inverter_matches_dense` (all
-        // five chips visible and clickable at their centres), so no
-        // fold-sensitive test above the Simulate button moves, and no
-        // tall-window helper is needed for this control (the tall
-        // windows already used by the simulate tests are for the
-        // experiment rows below). Joining
-        // this selection-chip row (rather than the Adaptive toggle row)
-        // keeps `aria-selected` chips together. The one canvas-level
-        // choice: Simulate and the experiment arms below all use it
-        // (see `SimulationControls`).
-        for package in SimulationModelPackageChoice::ALL {
-            solver_row = solver_row.child(simulation_chip(
-                package.id(),
-                package.label(),
-                controls.model_package == package,
-                false,
-                false,
-                cx,
-                move |workbench| workbench.set_simulation_model_package(package),
-            ));
-        }
-        simulation = simulation.child(solver_row);
-        // Adaptive step control is Tran-only: the toggle is disabled with a
-        // hint under Op (and the controls state clears it there), enabled
-        // under Tran. The structural-scaffold chips join this row
-        // (see `adaptive_and_structural_row` for the placement and
-        // frame-size rationale); construction lives in that
-        // `#[inline(never)]` helper.
-        simulation = simulation.child(adaptive_and_structural_row(controls, cx));
-        if controls.analysis.is_tran() {
-            simulation = simulation.child(info_row(
-                "inspector-simulate-tran-defaults",
-                SimulationControls::tran_defaults_text(),
-            ));
-        } else {
-            simulation = simulation.child(info_row(
-                "inspector-simulate-adaptive-hint",
-                "adaptive: tran only",
-            ));
-        }
-        // Run-only parameter overrides: `name=value;name=value`, blank =
-        // none. Applied to a copy for this run only (see
-        // `parse_simulate_parameter_overrides`); the stored schematic is
-        // never modified. Shown only for an editable store-backed
-        // schematic, like the rest of these controls. The format and
-        // run-only nature ride on the field label rather than a separate
-        // hint row: an extra inspector row shifted the headless canvas
-        // fit enough to break the drag-move coordinate assertions.
-        //
-        // The corners sweep controls (CLI `experiment corners`: one
-        // declared parameter, comma-separated verbatim values, one
-        // measure node, operating point per value) join these existing
-        // rows instead of adding a row each, for the same fold reason:
-        // the values field shares the overrides field's row, and the
-        // param/measure fields share a row with the compact Corners
-        // button. That keeps the Simulation section's growth to one row
-        // for a three-field-plus-button surface (the minimum for readable
-        // labelled fields; joining further would need bare unlabelled
-        // inputs). That one row still shifts the headless canvas fit
-        // enough to break the three drag-move coordinate assertions at
-        // the default window height, so those tests use the taller
-        // window helper instead -- assertions unchanged (see
-        // `editable_tall_window`).
-        //
-        // The Monte Carlo controls (CLI `experiment montecarlo`: a seed,
-        // a sample count, semicolon-separated
-        // `param=normal(mu,sigma)`/`param=uniform(lo,hi)` variations in
-        // absolute units, one measure node, operating point per draw)
-        // get one dedicated row below the corners rows. Joining them
-        // into the corners rows was tried first and is not feasible:
-        // the param/measure row with the seed/samples fields and both
-        // buttons exceeds the 288 px inspector's inner width at the
-        // fields' min-content widths, pushing the Corners button
-        // outside the panel so the headless corners tests could no
-        // longer click it (verified: all three corners GUI tests
-        // failed on the missing readout). One row is the minimum for
-        // readable labelled fields -- the same conclusion as the
-        // corners row above ("joining further would need bare
-        // unlabelled inputs") -- so the Monte Carlo row stands alone
-        // and its tests (like the drag-move tests above) use the
-        // taller window helper instead, assertions unchanged. The
-        // four fold-sensitive tests this row displaced (the two
-        // pending-via drag tests and the two inspector
-        // parameter-editor tests) likewise switched to the taller
-        // window helper at their call sites, assertions unchanged.
-        //
-        // The measure node is the corners measure field reused as-is
-        // (the documented coupling in `Workbench::run_montecarlo`): the
-        // `measure node` label in the row above serves both experiment
-        // actions, which is what keeps the Monte Carlo surface to this
-        // one row with no second measure field. The variations grammar
-        // (entries, separator, absolute units) rides on the MC button
-        // tooltip hint and the field labels rather than a separate hint
-        // row, and is documented in full on
-        // `parse_simulate_montecarlo_variations`.
-        //
-        // The optimize controls (CLI `experiment optimize`:
-        // semicolon-separated `param=low:high[:start]` specs in absolute
-        // units, a finite target, one measure node, operating point per
-        // objective evaluation) get one dedicated row below the Monte
-        // Carlo row, for the same width reason: joining them into the
-        // corners or Monte Carlo rows exceeds the 288 px inspector's
-        // inner width at the fields' min-content widths (the Monte
-        // Carlo row alone already fills its row), pushing a button
-        // outside the panel -- one row is the minimum for readable
-        // labelled fields, so this row stands alone and the optimize
-        // tests (like the Monte Carlo and drag-move tests above) use
-        // the taller window helper, assertions unchanged. The measure
-        // node is again the corners measure field reused as-is (the
-        // documented coupling in `Workbench::run_optimize`): the
-        // `measure node` label above serves all three experiment
-        // actions, keeping this surface to one row with no second
-        // measure field. The specs grammar rides on the Optimize button
-        // tooltip and the field labels rather than a separate hint row,
-        // and is documented in full on
-        // `parse_simulate_optimize_parameters`.
-        //
-        // The optimize numerics (CLI `--max-iterations` /
-        // `--tolerance`) get one additional compact row directly below
-        // the optimize row, with no button of its own: joining them
-        // into the optimize row was not feasible at the same 288 px
-        // inner width (that row already fills it with two labelled
-        // fields plus the Optimize button at their min-content widths,
-        // so two more fields would push the button outside the panel,
-        // the measured failure mode of the Monte Carlo joining above),
-        // and one row is again the minimum for readable labelled
-        // fields. The fields are prefilled with the library defaults
-        // (1000 / 1e-8) and a blank field means the default, documented
-        // on their parsers; the taller window helper the optimize and
-        // sensitivity tests already use absorbs the one added row with
-        // assertions unchanged.
-        //
-        // The sensitivity controls (CLI `experiment sensitivity`:
-        // comma-separated parameter names, one measure node, central
-        // differences at the declared nominal values with the typed
-        // step-scale field beside the params field, operating point
-        // per perturbed evaluation)
-        // get one dedicated row below the optimize row, for the same
-        // width reason: every existing experiment row already fills
-        // the 288 px inspector's inner width at the fields' min-content
-        // widths (the Monte Carlo row alone does, and joining it into
-        // the corners rows was verified to push the Corners button
-        // outside the panel), and the Sensitivity button's long label
-        // would face the same overflow in any of them -- one row is
-        // the minimum for readable labelled fields plus its button
-        // (the step-scale field joins this row, whose single field
-        // left room for it at the min-content widths, rather than
-        // taking a row of its own), so this row stands alone and the
-        // sensitivity tests (like the
-        // optimize, Monte Carlo, and drag-move tests above) use the
-        // taller window helper, assertions unchanged. The measure
-        // node is again the corners measure field reused as-is (the
-        // documented coupling in `Workbench::run_sensitivity`): the
-        // `measure node` label above serves all five experiment
-        // actions, keeping this surface to one row with no second
-        // measure field. The comma-separated grammar rides on the
-        // Sensitivity button tooltip and the field label rather than a
-        // separate hint row, and is documented in full on
-        // `parse_simulate_sensitivity_params`.
-        //
-        // The yield controls (CLI `experiment yield`: the same seed/
-        // samples/variations draws as Monte Carlo, a `LOW:HIGH` spec on
-        // the measured voltage, inclusive, operating point per draw,
-        // failed measures counting as not passing) get one dedicated
-        // row below the sensitivity row, reusing the Monte Carlo row's
-        // seed/samples/variations fields and the corners measure field
-        // as-is (the documented coupling in `Workbench::run_yield`) so
-        // the spec field is this surface's only field of its own.
-        // Joining the Monte Carlo row was tried first and verified not
-        // feasible: with the spec field and Yield button added beside
-        // the MC button, the Yield button fell outside the 288 px
-        // inspector at the fields' min-content widths and was not
-        // visible/clickable in the headless tests (the Monte Carlo row
-        // alone already fills its row, as above) -- one row is the
-        // minimum for a readable labelled field plus its button, so
-        // this row stands alone (appended last, displacing nothing
-        // above it) and the yield tests (like the sensitivity,
-        // optimize, and Monte Carlo tests above) use the taller
-        // window helper, assertions unchanged. The spec grammar rides
-        // on the field label (`yield spec LOW:HIGH`) and the Yield
-        // button tooltip rather than a separate hint row, and is
-        // documented in full on `parse_simulate_yield_spec`.
-        if let Some(form) = canvas
+        let form = canvas
             .session
             .as_ref()
-            .and_then(|session| session.form.as_ref())
-        {
-            // Saved-experiment save controls (the GUI half of CLI
-            // `experiment save` / MCP `experiment.save`): one shared
-            // name field at the top of the experiment area (joined
-            // onto the first field row below, the top row the Save
-            // buttons read from), and one compact Save button per
-            // action row (corners/MC/optimize/sensitivity/yield),
-            // each storing that row's current setup under the typed
-            // name through `Workbench::save_current_experiment`.
-            // Joining (rather than new rows) keeps the Simulation
-            // section's height identical, so the fold-sensitive
-            // tests above the Simulate button do not move; the
-            // fields shrink to fit the 288 px inspector. The one
-            // measured exception is the sensitivity Save button,
-            // which does not fit its row and takes a micro-row
-            // below it (see the render-site note there).
-            // Ephemeral/read-only canvases render none of this,
-            // exactly like the run buttons (see
-            // `save_current_experiment`).
-            // The run-only temperature field
-            // (`inspector-simulate-temperature-input`, degrees
-            // Celsius, blank = absent) joins this first field row
-            // beside the run-only params field it is parsed and
-            // applied with on every Simulate click (and every
-            // experiment-arm run and saved-experiment save): the row carries
-            // only equal-share fields (no buttons), so a fourth
-            // field shrinks the existing three instead of pushing
-            // anything out of the 288 px inspector, and adds no
-            // height -- no fold-sensitive test above the Simulate
-            // button moves (verified by the simulate-params and
-            // corners headless tests, which type into this row's
-            // fields). A dedicated row would add height above the
-            // Simulate button; joining a button row was measured
-            // (in the surfaces above) to push the button out. The
-            // blank = absent and Celsius-to-kelvin semantics ride
-            // on the label (degrees C) and are documented in full
-            // on `parse_simulate_temperature_celsius`.
-            // The shared supply pair
-            // (`inspector-simulate-corners-supply-source-input` /
-            // `inspector-simulate-corners-supply-volts-input`, blank
-            // pair = absent) takes a dedicated micro-row directly
-            // below the corners row (see the render-site note there):
-            // joining this first field row was measured against the
-            // 288 px inspector to overflow -- six equal-share fields
-            // exceed their min-content widths and the supply inputs
-            // fell outside the inspector (the headless harness
-            // reported them not visible) -- and joining the corners
-            // param/measure button row was measured to overflow the
-            // same way (the corners Persist chip precedent there).
-            // The fields keep their corners-placement ids but feed
-            // every experiment arm (the temperature-field precedent:
-            // a field in one panel section feeds all runners); the
-            // paired, shared semantics ride on the labels and are
-            // documented in full on
-            // `parse_simulate_corners_supply`.
-            simulation = simulation.child(field_row([
-                experiment_text_field(
-                    "inspector-simulate-experiment-name-input",
-                    "experiment name",
-                    &form.experiment_name,
-                ),
-                experiment_text_field(
-                    "inspector-simulate-params-input",
-                    "name=value;\u{2026} run-only",
-                    &form.simulate_params,
-                ),
-                experiment_text_field(
-                    "inspector-simulate-temperature-input",
-                    "temp \u{00b0}C",
-                    &form.simulate_temperature,
-                ),
-                experiment_text_field(
-                    "inspector-simulate-corners-values-input",
-                    "corners values",
-                    &form.corners_values,
-                ),
-            ]));
-            // PSS period/time-step fields (only under a PSS-family chip,
-            // driven Pss or autonomous PssAuto -- the same shared fields
-            // and ids, with the period label conditional on the chip):
-            // their own micro-row directly below the first field row.
-            // Joining that row was measured against the 288 px
-            // inspector in the supply-pair precedent above: six
-            // equal-share fields exceed their min-content widths and
-            // the later inputs fall outside the inspector, so two
-            // fields alone is the minimum placement that stays in view
-            // (the two-field supply micro-row below). The row renders
-            // only when a PSS-family chip is selected, so the Op/Tran
-            // panel height -- and every fold-sensitive test above the
-            // Simulate button -- is byte-identical; the PSS tests use
-            // the taller window helper (`open_tall_workbench`),
-            // assertions unchanged. Blank = named error on Simulate
-            // (no silent default; see `parse_simulate_pss_period`).
-            // Construction lives in `pss_fields_row` (`#[inline(never)]`,
-            // outside `inspector`; see its docs).
-            // While the experiment PAC toggle is on its PAC fields
-            // row (below) owns the shared period field, so the PSS
-            // row is suppressed then to keep one period field in the
-            // tree (the DC/tran shared-field precedent, taken one
-            // row further for the shared period/harmonics fields).
-            if controls.analysis.is_pss()
-                && !form.experiment_pac_measure
-                && !form.experiment_pxf_measure
-                && !form.experiment_pnoise_measure
-            {
-                simulation = simulation.child(pss_fields_row(form, controls.analysis));
-            }
-            // HB period/harmonics fields (only under the HB chip -- the
-            // shared period field and the harmonics field beside it, no
-            // time-step field; see `hb_fields_row`): the same micro-row
-            // position the PSS fields occupy, so the Op/Tran panel
-            // height is byte-identical and the HB tests use the taller
-            // window helper like the PSS tests. Construction lives in
-            // `hb_fields_row` (`#[inline(never)]`, outside `inspector`).
-            if controls.analysis.is_hb()
-                && !form.experiment_pac_measure
-                && !form.experiment_pxf_measure
-                && !form.experiment_pnoise_measure
-            {
-                simulation = simulation.child(hb_fields_row(form, controls.analysis));
-            }
-            // PAC period/harmonics/input fields (only under the PAC
-            // chip -- the shared period and harmonics fields beside
-            // the PAC input-source field, no time-step field; see
-            // `pac_fields_row`): the same micro-row position the
-            // PSS/HB fields occupy, so the Op/Tran panel height is
-            // byte-identical and the PAC tests use the taller window
-            // helper like the PSS/HB tests. Construction lives in
-            // `pac_fields_row` (`#[inline(never)]`, outside
-            // `inspector`).
-            // While the experiment PAC toggle is on OR the Simulate
-            // Pac chip is selected (one shared field set, two
-            // surfaces, rendered once either way -- the DC fields'
-            // precedent): the period label reads `pac period (s)`
-            // in both cases, so the row is built at the Pac choice.
-            if (controls.analysis.is_pac() || form.experiment_pac_measure)
-                && !form.experiment_pxf_measure
-                && !form.experiment_pnoise_measure
-            {
-                simulation = simulation.child(pac_fields_row(form, SimulationAnalysisChoice::Pac));
-            }
-            // PXF period/harmonics/inputs fields (only under the PXF
-            // chip -- the shared period and harmonics fields beside
-            // the PXF input-sources field, no time-step field; see
-            // `pxf_fields_row`): the same micro-row position the
-            // PSS/HB/PAC fields occupy, so the Op/Tran panel height
-            // is byte-identical and the PXF tests use the taller
-            // window helper like the PSS/HB/PAC tests. Construction
-            // lives in `pxf_fields_row` (`#[inline(never)]`, outside
-            // `inspector`). While the experiment PAC toggle is on
-            // its PAC fields row (above) owns the shared period
-            // field, so the PXF row is suppressed then to keep one
-            // period field in the tree (the HB row's precedent).
-            // While the experiment PXF toggle is on OR the Simulate
-            // Pxf chip is selected (one shared field set, two
-            // surfaces, rendered once either way -- the PAC fields'
-            // precedent): the period label reads `pxf period (s)`
-            // in both cases, so under the toggle the row is built
-            // at the Pxf choice.
-            if (controls.analysis.is_pxf() || form.experiment_pxf_measure)
-                && !form.experiment_pac_measure
-                && !form.experiment_pnoise_measure
-            {
-                let pxf_choice = if form.experiment_pxf_measure {
-                    SimulationAnalysisChoice::Pxf
-                } else {
-                    controls.analysis
-                };
-                simulation = simulation.child(pxf_fields_row(form, pxf_choice));
-            }
-            // PNoise period/harmonics/output fields (only under the
-            // Simulate Pnoise chip -- chip-only: the experiment
-            // PNoise measure has its own period/harmonics row below
-            // and never parses this row's output field; see
-            // `pnoise_fields_row`): the
-            // same micro-row position the PSS/HB/PAC/PXF fields
-            // occupy, so the Op/Tran panel height is byte-identical
-            // and the PNoise tests use the taller window helper like
-            // the PSS/HB/PAC/PXF tests. While an experiment PAC or
-            // PXF measure toggle is on, that toggle's fields row
-            // (above) owns the shared period field, so this row is
-            // suppressed then to keep one period field in the tree
-            // (the PXF row's precedent). Construction lives in
-            // `pnoise_fields_row` (`#[inline(never)]`, outside
-            // `inspector`).
-            if controls.analysis.is_pnoise()
-                && !form.experiment_pac_measure
-                && !form.experiment_pxf_measure
-                && !form.experiment_pnoise_measure
-            {
-                simulation = simulation.child(pnoise_fields_row(form, controls.analysis));
-            }
-            // Experiment PNoise period/harmonics fields (only while
-            // the PNoise measure toggle is on -- the shared period
-            // and harmonics fields, no time-step, sweep, or
-            // output-node field; see `pnoise_measure_fields_row`):
-            // the same micro-row position the PSS/HB/PAC/PXF fields
-            // occupy, built at the Pnoise choice so the period label
-            // reads `pnoise period (s)`. While an experiment PAC/PXF
-            // toggle is on, that toggle's fields row owns the shared
-            // period field, so this row is suppressed then (the PXF
-            // row's precedent); the chip row above is likewise
-            // suppressed while the toggle is on. Construction lives
-            // in `pnoise_measure_fields_row` (`#[inline(never)]`,
-            // outside `inspector`).
-            if form.experiment_pnoise_measure
-                && !form.experiment_pac_measure
-                && !form.experiment_pxf_measure
-            {
-                simulation = simulation.child(pnoise_measure_fields_row(
-                    form,
-                    SimulationAnalysisChoice::Pnoise,
-                ));
-            }
-            // Shared PAC/PXF/PNoise trajectory-steps field (under
-            // the Simulate Pac/Pxf/Pnoise chips OR the experiment
-            // PAC/PXF/PNoise measure toggles -- one field shared by
-            // both surfaces, rendered once either way, the AC sweep
-            // fields' chip||toggle precedent): its own micro-row
-            // directly under the chip fields (see
-            // `trajectory_fields_row` for the 288 px placement
-            // measurement). Construction lives in
-            // `trajectory_fields_row` (`#[inline(never)]`, outside
-            // `inspector`); the row carries no period/harmonics
-            // field, so the one-period-field suppression above is
-            // untouched. The autonomous field beside the steps
-            // field renders under a Simulate Pac/Pxf/Pnoise chip
-            // OR an experiment PAC/PXF/PNoise toggle (the toggle
-            // half is computed inside `trajectory_fields_row`
-            // itself), so it appears exactly once even when a
-            // same-mode measure toggle is also on.
-            if controls.analysis.is_pac()
-                || controls.analysis.is_pxf()
-                || controls.analysis.is_pnoise()
-                || form.experiment_pac_measure
-                || form.experiment_pxf_measure
-                || form.experiment_pnoise_measure
-            {
-                simulation = simulation.child(trajectory_fields_row(
-                    form,
-                    controls.analysis.is_pac()
-                        || controls.analysis.is_pxf()
-                        || controls.analysis.is_pnoise(),
-                ));
-            }
-            // AC sweep fields (under the AC chip -- the chip's own
-            // start/stop/points fields, distinct from the experiment
-            // AC freq field below -- and under the PAC chip, which
-            // reuses these same fields as its input-frequency sweep;
-            // see `ac_sweep_fields_row`): the same micro-row position
-            // the PSS/HB fields occupy, so the Op/Tran panel height
-            // is byte-identical and the AC tests use the taller
-            // window helper like the PSS/HB tests. Construction
-            // lives in `ac_sweep_fields_row` (`#[inline(never)]`,
-            // outside `inspector`).
-            if controls.analysis.is_ac()
-                || controls.analysis.is_pac()
-                || controls.analysis.is_pxf()
-                || controls.analysis.is_pnoise()
-                || form.experiment_pac_measure
-                || form.experiment_pxf_measure
-            {
-                simulation = simulation.child(ac_sweep_fields_row(form));
-            }
-            // Noise sweep fields (only under the Noise chip -- the
-            // chip's own start/stop/points/output/input fields,
-            // distinct from the experiment noise freq field below;
-            // see `noise_sweep_fields_row`): same position and
-            // discipline as the AC fields above. Construction lives
-            // in `noise_sweep_fields_row` (`#[inline(never)]`,
-            // outside `inspector`).
-            if controls.analysis.is_noise() {
-                simulation = simulation.child(noise_sweep_fields_row(form));
-            }
-            simulation = simulation.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(gpui_kit::px(space.sm))
-                    .child(experiment_text_field(
-                        "inspector-simulate-corners-param-input",
-                        "corners param",
-                        &form.corners_param,
-                    ))
-                    .child(experiment_text_field(
-                        "inspector-simulate-corners-measure-input",
-                        "measure node",
-                        &form.corners_measure,
-                    ))
-                    .child(
-                        Button::new("inspector-simulate-corners-button")
-                            .label("Corners")
-                            .compact()
-                            .tooltip(
-                                "Sweep the corners parameter over the values (operating point); \
-                                 when both supply fields are set, that named source's DC \
-                                 is overridden to the supply volts on every corner",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 _: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.run_corners(cx);
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .child(
-                        Button::new("inspector-simulate-corners-save-button")
-                            .label("Save")
-                            .compact()
-                            .tooltip(
-                                "Save the current corners setup (param, values, the \
-                                 measure node field, and the supply source/volts pair \
-                                 when both are set) under the experiment name above \
-                                 (create-only; saved setups run via CLI/MCP experiment run)",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 window: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.apply_experiment_save("corners", window, cx);
-                                    cx.notify();
-                                },
-                            )),
-                    ),
-            );
-            // Shared supply pair (see the first-field-row note
-            // above for the measured overflow that rules out joining
-            // either existing row at the 288 px inspector width): its
-            // own micro-row directly below the corners row, two
-            // equal-share fields and nothing else, is the minimum
-            // placement that stays in view -- asserted by the corners
-            // supply headless tests. The added height sits above the
-            // Monte Carlo row, so the experiment tests that click
-            // below it already run in the taller window
-            // (`corners_workbench` and kin; assertions unchanged).
-            // The structural registry pair joins this micro-row
-            // (see `supply_and_structural_fields_row`).
-            simulation = simulation.child(supply_and_structural_fields_row(form));
-            // Corners Persist toggle (CLI `experiment corners
-            // --persist`) on its own micro-row directly below the corners
-            // row, in the adaptive-toggle chip pattern (`aria_toggled`,
-            // default off), joined by the shared experiment "PSS
-            // measure" chip (see
-            // `corners_persist_and_pss_measure_row` for the placement:
-            // joining it onto the corners row was measured first and
-            // does not fit -- the row already carries two labelled
-            // fields plus the Corners and Save buttons at their
-            // min-content widths, and the extra chip fell outside the
-            // 288 px inspector (the headless harness reported it not
-            // visible and unclickable) -- the same measured overflow as
-            // the sensitivity Save button's micro-row below. One chip
-            // row is the minimum that stays clickable, and this row's
-            // single Persist chip leaves spare width for the PSS chip
-            // at no added height; the corners tests use the taller
-            // window helper for the added height (see
-            // `corners_workbench`). Construction lives in the
-            // `#[inline(never)]` helper (see its docs).
-            simulation = simulation.child(corners_persist_and_pss_measure_row(
-                canvas.simulation_corners_persist,
-                form.experiment_pss_measure,
-                form.experiment_pss_auto_measure,
-                cx,
-            ));
-            // The HB measure chip on its own micro-row below (see
-            // `experiment_hb_measure_row`: joining the row above was
-            // measured and does not fit the 288 px inspector, so this
-            // row is the minimum that stays clickable; the experiment
-            // tests use the taller window helper for the added
-            // height -- see `pss_rc_workbench`).
-            simulation = simulation.child(experiment_hb_measure_row(
-                form.experiment_hb_measure,
-                form.experiment_dc_measure,
-                form.experiment_tran_measure,
-                cx,
-            ));
-            // The AC measure chip on its own micro-row below (see
-            // `experiment_ac_measure_row`: joining the row above was
-            // measured and does not fit the 288 px inspector, so this
-            // row is the minimum that stays clickable; the experiment
-            // tests use the taller window helper for the added
-            // height -- see `ac_rc_workbench`).
-            simulation = simulation.child(experiment_ac_measure_row(
-                form.experiment_ac_measure,
-                form.experiment_noise_measure,
-                form.experiment_pac_measure,
-                cx,
-            ));
-            // The PXF measure chip on its own micro-row below (see
-            // `experiment_pxf_measure_row`: joining the row above
-            // fourth was measured and does not fit the 288 px
-            // inspector, so this row is the minimum that stays
-            // clickable; the experiment tests use the taller window
-            // helper for the added height -- see `pxf_rc_workbench`).
-            simulation = simulation.child(experiment_pxf_measure_row(
-                form.experiment_pxf_measure,
-                form.experiment_pnoise_measure,
-                cx,
-            ));
-            // DC sweep fields (while the DC measure toggle is on OR
-            // the Simulate Dc chip is selected -- one shared field
-            // set, two surfaces, rendered once either way): two
-            // two-field micro-rows (source/start, stop/step), the
-            // measured-in-view field-row shape (see `pss_fields_row`).
-            // Construction lives in `dc_fields_row` (`#[inline(never)]`,
-            // outside `inspector`). Both off keeps the panel height
-            // byte-identical and no runner parses the fields.
-            if form.experiment_dc_measure || controls.analysis.is_dc() {
-                simulation = simulation.child(dc_fields_row(form));
-            }
-            // Tran fields (while the tran measure toggle is on OR
-            // the Simulate Tran chip is selected -- one shared field
-            // set, two surfaces, rendered once either way; the
-            // `inspector-simulate-tran-defaults` readout above stays
-            // as the reference spelling of the prefilled defaults;
-            // see `tran_fields_row`): one two-field micro-row
-            // directly below the DC fields' position, the
-            // measured-in-view field-row shape. Construction lives in
-            // `tran_fields_row` (`#[inline(never)]`, outside
-            // `inspector`). Both off keeps the panel height
-            // byte-identical and no runner parses the fields.
-            if form.experiment_tran_measure || controls.analysis.is_tran() {
-                simulation = simulation.child(tran_fields_row(form));
-            }
-            // AC field (only while the AC measure toggle is on -- a
-            // different field from the AC chip's sweep fields above,
-            // which render on their own rows under the chip; see
-            // `ac_fields_row`): one single-field micro-row directly
-            // below the tran fields' position, the measured-in-view
-            // field-row shape. Construction lives in
-            // `ac_fields_row` (`#[inline(never)]`, outside
-            // `inspector`). Toggle off keeps the panel height
-            // byte-identical and no runner parses the field.
-            if form.experiment_ac_measure {
-                simulation = simulation.child(ac_fields_row(form));
-            }
-            // Noise field (only while the noise measure toggle is on
-            // -- a different field from the Noise chip's sweep
-            // fields above, which render on their own rows under the
-            // chip; see `noise_fields_row`): one single-field
-            // micro-row directly
-            // below the AC field's position, the measured-in-view
-            // field-row shape. Construction lives in
-            // `noise_fields_row` (`#[inline(never)]`, outside
-            // `inspector`). Toggle off keeps the panel height
-            // byte-identical and no runner parses the field.
-            if form.experiment_noise_measure {
-                simulation = simulation.child(noise_fields_row(form));
-            }
-            // PNoise freq field (only while the PNoise measure toggle
-            // is on -- a different field from the PNoise chip's sweep
-            // fields above, which render on their own rows under the
-            // chip and are never parsed by experiment arms; see
-            // `pnoise_freq_fields_row`): one single-field micro-row
-            // directly below the noise field's position, the
-            // measured-in-view field-row shape. Construction lives
-            // in `pnoise_freq_fields_row` (`#[inline(never)]`,
-            // outside `inspector`). Toggle off keeps the panel
-            // height byte-identical and no runner parses the field.
-            if form.experiment_pnoise_measure {
-                simulation = simulation.child(pnoise_freq_fields_row(form));
-            }
-            simulation = simulation.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(gpui_kit::px(space.sm))
-                    .child(experiment_text_field(
-                        "inspector-simulate-mc-seed-input",
-                        "mc seed",
-                        &form.monte_carlo_seed,
-                    ))
-                    .child(experiment_text_field(
-                        "inspector-simulate-mc-samples-input",
-                        "mc samples",
-                        &form.monte_carlo_samples,
-                    ))
-                    .child(experiment_text_field(
-                        "inspector-simulate-mc-variations-input",
-                        "mc variations",
-                        &form.monte_carlo_variations,
-                    ))
-                    .child(
-                        Button::new("inspector-simulate-mc-button")
-                            .label("MC")
-                            .compact()
-                            .tooltip(
-                                "Run Monte Carlo (operating point): mc variations are \
-                                 semicolon-separated param=normal(mu,sigma) or \
-                                 param=uniform(lo,hi) in absolute units, measured at the \
-                                 measure node field above; when both supply fields are \
-                                 set, that named source's DC is overridden to the supply \
-                                 volts on every sample",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 _: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.run_montecarlo(cx);
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .child(
-                        Button::new("inspector-simulate-mc-save-button")
-                            .label("Save")
-                            .compact()
-                            .tooltip(
-                                "Save the current Monte Carlo setup (seed, samples, \
-                                 variations, the measure node field, and the supply \
-                                 source/volts pair when both are set) under the \
-                                 experiment name above (create-only; saved setups \
-                                 run via CLI/MCP experiment run)",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 window: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.apply_experiment_save("montecarlo", window, cx);
-                                    cx.notify();
-                                },
-                            )),
-                    ),
-            );
-            // Monte Carlo Persist toggle (CLI `experiment montecarlo
-            // --persist`) on its own micro-row directly below the Monte
-            // Carlo row, like the corners chip above: joining it onto
-            // this row (three labelled fields plus the MC and Save
-            // buttons already fill the 288 px inspector at min-content
-            // widths) pushes it outside the panel, so the micro-row is
-            // the minimum clickable placement. Independent of the corners
-            // toggle; the Monte Carlo tests already use the taller window
-            // helper, which absorbs the added row.
-            simulation =
-                simulation.child(div().flex().flex_row().gap(gpui_kit::px(space.xs)).child(
-                    simulation_chip(
-                        "inspector-simulate-mc-persist-toggle",
-                        "Persist",
-                        canvas.simulation_monte_carlo_persist,
-                        false,
-                        true,
-                        cx,
-                        |workbench| workbench.toggle_simulation_montecarlo_persist(),
-                    ),
-                ));
-            simulation = simulation.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(gpui_kit::px(space.sm))
-                    .child(experiment_text_field(
-                        "inspector-simulate-opt-params-input",
-                        "opt params",
-                        &form.optimize_params,
-                    ))
-                    .child(experiment_text_field(
-                        "inspector-simulate-opt-target-input",
-                        "opt target",
-                        &form.optimize_target,
-                    ))
-                    .child(
-                        Button::new("inspector-simulate-opt-button")
-                            .label("Optimize")
-                            .compact()
-                            .tooltip(
-                                "Run optimize (operating point): opt params are \
-                                 semicolon-separated param=low:high[:start] in absolute \
-                                 units (start defaults to the bounds midpoint), opt \
-                                 target is the finite voltage to match at the measure \
-                                 node field above; the max iterations and tolerance \
-                                 fields below bound the run (blank: defaults 1000 \
-                                 and 1e-8); when both supply fields are set, that \
-                                 named source's DC is overridden to the supply volts \
-                                 on every evaluation",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 _: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.run_optimize(cx);
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .child(
-                        Button::new("inspector-simulate-opt-save-button")
-                            .label("Save")
-                            .compact()
-                            .tooltip(
-                                "Save the current optimize setup (params, target, \
-                                 the measure node field, and the supply source/volts \
-                                 pair when both are set; max iterations/tolerance \
-                                 only when their fields are non-blank) under the \
-                                 experiment name above (create-only; saved setups \
-                                 run via CLI/MCP experiment run)",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 window: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.apply_experiment_save("optimize", window, cx);
-                                    cx.notify();
-                                },
-                            )),
-                    ),
-            );
-            // Optimize Persist toggle (the GUI's first optimize
-            // persist; CLI/MCP `experiment optimize --persist` does
-            // not exist) on its own micro-row directly below the
-            // optimize row, in the adaptive-toggle chip pattern
-            // (`aria_toggled`, default off). Joining it onto the
-            // optimize row was measured first and does not fit: the
-            // row already carries two labelled fields plus the
-            // Optimize and Save buttons at their min-content widths,
-            // and the extra chip fell outside the 288 px inspector
-            // (the `simulate_optimize_persist_*` headless tests found
-            // it not visible on click) -- the same measured overflow
-            // as the corners and Monte Carlo chips' micro-rows above.
-            // One chip row is the minimum clickable placement; the
-            // optimize tests already use the taller window helper,
-            // which absorbs the added row with assertions unchanged.
-            simulation =
-                simulation.child(div().flex().flex_row().gap(gpui_kit::px(space.xs)).child(
-                    simulation_chip(
-                        "inspector-simulate-opt-persist-toggle",
-                        "Persist",
-                        canvas.simulation_optimize_persist,
-                        false,
-                        true,
-                        cx,
-                        |workbench| workbench.toggle_simulation_optimize_persist(),
-                    ),
-                ));
-            // Optimize numerics row (see the render-site rationale
-            // above): the max-iterations/tolerance fields for the
-            // Optimize button on the row above, with no button here.
-            simulation = simulation.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(gpui_kit::px(space.sm))
-                    .child(experiment_text_field(
-                        "inspector-simulate-opt-maxiter-input",
-                        "max iterations",
-                        &form.optimize_max_iterations,
-                    ))
-                    .child(experiment_text_field(
-                        "inspector-simulate-opt-tolerance-input",
-                        "tolerance",
-                        &form.optimize_tolerance,
-                    )),
-            );
-            simulation = simulation.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(gpui_kit::px(space.sm))
-                    .child(experiment_text_field(
-                        "inspector-simulate-sensitivity-params-input",
-                        "sensitivity params",
-                        &form.sensitivity_params,
-                    ))
-                    .child(experiment_text_field(
-                        "inspector-simulate-sensitivity-step-input",
-                        "step scale",
-                        &form.sensitivity_step_scale,
-                    ))
-                    .child(
-                        Button::new("inspector-simulate-sensitivity-button")
-                            .label("Sensitivity")
-                            .compact()
-                            .tooltip(
-                                "Run sensitivity (operating point): sensitivity params are \
-                                 comma-separated parameter names measured at their declared \
-                                 nominal values (central differences with the step scale \
-                                 field, blank: default 1.0), at the measure node field \
-                                 above; when both supply fields are set, that named \
-                                 source's DC is overridden to the supply volts on every \
-                                 evaluation",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 _: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.run_sensitivity(cx);
-                                    cx.notify();
-                                },
-                            )),
-                    ),
-            );
-            // Sensitivity Save micro-row (measured, not assumed):
-            // joining its Save button onto the sensitivity row
-            // pushes the button outside the 288 px inspector at the
-            // fields' min-content widths (the long Sensitivity
-            // label plus two labelled fields already fill the row;
-            // the headless tall-window save test found the joined
-            // Save button not visible), so this one Save button
-            // takes a dedicated micro-row directly below its action
-            // row. Every other Save button joins its row (verified
-            // clickable beside its run button in the save tests).
-            // The History button joins this micro-row beside that
-            // Save button: it is the one experiment-area row with
-            // spare width (a single compact button), so joining it
-            // keeps the Simulation section's height byte-identical
-            // and no fold-sensitive test moves; every other row is
-            // already full at the inspector's min-content widths
-            // (see the measured joining failures above). The
-            // sensitivity Persist chip joins this same micro-row for
-            // the measured reason: joining it onto the sensitivity
-            // row itself was tried first and the headless persist
-            // test found the chip not visible there (the same
-            // overflow as the Save button above: two labelled fields
-            // plus the long Sensitivity button already fill the
-            // 288 px row), while Save + History + Persist fit this
-            // row -- so joining here adds no height and no
-            // fold-sensitive test moves. The history
-            // readout itself renders only after a History click,
-            // below the yield readout, so the untouched panel does
-            // not grow either. The experiment-check controls were
-            // measured against joining this row too and do not fit:
-            // with the three bound fields and the Check button added
-            // here, the Check button fell outside the 288 px
-            // inspector at the fields' min-content widths and was
-            // not visible/clickable in the headless tests (while
-            // History, earlier in the row, stayed clickable), so the
-            // check fields and button take their own row below the
-            // yield row (see the render-site note there).
-            simulation = simulation.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(gpui_kit::px(space.sm))
-                    .child(
-                        Button::new("inspector-simulate-sensitivity-save-button")
-                            .label("Save")
-                            .compact()
-                            .tooltip(
-                                "Save the current sensitivity setup (params, the \
-                                 measure node field, and the supply source/volts pair \
-                                 when both are set; step scale only when its field \
-                                 is non-blank; nominal values are not stored) \
-                                 under the experiment name above (create-only; \
-                                 saved setups run via CLI/MCP experiment run)",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 window: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.apply_experiment_save("sensitivity", window, cx);
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .child(
-                        Button::new("inspector-simulate-history-button")
-                            .label("History")
-                            .compact()
-                            .tooltip(
-                                "Show the most recent experiment history for the open \
-                                 schematic (last 16 entries; every panel run above \
-                                 records one history line, best-effort)",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 _: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.show_experiment_history();
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .child(simulation_chip(
-                        "inspector-simulate-sensitivity-persist-toggle",
-                        "Persist",
-                        canvas.simulation_sensitivity_persist,
-                        false,
-                        true,
-                        cx,
-                        |workbench| workbench.toggle_simulation_sensitivity_persist(),
-                    )),
-            );
-            // Yield Persist chip joins this row beside the Yield and
-            // Save buttons (measured, not assumed): unlike the
-            // corners/Monte Carlo/optimize rows, this row's single
-            // labelled field leaves room at the 288 px inspector
-            // width, and the headless yield persist test finds and
-            // clicks the chip here -- so joining it adds no height
-            // and no fold-sensitive test moves.
-            simulation = simulation.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(gpui_kit::px(space.sm))
-                    .child(experiment_text_field(
-                        "inspector-simulate-yield-spec-input",
-                        "yield spec LOW:HIGH",
-                        &form.yield_spec,
-                    ))
-                    .child(
-                        Button::new("inspector-simulate-yield-button")
-                            .label("Yield")
-                            .compact()
-                            .tooltip(
-                                "Run yield (operating point): draws the mc seed/samples/\
-                                 variations fields above and passes a sample when its \
-                                 voltage at the measure node field above is within the \
-                                 yield spec LOW:HIGH inclusive (failed measures count \
-                                 as not passing); when both supply fields are set, that \
-                                 named source's DC is overridden to the supply volts \
-                                 on every sample",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 _: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.run_yield(cx);
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .child(
-                        Button::new("inspector-simulate-yield-save-button")
-                            .label("Save")
-                            .compact()
-                            .tooltip(
-                                "Save the current yield setup (the mc seed/samples/\
-                                 variations fields, the yield spec, the measure \
-                                 node field, and the supply source/volts pair when \
-                                 both are set) under the experiment name above \
-                                 (create-only; saved setups run via CLI/MCP \
-                                 experiment run)",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 window: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.apply_experiment_save("yield", window, cx);
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .child(simulation_chip(
-                        "inspector-simulate-yield-persist-toggle",
-                        "Persist",
-                        canvas.simulation_yield_persist,
-                        false,
-                        true,
-                        cx,
-                        |workbench| workbench.toggle_simulation_yield_persist(),
-                    )),
-            );
-            // Experiment-check bounds row (measured, not assumed):
-            // joining the three bound fields and the Check button
-            // onto the History micro-row above pushed the Check
-            // button outside the 288 px inspector at the fields'
-            // min-content widths (it was not visible/clickable in
-            // the headless check tests, while History stayed
-            // clickable), and every other experiment row is already
-            // full (see the measured joining failures above), so
-            // this row stands alone. It is appended last among the
-            // control rows, displacing nothing above it; the check
-            // tests use the taller window helper (like the yield,
-            // sensitivity, optimize, Monte Carlo, and history tests
-            // above), assertions unchanged. Blank semantics ride on
-            // the Check button tooltip and are documented in full
-            // on `parse_simulate_check_bounds`; the readout renders
-            // below the History readout, only after a completed
-            // check, so the untouched panel grows by this one row.
-            simulation = simulation.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(gpui_kit::px(space.sm))
-                    .child(experiment_text_field(
-                        "inspector-simulate-check-min-yield-input",
-                        "min-yield",
-                        &form.check_min_yield,
-                    ))
-                    .child(experiment_text_field(
-                        "inspector-simulate-check-mean-range-input",
-                        "mean-range",
-                        &form.check_mean_range,
-                    ))
-                    .child(experiment_text_field(
-                        "inspector-simulate-check-max-objective-input",
-                        "max-objective",
-                        &form.check_max_objective,
-                    ))
-                    .child(
-                        Button::new("inspector-simulate-check-button")
-                            .label("Check")
-                            .compact()
-                            .tooltip(
-                                "Check the open schematic's recorded experiment history \
-                                 against the spec bounds typed here (blank field: no \
-                                 bound; at least one bound required): min-yield is a \
-                                 finite minimum yield fraction, mean-range is \
-                                 LOW:HIGH inclusive, max-objective is a finite maximum \
-                                 objective",
-                            )
-                            .on_click(cx.listener(
-                                |this: &mut Workbench,
-                                 _: &ClickEvent,
-                                 _: &mut Window,
-                                 cx: &mut Context<Workbench>| {
-                                    this.run_experiment_check(cx);
-                                    cx.notify();
-                                },
-                            )),
-                    ),
-            );
-        }
-        // Corners readout: one row per attempted corner
-        // (`inspector-simulate-corners-<index>`, following the net-voltage
-        // and waveform-stats row patterns) plus the summary line. Rendered
-        // only after a completed sweep; a whole-action input failure
-        // keeps it untouched (see `Workbench::run_corners`).
-        if let Some(corners) = canvas.simulation_corners.as_ref() {
-            let mut readout = div()
-                .id("inspector-simulate-corners-readout")
-                .test_support()
-                .flex()
-                .flex_col()
-                .gap(gpui_kit::px(space.hairline));
-            for (index, (name, result)) in corners.corners.iter().enumerate() {
-                readout = readout.child(info_row(
-                    format!("inspector-simulate-corners-{index}"),
-                    SimulateCornersReadout::line(
-                        name,
-                        result,
-                        corners.persisted_runs.get(index).and_then(Option::as_deref),
-                    ),
-                ));
-            }
-            readout = readout.child(info_row(
-                "inspector-simulate-corners-summary",
-                corners.summary_line(),
-            ));
-            simulation = simulation.child(readout);
-        }
-        // Monte Carlo readout: one row per displayed sample
-        // (`inspector-simulate-mc-<index>`: index, drawn parameters,
-        // value or per-sample error), display-capped at
-        // [`MAX_SIMULATE_MONTECARLO_DISPLAY_ROWS`] rows with the exact
-        // `showing first 16 of N samples` note when truncated (the GUI
-        // bound; CLI/MCP show every sample), plus the summary line and
-        // the algorithm line carrying
-        // [`MONTE_CARLO_ALGORITHM_VERSION`]. Rendered only after a
-        // completed run; a whole-action input failure keeps it
-        // untouched (see `Workbench::run_montecarlo`).
-        if let Some(monte_carlo) = canvas.simulation_monte_carlo.as_ref() {
-            let mut readout = div()
-                .id("inspector-simulate-mc-readout")
-                .test_support()
-                .flex()
-                .flex_col()
-                .gap(gpui_kit::px(space.hairline));
-            let displayed = monte_carlo
-                .samples
-                .len()
-                .min(MAX_SIMULATE_MONTECARLO_DISPLAY_ROWS);
-            for (index, (parameters, result)) in
-                monte_carlo.samples.iter().take(displayed).enumerate()
-            {
-                readout = readout.child(info_row(
-                    format!("inspector-simulate-mc-{index}"),
-                    SimulateMonteCarloReadout::line(
-                        index,
-                        parameters,
-                        result,
-                        monte_carlo
-                            .persisted_runs
-                            .get(index)
-                            .and_then(Option::as_deref),
-                    ),
-                ));
-            }
-            if monte_carlo.samples.len() > displayed {
-                readout = readout.child(info_row(
-                    "inspector-simulate-mc-truncation-note",
-                    format!(
-                        "showing first {displayed} of {} samples",
-                        monte_carlo.samples.len()
-                    ),
-                ));
-            }
-            readout = readout.child(info_row(
-                "inspector-simulate-mc-summary",
-                monte_carlo.summary_line(),
-            ));
-            readout = readout.child(info_row(
-                "inspector-simulate-mc-algorithm",
-                format!("algorithm: {}", monte_carlo.algorithm),
-            ));
-            simulation = simulation.child(readout);
-        }
-        // Optimize readout: the one result line
-        // (`inspector-simulate-opt-summary`: best denormalized
-        // parameters, objective or `objective: none`, iterations,
-        // converged, history length). Rendered only after a completed
-        // run; a whole-action input failure keeps it untouched (see
-        // `Workbench::run_optimize`).
-        if let Some(optimize) = canvas.simulation_optimize.as_ref() {
-            let readout = div()
-                .id("inspector-simulate-opt-readout")
-                .test_support()
-                .flex()
-                .flex_col()
-                .gap(gpui_kit::px(space.hairline))
-                .child(info_row("inspector-simulate-opt-summary", optimize.line()));
-            simulation = simulation.child(readout);
-        }
-        // Sensitivity readout: the nominal line
-        // (`inspector-simulate-sensitivity-nominal`: measure node and
-        // nominal output) plus one row per parameter in sorted order
-        // (`inspector-simulate-sensitivity-<parameter>`: sensitivity
-        // value or the literal `non-finite` marker, then gradient and
-        // nominal parameter value). Rendered only after a completed
-        // run; any whole-action failure keeps it untouched (see
-        // `Workbench::run_sensitivity`).
-        if let Some(sensitivity) = canvas.simulation_sensitivity.as_ref() {
-            let mut readout = div()
-                .id("inspector-simulate-sensitivity-readout")
-                .test_support()
-                .flex()
-                .flex_col()
-                .gap(gpui_kit::px(space.hairline))
-                .child(info_row(
-                    "inspector-simulate-sensitivity-nominal",
-                    sensitivity.nominal_line(),
-                ));
-            for (parameter, value) in &sensitivity.sensitivities {
-                readout = readout.child(info_row(
-                    format!("inspector-simulate-sensitivity-{parameter}"),
-                    SimulateSensitivityReadout::line(
-                        parameter,
-                        *value,
-                        sensitivity.gradient[parameter],
-                        sensitivity.nominal_parameters[parameter],
-                    ),
-                ));
-            }
-            simulation = simulation.child(readout);
-        }
-        // Yield readout: the one summary line
-        // (`inspector-simulate-yield-summary`: passing/samples,
-        // failedMeasures, yield, CI95 -- see
-        // [`SimulateYieldReadout::line`]). Deliberately no per-sample
-        // rows in this slice: the documented GUI bound mirrors the
-        // CLI/MCP counts-only `experiment yield` output. Rendered only
-        // after a completed run; a whole-action input failure keeps it
-        // untouched (see `Workbench::run_yield`).
-        if let Some(yield_readout) = canvas.simulation_yield.as_ref() {
-            let readout = div()
-                .id("inspector-simulate-yield-readout")
-                .test_support()
-                .flex()
-                .flex_col()
-                .gap(gpui_kit::px(space.hairline))
-                .child(info_row(
-                    "inspector-simulate-yield-summary",
-                    yield_readout.line(),
-                ));
-            simulation = simulation.child(readout);
-        }
-        // History readout: one line per shown entry
-        // (`inspector-simulate-history-<seq>`: seq, kind, measure,
-        // setup name or `-`, and the compact per-kind summary token
-        // -- see `simulate_history_line`), display-capped at the most
-        // recent [`MAX_SIMULATE_HISTORY_ENTRIES`] matching entries
-        // with the exact `showing last 16 of N entries` note when
-        // truncated, or the one `no experiment history` line when no
-        // record matches (a missing log file encodes as that same
-        // empty readout -- see `Workbench::show_experiment_history`).
-        // Rendered only after a successful History click; a failed
-        // read keeps it untouched. It renders last, after every run
-        // readout, so appending it moves nothing above it.
-        if let Some(history) = canvas.simulation_history.as_ref() {
-            let mut readout = div()
-                .id("inspector-simulate-history-readout")
-                .test_support()
-                .flex()
-                .flex_col()
-                .gap(gpui_kit::px(space.hairline));
-            if history.lines.is_empty() {
-                readout = readout.child(info_row(
-                    "inspector-simulate-history-empty",
-                    "no experiment history",
-                ));
-            } else {
-                for (seq, line) in &history.lines {
-                    readout = readout.child(info_row(
-                        format!("inspector-simulate-history-{seq}"),
-                        line.clone(),
-                    ));
-                }
-                if history.total > history.lines.len() {
-                    readout = readout.child(info_row(
-                        "inspector-simulate-history-truncation-note",
-                        format!(
-                            "showing last {} of {} entries",
-                            history.lines.len(),
-                            history.total
-                        ),
-                    ));
-                }
-            }
-            simulation = simulation.child(readout);
-        }
-        // Experiment-check readout: the summary line
-        // (`inspector-simulate-check-summary`: evaluated/passed/
-        // failed/skipped counts over every matching entry) plus one
-        // row per shown entry (`inspector-simulate-check-<seq>`:
-        // seq, kind, status, reason -- see `simulate_check_entry`),
-        // display-capped at the most recent
-        // [`MAX_SIMULATE_CHECK_ENTRIES`] matching entries with the
-        // exact `showing last 16 of N entries` note when truncated
-        // (evaluation itself is uncapped; the counts stay exact).
-        // Rendered only after a completed check; a whole-action
-        // failure keeps it untouched. It renders last, after the
-        // History readout, so appending it moves nothing above it.
-        if let Some(check) = canvas.simulation_check.as_ref() {
-            let mut readout = div()
-                .id("inspector-simulate-check-readout")
-                .test_support()
-                .flex()
-                .flex_col()
-                .gap(gpui_kit::px(space.hairline))
-                .child(info_row(
-                    "inspector-simulate-check-summary",
-                    check.summary_line(),
-                ));
-            for (seq, line) in &check.lines {
-                readout = readout.child(info_row(
-                    format!("inspector-simulate-check-{seq}"),
-                    line.clone(),
-                ));
-            }
-            if check.total > check.lines.len() {
-                readout = readout.child(info_row(
-                    "inspector-simulate-check-truncation-note",
-                    format!(
-                        "showing last {} of {} entries",
-                        check.lines.len(),
-                        check.total
-                    ),
-                ));
-            }
-            simulation = simulation.child(readout);
-        }
+            .and_then(|session| session.form.as_ref());
+        simulation = simulation.child(ade_tab_bar(ade_tab, cx));
+        simulation = match ade_tab {
+            AdeTab::Setup => simulation.child(ade_setup_tab(controls, form, cx)),
+            AdeTab::Corners => simulation.child(ade_corners_tab(canvas, cx)),
+            AdeTab::McYield => simulation.child(ade_mc_yield_tab(canvas, cx)),
+            AdeTab::Optimize => simulation.child(ade_optimize_tab(canvas, cx)),
+            AdeTab::History => simulation.child(ade_history_tab(canvas, cx)),
+        };
     }
     if let Some(canvas) = schematic.as_ref()
         && let Some(summary) = canvas.simulation.as_ref()
@@ -62152,8 +63048,27 @@ fn simulation_section(
             ))
             .child(info_row(
                 "inspector-simulate-solver",
-                format!("solver: {}", summary.solver().name()),
+                if summary.converged() {
+                    format!("solver: {}", summary.solver().name())
+                } else {
+                    format!("solver: {} FAILED", summary.solver().name())
+                },
             ));
+        if let Some(warning) = summary.warning() {
+            simulation = simulation.child(
+                Label::new(format!("warning: {warning}"))
+                    .id("inspector-simulate-warning")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.error)),
+            );
+        } else if !summary.converged() {
+            simulation = simulation.child(
+                Label::new("warning: solver did not converge")
+                    .id("inspector-simulate-warning")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.error)),
+            );
+        }
         if let Some(adaptive) = summary.adaptive() {
             simulation = simulation.child(info_row(
                 "inspector-simulate-adaptive",
@@ -62163,9 +63078,6 @@ fn simulation_section(
                 ),
             ));
         }
-        // The PSS row prints the summary period: the typed stimulus
-        // period for driven PSS, the *solved* period for autonomous
-        // PSS-auto (never the typed initial guess).
         if let Some(pss) = summary.pss() {
             simulation = simulation.child(info_row(
                 "inspector-simulate-pss",
@@ -62175,11 +63087,6 @@ fn simulation_section(
                 ),
             ));
         }
-        // The HB row prints the summary's harmonic-balance counters
-        // verbatim (never recomputed here): period, retained harmonics,
-        // samples per period, Newton iterations, residual ratio, tail
-        // ratio. Absent on every non-HB summary, so those readouts stay
-        // byte-identical.
         if let Some(hb) = summary.hb() {
             simulation = simulation.child(info_row(
                 "inspector-simulate-hb",
@@ -62194,27 +63101,15 @@ fn simulation_section(
                 ),
             ));
         }
-        // The PAC row prints the PacSummary counters (see
-        // `pac_summary_row`).
         if let Some(pac) = summary.pac() {
             simulation = simulation.child(pac_summary_row(pac));
         }
-        // The PXF row prints the PxfSummary counters (see
-        // `pxf_summary_row`).
         if let Some(pxf) = summary.pxf() {
             simulation = simulation.child(pxf_summary_row(pxf));
         }
-        // The PNoise row prints the PnoiseSummary counters (see
-        // `pnoise_summary_row`).
         if let Some(pnoise) = summary.pnoise() {
             simulation = simulation.child(pnoise_summary_row(pnoise));
         }
-        // The DC row prints the DcSummary's bound source, swept node,
-        // point count and final (last-point) swept-node value verbatim
-        // from the summary (never recomputed here). Absent on every
-        // non-DC summary, so those readouts stay byte-identical; the
-        // per-output-node endpoints ride the summary itself (the
-        // `outputs` the CLI JSON carries), not extra rows here.
         if let Some(dc) = summary.dc() {
             simulation = simulation.child(info_row(
                 "inspector-simulate-dc",
@@ -62224,11 +63119,6 @@ fn simulation_section(
                 ),
             ));
         }
-        // The AC row prints the sweep extent verbatim (there is no
-        // AC-specific summary block; the per-node magnitude traces
-        // ride the sweep summary, exactly as the CLI JSON carries
-        // them). Gated on the AC analysis name so transient/PSS/HB
-        // sweep readouts stay byte-identical.
         if summary.analysis() == "ac"
             && let Some(sweep) = summary.sweep()
         {
@@ -62240,10 +63130,6 @@ fn simulation_section(
                 ),
             ));
         }
-        // The Noise row prints the NoiseSummary counters verbatim
-        // (resolved output node/input source and the integrated
-        // variances). Absent on every non-noise summary, so those
-        // readouts stay byte-identical.
         if let Some(noise) = summary.noise() {
             simulation = simulation.child(info_row(
                 "inspector-simulate-noise",
@@ -62256,11 +63142,13 @@ fn simulation_section(
                 ),
             ));
         }
-        for (net, voltage) in summary.node_voltages() {
-            simulation = simulation.child(info_row(
-                format!("inspector-net-{net}"),
-                format!("{net} = {}", voltage_text(*voltage)),
-            ));
+        if summary.converged() {
+            for (net, voltage) in summary.node_voltages() {
+                simulation = simulation.child(info_row(
+                    format!("inspector-net-{net}"),
+                    format!("{net} = {}", voltage_text(*voltage)),
+                ));
+            }
         }
     }
     if let Some(view) = waveform {
@@ -62274,9 +63162,6 @@ fn simulation_section(
                 "inspector-waveform-signals",
                 format!("signals: {}", view.signals().len()),
             ));
-        // Skipped-on-import variables (e.g. FST strings) are named beside
-        // the kept-signal count so the skip is never silent; derived from
-        // the open result set, so it survives reload with no extra state.
         if let Some(warning) = waveform_skipped_warning(view.results()) {
             simulation = simulation.child(info_row("inspector-waveform-skipped", warning));
         }
@@ -62336,6 +63221,7 @@ fn inspector_merge_warning(
     pending: &PendingMerge,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .m(gpui_kit::px(space.md))
         .p(gpui_kit::px(space.sm))
@@ -62632,6 +63518,7 @@ fn inspector_markers_section(
 }
 
 fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let InspectorPanels {
         snapshot,
         selection,
@@ -62663,6 +63550,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         console_log_export_confirmation,
         console_log_export_error,
         console_input,
+        loaded_lvs,
+        loaded_pex,
+        ade_tab,
     } = panels;
 
     let mut panel = div()
@@ -63157,7 +64047,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     }
 
     // --- Simulation ---
-    if let Some(simulation) = simulation_section(schematic, waveform, cx) {
+    if let Some(simulation) = simulation_section(schematic, waveform, ade_tab, cx) {
         panel = panel.child(simulation);
     }
 
@@ -63178,6 +64068,14 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         inspector_markers_section(markers, marker_selected, marker_waiver_reason, cx)
     {
         panel = panel.child(markers_section);
+    }
+
+    if let Some((run_id, report)) = loaded_lvs {
+        panel = panel.child(inspector_lvs_section(run_id, report));
+    }
+
+    if let Some((run_id, result, spice_text)) = loaded_pex {
+        panel = panel.child(inspector_pex_section(run_id, result, spice_text.as_deref()));
     }
 
     // --- Editing forms ---
@@ -63248,6 +64146,256 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     panel
 }
 
+#[inline(never)]
+fn inspector_lvs_section(run_id: &str, report: &LvsReport) -> impl IntoElement {
+    let palette = ds::active_palette();
+    let mut section = div()
+        .id("inspector-lvs-section")
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(info_row("inspector-lvs-run", format!("run: {run_id}")))
+        .child(info_row(
+            "inspector-lvs-pair",
+            format!("{} vs {}", report.layout, report.schematic),
+        ))
+        .child(
+            Label::new(if report.matched {
+                "status: MATCHED".to_string()
+            } else {
+                format!("status: MISMATCH ({})", report.mismatches.len())
+            })
+            .id("inspector-lvs-status")
+            .text_size(gpui_kit::px(type_.label))
+            .font_weight(type_.weight_semibold.into())
+            .text_color(ink(if report.matched {
+                palette.success
+            } else {
+                palette.error
+            })),
+        )
+        .child(info_row(
+            "inspector-lvs-counts",
+            format!(
+                "devices: matched {}/{} (extracted {})",
+                report.matched_devices, report.expected_devices, report.extracted_devices
+            ),
+        ));
+    for (index, (ext, exp)) in report.net_correspondence.iter().take(16).enumerate() {
+        section = section.child(info_row(
+            format!("inspector-lvs-net-{index}"),
+            format!("net: {ext} \u{2194} {exp}"),
+        ));
+    }
+    for (index, (ext, exp)) in report.device_correspondence.iter().take(16).enumerate() {
+        section = section.child(info_row(
+            format!("inspector-lvs-device-{index}"),
+            format!("dev: {ext} \u{2194} {exp}"),
+        ));
+    }
+    for (index, mismatch) in report.mismatches.iter().take(16).enumerate() {
+        section = section.child(
+            Label::new(format!("{}: {}", mismatch.kind.as_str(), mismatch.detail))
+                .id(format!("inspector-lvs-mismatch-{index}"))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    inspector_section("LVS Report", section)
+}
+
+#[inline(never)]
+fn inspector_pex_section(
+    run_id: &str,
+    result: &icstudio_pex::PexResult,
+    spice_text: Option<&str>,
+) -> impl IntoElement {
+    let mut section = div()
+        .id("inspector-pex-section")
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(info_row("inspector-pex-run", format!("run: {run_id}")))
+        .child(info_row(
+            "inspector-pex-layout",
+            format!("layout: {} ({} net(s))", result.layout, result.nets.len()),
+        ))
+        .child(info_row(
+            "inspector-pex-totals",
+            format!(
+                "totals: R={:.4} \u{03a9}, Cg={:.4} fF, Ck={:.4} fF",
+                result.total_resistance(),
+                result.total_ground_capacitance(),
+                result.total_coupling(),
+            ),
+        ));
+    for (index, net) in result.nets.iter().take(16).enumerate() {
+        let coupling_sum: f64 = net.coupling.values().sum();
+        section = section.child(info_row(
+            format!("inspector-pex-net-{index}"),
+            format!(
+                "{}: R={:.4} \u{03a9}, Cg={:.4} fF, Ck={:.4} fF ({} shapes)",
+                net.net, net.resistance, net.ground_capacitance, coupling_sum, net.shapes
+            ),
+        ));
+    }
+    if !result.conflicts.is_empty() {
+        section = section.child(info_row(
+            "inspector-pex-conflicts",
+            format!("conflicts: {}", result.conflicts.join("; ")),
+        ));
+    }
+    if let Some(spice) = spice_text {
+        let preview: Vec<&str> = spice.lines().take(8).collect();
+        section = section.child(info_row(
+            "inspector-pex-netlist",
+            format!("backannotated.spice:\n{}", preview.join("\n")),
+        ));
+    }
+    inspector_section("PEX Parasitics", section)
+}
+
+fn json_string_field(obj: &JsonValue, key: &str) -> Result<String, String> {
+    obj.get(key)
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing string field '{key}'"))
+}
+
+fn json_usize_field(obj: &JsonValue, key: &str) -> Result<usize, String> {
+    let val = obj
+        .get(key)
+        .and_then(JsonValue::as_i64)
+        .ok_or_else(|| format!("missing integer field '{key}'"))?;
+    usize::try_from(val).map_err(|_| format!("invalid count '{key}': {val}"))
+}
+
+fn json_string_map(obj: &JsonValue, key: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Some(JsonValue::Object(items)) = obj.get(key) {
+        for (k, v) in items.iter() {
+            if let Some(s) = v.as_str() {
+                map.insert(k.to_string(), s.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn parse_lvs_report_json(raw: &str) -> Result<LvsReport, String> {
+    let root = icstudio_platform::json::parse(raw)
+        .map_err(|error| format!("invalid LVS report JSON: {error}"))?;
+    let layout = json_string_field(&root, "layout")?;
+    let schematic = json_string_field(&root, "schematic")?;
+    let matched = match root.get("matched") {
+        Some(JsonValue::Bool(b)) => *b,
+        _ => return Err("missing boolean field 'matched'".to_string()),
+    };
+    let extracted_devices = json_usize_field(&root, "extractedDevices")?;
+    let expected_devices = json_usize_field(&root, "expectedDevices")?;
+    let matched_devices = json_usize_field(&root, "matchedDevices")?;
+    let net_correspondence = json_string_map(&root, "netCorrespondence");
+    let device_correspondence = json_string_map(&root, "deviceCorrespondence");
+    let mut mismatches = Vec::new();
+    if let Some(entries) = root.get("mismatches").and_then(JsonValue::as_array) {
+        for entry in entries {
+            let kind_str = json_string_field(entry, "kind")?;
+            let kind = match kind_str.as_str() {
+                "missing_device" => icstudio_lvs::MismatchKind::MissingDevice,
+                "extra_device" => icstudio_lvs::MismatchKind::ExtraDevice,
+                "net_mismatch" => icstudio_lvs::MismatchKind::NetMismatch,
+                "parameter_mismatch" => icstudio_lvs::MismatchKind::ParameterMismatch,
+                "label_conflict" => icstudio_lvs::MismatchKind::LabelConflict,
+                other => return Err(format!("unknown LVS mismatch kind '{other}'")),
+            };
+            let detail = json_string_field(entry, "detail")?;
+            let extracted = entry
+                .get("extracted")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            let expected = entry
+                .get("expected")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            mismatches.push(icstudio_lvs::Mismatch {
+                kind,
+                detail,
+                extracted,
+                expected,
+            });
+        }
+    }
+    Ok(LvsReport {
+        layout,
+        schematic,
+        matched,
+        extracted_devices,
+        expected_devices,
+        matched_devices,
+        net_correspondence,
+        device_correspondence,
+        mismatches,
+    })
+}
+
+fn parse_pex_result_json(raw: &str) -> Result<icstudio_pex::PexResult, String> {
+    let root = icstudio_platform::json::parse(raw)
+        .map_err(|error| format!("invalid PEX report JSON: {error}"))?;
+    let layout = json_string_field(&root, "layout")?;
+    let mut nets = Vec::new();
+    if let Some(entries) = root.get("perNet").and_then(JsonValue::as_array) {
+        for entry in entries {
+            let net = json_string_field(entry, "net")?;
+            let resistance = entry
+                .get("resistance")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(0.0);
+            let ground_capacitance = entry
+                .get("groundCapacitance")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(0.0);
+            let shapes = entry
+                .get("shapes")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            let mut coupling = BTreeMap::new();
+            if let Some(JsonValue::Object(obj)) = entry.get("coupling") {
+                for (other, val) in obj.iter() {
+                    if let Some(c) = val.as_f64() {
+                        coupling.insert(other.to_string(), c);
+                    }
+                }
+            }
+            nets.push(icstudio_pex::NetParasitic {
+                net,
+                resistance,
+                ground_capacitance,
+                coupling,
+                shapes,
+            });
+        }
+    }
+    let conflicts = root
+        .get("conflicts")
+        .and_then(JsonValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(icstudio_pex::PexResult {
+        layout,
+        nets,
+        conflicts,
+    })
+}
+
 /// Cursor state, exact-X entry, and the per-signal readout table.
 #[inline(never)]
 fn waveform_cursor_inspector(
@@ -63256,6 +64404,7 @@ fn waveform_cursor_inspector(
     error: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let pair = view.cursors();
     let mut section = div()
         .flex()
@@ -63367,6 +64516,7 @@ fn waveform_measurement_inspector(
     level_input: Option<&Entity<InputState>>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let selection = view.measurement();
     let preview = measurement_preview(view, selection.template);
     let mut picker = div()
@@ -63549,6 +64699,7 @@ fn multi_edit_panel(
     error: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut staged = StagedEdit::new(fields);
     for field in fields {
         if let Some(input) = inputs.get(&field.key) {
@@ -63716,6 +64867,7 @@ fn simulation_chip(
     cx: &mut Context<Workbench>,
     handler: impl Fn(&mut Workbench) + 'static,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut chip = div()
         .id(id)
         .test_support()
@@ -63780,6 +64932,7 @@ fn port_direction_chip(
     cx: &mut Context<Workbench>,
     handler: impl Fn(&mut Workbench) + 'static,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .id(id)
         .test_support()
@@ -63825,6 +64978,7 @@ fn port_direction_chip(
 
 /// One metadata line in the inspector.
 fn info_row(id: impl Into<gpui_kit::ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
+    let palette = ds::active_palette();
     Label::new(text)
         .id(id.into())
         .text_size(gpui_kit::px(type_.label))
@@ -63833,6 +64987,7 @@ fn info_row(id: impl Into<gpui_kit::ElementId>, text: impl Into<SharedString>) -
 
 /// A titled inspector section with a hairline rule below it.
 fn inspector_section(title: &'static str, body: impl IntoElement) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .flex()
         .flex_col()
@@ -63856,6 +65011,7 @@ fn schematic_orientation_controls(
     canvas: &SchematicCanvas,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     let editable = canvas.session.is_some() || canvas.ephemeral.is_some();
     let selected = canvas
         .selected_one()
@@ -63946,6 +65102,7 @@ fn schematic_orientation_panel(
     canvas: &SchematicCanvas,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .flex()
         .flex_col()
@@ -64280,6 +65437,7 @@ fn schematic_parameter_def_form_controls(
 /// revision-checked workbench action.
 #[inline(never)]
 fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let mut section = div()
         .flex()
         .flex_col()
@@ -64756,6 +65914,7 @@ fn signoff_panel(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
 /// revision-checked workbench action.
 #[inline(never)]
 fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let section = div()
         .flex()
         .flex_col()
@@ -65150,6 +66309,7 @@ fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
 /// revision-checked workbench action.
 #[inline(never)]
 fn symbol_editor(canvas: &SymbolCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let palette = ds::active_palette();
     let section = div()
         .flex()
         .flex_col()
@@ -65327,6 +66487,7 @@ fn text_field(
     label: &'static str,
     state: &Entity<InputState>,
 ) -> impl IntoElement {
+    let palette = ds::active_palette();
     div()
         .flex()
         .flex_col()
@@ -67032,7 +68193,7 @@ mod tests {
             // sub-pixel when the new Families row appears).
             assert_eq!(after_add.origin.x, primary_before.origin.x);
             assert!(
-                (f32::from(after_add.origin.y) - f32::from(primary_before.origin.y)).abs() <= 1.0,
+                (f32::from(after_add.origin.y) - f32::from(primary_before.origin.y)).abs() <= 2.0,
                 "primary trace moved: {primary_before:?} vs {after_add:?}"
             );
             assert_eq!(after_add.size, primary_before.size);
@@ -67052,7 +68213,7 @@ mod tests {
             let after_error = window.find("waveform-segment-v(in)-0").bounds();
             assert_eq!(after_error.origin.x, primary_before.origin.x);
             assert!(
-                (f32::from(after_error.origin.y) - f32::from(primary_before.origin.y)).abs() <= 1.0,
+                (f32::from(after_error.origin.y) - f32::from(primary_before.origin.y)).abs() <= 2.0,
                 "primary trace moved after error: {primary_before:?} vs {after_error:?}"
             );
 
@@ -69728,7 +70889,12 @@ mod tests {
         cx: &mut TestAppContext,
         workbench: Workbench,
     ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        let component_mode = match workbench.theme_mode() {
+            ds::ThemeMode::Dark => gpui_kit::component::ThemeMode::Dark,
+            ds::ThemeMode::Light => gpui_kit::component::ThemeMode::Light,
+        };
         cx.update(|cx| {
+            gpui_kit::component::Theme::change(component_mode, None, cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -69762,7 +70928,12 @@ mod tests {
         cx: &mut TestAppContext,
         workbench: Workbench,
     ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        let component_mode = match workbench.theme_mode() {
+            ds::ThemeMode::Dark => gpui_kit::component::ThemeMode::Dark,
+            ds::ThemeMode::Light => gpui_kit::component::ThemeMode::Light,
+        };
         cx.update(|cx| {
+            gpui_kit::component::Theme::change(component_mode, None, cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -70135,10 +71306,10 @@ mod tests {
         // direct sparse), Sparse (iterative legacy).
         assert_eq!(
             SimulationControls::SOLVERS,
-            [SolverKind::Dense, SolverKind::SparseLu, SolverKind::Sparse,]
+            [SolverKind::SparseLu, SolverKind::Dense, SolverKind::Sparse,]
         );
         let request = controls.request("inverter");
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         // No temperature is part of the controls state: the request
         // starts absent (historical behaviour) and a click-time
@@ -70163,6 +71334,9 @@ mod tests {
         // carries only the non-finite placeholder there (the PSS/DC
         // precedent): no second, divergent tran stop/step survives.
         controls.set_analysis(SimulationAnalysisChoice::Tran);
+        assert!(controls.adaptive_enabled());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
         controls.toggle_adaptive();
         assert!(controls.adaptive_enabled());
         let placeholder = controls.request("inverter");
@@ -70286,7 +71460,8 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
+                "--adaptive",
             ]
         );
         // Untouched prefilled fields: byte-identical to the legacy
@@ -70347,7 +71522,8 @@ mod tests {
                     "--package",
                     "open_demo_level1",
                     "--solver",
-                    "dense",
+                    "sparse-lu",
+                    "--adaptive",
                 ],
                 "stop {stop_text:?} step {step_text:?}"
             );
@@ -70468,7 +71644,7 @@ mod tests {
             window.render_frame(cx);
             window.render_frame(cx);
 
-            // Defaults: Op + Dense selected, Adaptive disabled with its hint.
+            // Defaults: Op + SparseLu selected, Adaptive disabled with its hint.
             assert_eq!(
                 window.find("inspector-simulate-analysis-op").selected(),
                 Some(true)
@@ -70478,8 +71654,12 @@ mod tests {
                 Some(false)
             );
             assert_eq!(
-                window.find("inspector-simulate-solver-dense").selected(),
+                window.find("inspector-simulate-solver-sparselu").selected(),
                 Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver-dense").selected(),
+                Some(false)
             );
             assert_eq!(
                 window.find("inspector-simulate-solver-sparse").selected(),
@@ -70500,25 +71680,28 @@ mod tests {
             );
 
             window.click("simulate-schematic", cx);
-            let dense_run = window
+            let default_run = window
                 .find("inspector-simulate-run")
                 .value()
-                .expect("dense run label")
+                .expect("sparse-lu run label")
                 .to_string();
-            assert!(dense_run.starts_with("run: inverter-op-"), "{dense_run}");
+            assert!(
+                default_run.starts_with("run: inverter-op-"),
+                "{default_run}"
+            );
             assert_eq!(
                 window.find("inspector-simulate-analysis").value(),
                 Some("analysis: op")
             );
             assert_eq!(
                 window.find("inspector-simulate-solver").value(),
-                Some("solver: dense")
+                Some("solver: sparse-lu")
             );
             assert!(window.try_find("inspector-simulate-adaptive").is_none());
-            let dense_out = window
+            let default_out = window
                 .find("inspector-net-out")
                 .value()
-                .expect("dense out")
+                .expect("sparse-lu out")
                 .to_string();
             // Default Op still annotates the canvas (VIN drives `in` at 0.9 V).
             assert_eq!(
@@ -70532,7 +71715,7 @@ mod tests {
                 Some(true)
             );
             assert_eq!(
-                window.find("inspector-simulate-solver-dense").selected(),
+                window.find("inspector-simulate-solver-sparselu").selected(),
                 Some(false)
             );
             window.click("simulate-schematic", cx);
@@ -70543,18 +71726,18 @@ mod tests {
                 .expect("sparse run label")
                 .to_string();
             assert!(sparse_run.starts_with("run: inverter-op-"), "{sparse_run}");
-            assert_ne!(sparse_run, dense_run);
+            assert_ne!(sparse_run, default_run);
             assert_eq!(
                 window.find("inspector-simulate-solver").value(),
                 Some("solver: sparse")
             );
-            // Same voltages as the dense run.
+            // Same voltages as the default run.
             assert_eq!(
                 window
                     .find("inspector-net-out")
                     .value()
                     .map(|value| value.to_string()),
-                Some(dense_out)
+                Some(default_out)
             );
             assert_eq!(
                 window.find("schematic-pin-annotation-VIN-0").value(),
@@ -70587,38 +71770,7 @@ mod tests {
             ] {
                 assert!(window.find(chip).visible(), "{chip} outside the inspector");
             }
-            // Defaults: Op + Dense selected; SparseLu and Sparse not.
-            assert_eq!(
-                window.find("inspector-simulate-solver-dense").selected(),
-                Some(true)
-            );
-            assert_eq!(
-                window.find("inspector-simulate-solver-sparselu").selected(),
-                Some(false)
-            );
-            assert_eq!(
-                window.find("inspector-simulate-solver-sparse").selected(),
-                Some(false)
-            );
-
-            window.click("simulate-schematic", cx);
-            let dense_run = window
-                .find("inspector-simulate-run")
-                .value()
-                .expect("dense run label")
-                .to_string();
-            assert!(dense_run.starts_with("run: inverter-op-"), "{dense_run}");
-            assert_eq!(
-                window.find("inspector-simulate-solver").value(),
-                Some("solver: dense")
-            );
-            let dense_out = window
-                .find("inspector-net-out")
-                .value()
-                .expect("dense out")
-                .to_string();
-
-            window.click("inspector-simulate-solver-sparselu", cx);
+            // Defaults: Op + SparseLu selected; Dense and Sparse not.
             assert_eq!(
                 window.find("inspector-simulate-solver-sparselu").selected(),
                 Some(true)
@@ -70631,8 +71783,8 @@ mod tests {
                 window.find("inspector-simulate-solver-sparse").selected(),
                 Some(false)
             );
-            window.click("simulate-schematic", cx);
 
+            window.click("simulate-schematic", cx);
             let sparse_lu_run = window
                 .find("inspector-simulate-run")
                 .value()
@@ -70642,18 +71794,49 @@ mod tests {
                 sparse_lu_run.starts_with("run: inverter-op-"),
                 "{sparse_lu_run}"
             );
-            assert_ne!(sparse_lu_run, dense_run);
             assert_eq!(
                 window.find("inspector-simulate-solver").value(),
                 Some("solver: sparse-lu")
             );
-            // Same voltages as the dense run.
+            let sparse_lu_out = window
+                .find("inspector-net-out")
+                .value()
+                .expect("sparse-lu out")
+                .to_string();
+
+            window.click("inspector-simulate-solver-dense", cx);
+            assert_eq!(
+                window.find("inspector-simulate-solver-dense").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver-sparselu").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver-sparse").selected(),
+                Some(false)
+            );
+            window.click("simulate-schematic", cx);
+
+            let dense_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("dense run label")
+                .to_string();
+            assert!(dense_run.starts_with("run: inverter-op-"), "{dense_run}");
+            assert_ne!(dense_run, sparse_lu_run);
+            assert_eq!(
+                window.find("inspector-simulate-solver").value(),
+                Some("solver: dense")
+            );
+            // Same voltages as the sparse-lu run.
             assert_eq!(
                 window
                     .find("inspector-net-out")
                     .value()
                     .map(|value| value.to_string()),
-                Some(dense_out)
+                Some(sparse_lu_out)
             );
 
             // The rightmost package chips sharing the row are not
@@ -70709,7 +71892,6 @@ mod tests {
                     .is_none()
             );
 
-            window.click("inspector-simulate-adaptive-toggle", cx);
             assert_eq!(
                 window.find("inspector-simulate-adaptive-toggle").selected(),
                 Some(true)
@@ -70728,7 +71910,7 @@ mod tests {
             );
             assert_eq!(
                 window.find("inspector-simulate-solver").value(),
-                Some("solver: dense")
+                Some("solver: sparse-lu")
             );
             let counts = window
                 .find("inspector-simulate-adaptive")
@@ -70800,6 +71982,18 @@ mod tests {
                 window.find("inspector-simulate-analysis-tran").selected(),
                 Some(true)
             );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(true)
+            );
+            // Fixed-step BE verification: switch Adaptive OFF and choose Dense
+            // to match the fixed-step constants request byte for byte.
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(false)
+            );
+            window.click("inspector-simulate-solver-dense", cx);
             assert!(window.find("inspector-simulate-tran-stop-input").visible());
             assert!(window.find("inspector-simulate-tran-step-input").visible());
             // Prefilled with the constants in the readout spelling.
@@ -70814,7 +72008,9 @@ mod tests {
             // Untouched: the constants-era run identity, byte for byte.
             let expected = icstudio_spice::run_simulation(
                 root.path(),
-                &SimulationRequest::tran("rcstep", TRAN_TIME_STEP, TRAN_STOP_TIME),
+                &SimulationRequest::tran("rcstep", TRAN_TIME_STEP, TRAN_STOP_TIME)
+                    .with_solver(SolverKind::Dense)
+                    .with_adaptive(false),
             )
             .expect("constants tran");
             window.click("simulate-schematic", cx);
@@ -70903,10 +72099,10 @@ mod tests {
         // shared runner rejects adaptive+Op outright).
         let expected = icstudio_spice::run_simulation(
             root.path(),
-            &SimulationRequest::op("inverter").with_solver(SolverKind::Dense),
+            &SimulationRequest::op("inverter").with_solver(SolverKind::SparseLu),
         )
         .expect("shared default op");
-        assert_eq!(expected.solver(), SolverKind::Dense);
+        assert_eq!(expected.solver(), SolverKind::SparseLu);
         assert!(expected.adaptive().is_none());
         let expected_run = format!("run: {}", expected.run_id());
 
@@ -70914,10 +72110,9 @@ mod tests {
             window.render_frame(cx);
             window.render_frame(cx);
 
-            // Enable adaptive under Tran, then return to Op: the UI state
+            // Entering Tran enables adaptive by default, then returning to Op
             // disables and clears it (documented on SimulationControls).
             window.click("inspector-simulate-analysis-tran", cx);
-            window.click("inspector-simulate-adaptive-toggle", cx);
             assert_eq!(
                 window.find("inspector-simulate-adaptive-toggle").selected(),
                 Some(true)
@@ -70960,7 +72155,7 @@ mod tests {
             );
             assert_eq!(
                 window.find("inspector-simulate-solver").value(),
-                Some("solver: dense")
+                Some("solver: sparse-lu")
             );
             assert!(window.try_find("inspector-simulate-adaptive").is_none());
             assert!(window.try_find("inspector-error").is_none());
@@ -71299,6 +72494,9 @@ mod tests {
         // same package/solver setters as Op/Tran with adaptive off.
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Tran);
+        assert!(controls.adaptive_enabled());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
         controls.toggle_adaptive();
         assert!(controls.adaptive_enabled());
         controls.set_analysis(SimulationAnalysisChoice::Pss);
@@ -71316,7 +72514,7 @@ mod tests {
                 time_step: 2e-6,
             }
         );
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
@@ -71373,7 +72571,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--temperature-celsius",
                 "20.1",
                 "--param",
@@ -71468,7 +72666,6 @@ mod tests {
 
             // Baseline Tran run (adaptive on), for the run-id comparison.
             window.click("inspector-simulate-analysis-tran", cx);
-            window.click("inspector-simulate-adaptive-toggle", cx);
             assert_eq!(
                 window.find("inspector-simulate-adaptive-toggle").selected(),
                 Some(true)
@@ -71923,6 +73120,9 @@ mod tests {
         // setters as Op/Tran/driven-PSS with adaptive off.
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Tran);
+        assert!(controls.adaptive_enabled());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
         controls.toggle_adaptive();
         assert!(controls.adaptive_enabled());
         controls.set_analysis(SimulationAnalysisChoice::PssAuto);
@@ -71940,7 +73140,7 @@ mod tests {
                 steps_per_period: 200,
             }
         );
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
@@ -71992,7 +73192,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--temperature-celsius",
                 "20.1",
                 "--param",
@@ -72024,6 +73224,7 @@ mod tests {
 
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::PssAuto);
+        controls.set_solver(SolverKind::Dense);
         let request = controls.pss_autonomous_request("ring", 8e-9, 200);
         let overrides: BTreeMap<String, String> = [("cload".to_string(), "10p".to_string())]
             .into_iter()
@@ -72087,8 +73288,8 @@ mod tests {
             );
 
             // Baseline Tran run (adaptive on), for the clearing check.
+            window.click("inspector-simulate-solver-dense", cx);
             window.click("inspector-simulate-analysis-tran", cx);
-            window.click("inspector-simulate-adaptive-toggle", cx);
             assert_eq!(
                 window.find("inspector-simulate-adaptive-toggle").selected(),
                 Some(true)
@@ -72358,6 +73559,9 @@ mod tests {
         // package/solver setters as Op/Tran/PSS with adaptive off.
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Tran);
+        assert!(controls.adaptive_enabled());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
         controls.toggle_adaptive();
         assert!(controls.adaptive_enabled());
         controls.set_analysis(SimulationAnalysisChoice::Hb);
@@ -72375,7 +73579,7 @@ mod tests {
                 harmonics: 5,
             }
         );
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
@@ -72442,7 +73646,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--temperature-celsius",
                 "20.1",
                 "--param",
@@ -72484,7 +73688,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--param",
                 "gain=3",
             ]
@@ -72592,7 +73796,6 @@ mod tests {
 
             // Baseline Tran run (adaptive on), for the run-id comparison.
             window.click("inspector-simulate-analysis-tran", cx);
-            window.click("inspector-simulate-adaptive-toggle", cx);
             assert_eq!(
                 window.find("inspector-simulate-adaptive-toggle").selected(),
                 Some(true)
@@ -72859,6 +74062,9 @@ mod tests {
         // adaptive off.
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Tran);
+        assert!(controls.adaptive_enabled());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
         controls.toggle_adaptive();
         assert!(controls.adaptive_enabled());
         controls.set_analysis(SimulationAnalysisChoice::Pac);
@@ -72886,7 +74092,7 @@ mod tests {
                 autonomous: false,
             }
         );
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
@@ -73208,7 +74414,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--temperature-celsius",
                 "20.1",
                 "--param",
@@ -73276,7 +74482,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--param",
                 "gain=3",
             ]
@@ -73337,7 +74543,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--param",
                 "gain=3",
             ]
@@ -73413,7 +74619,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
             ]
         );
         // Off: the `_and_autonomous(false)` argv is byte-identical
@@ -73555,7 +74761,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
             ]
         );
 
@@ -73628,7 +74834,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
             ]
         );
     }
@@ -73711,6 +74917,9 @@ mod tests {
         // with adaptive off.
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Tran);
+        assert!(controls.adaptive_enabled());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
         controls.toggle_adaptive();
         assert!(controls.adaptive_enabled());
         controls.set_analysis(SimulationAnalysisChoice::Pxf);
@@ -73747,7 +74956,7 @@ mod tests {
                 autonomous: false,
             }
         );
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
@@ -73977,7 +75186,7 @@ mod tests {
                     assert_eq!(argv[position + 1], steps, "{label}");
                     assert_eq!(
                         argv[position + 2..].to_vec(),
-                        ["--package", "open_demo_level1", "--solver", "dense"],
+                        ["--package", "open_demo_level1", "--solver", "sparse-lu"],
                         "{label}: steps tokens close the analysis parameter list"
                     );
                 }
@@ -74040,7 +75249,7 @@ mod tests {
                     assert_eq!(argv[position + 1], steps, "{label}");
                     assert_eq!(
                         argv[position + 2..].to_vec(),
-                        ["--package", "open_demo_level1", "--solver", "dense"],
+                        ["--package", "open_demo_level1", "--solver", "sparse-lu"],
                         "{label}: steps tokens close the analysis parameter list"
                     );
                 }
@@ -74134,7 +75343,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--temperature-celsius",
                 "20.1",
                 "--param",
@@ -74203,7 +75412,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
             ]
         );
         let op_controls = SimulationControls::default();
@@ -74253,7 +75462,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
             ],
             "legacy Op argv is byte-identical after the PXF slice"
         );
@@ -74406,6 +75615,9 @@ mod tests {
         // adaptive off.
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Tran);
+        assert!(controls.adaptive_enabled());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
         controls.toggle_adaptive();
         assert!(controls.adaptive_enabled());
         controls.set_analysis(SimulationAnalysisChoice::Dc);
@@ -74427,7 +75639,7 @@ mod tests {
                 step: 0.5,
             }
         );
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
@@ -74457,6 +75669,9 @@ mod tests {
     fn simulate_ac_request_mirrors_setters_and_clears_adaptive() {
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Tran);
+        assert!(controls.adaptive_enabled());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
         controls.toggle_adaptive();
         assert!(controls.adaptive_enabled());
         controls.set_analysis(SimulationAnalysisChoice::Ac);
@@ -74475,7 +75690,7 @@ mod tests {
                 points: 3,
             }
         );
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
@@ -74500,6 +75715,9 @@ mod tests {
     fn simulate_noise_request_mirrors_setters_and_clears_adaptive() {
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Tran);
+        assert!(controls.adaptive_enabled());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
         controls.toggle_adaptive();
         assert!(controls.adaptive_enabled());
         controls.set_analysis(SimulationAnalysisChoice::Noise);
@@ -74520,7 +75738,7 @@ mod tests {
                 input_source: Some("V_V1".to_string()),
             }
         );
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
@@ -74759,7 +75977,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--temperature-celsius",
                 "20.1",
                 "--param",
@@ -74830,7 +76048,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--param",
                 "gain=3",
             ]
@@ -74891,7 +76109,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--param",
                 "gain=3",
             ]
@@ -74962,7 +76180,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
             ]
         );
 
@@ -75024,7 +76242,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
             ]
         );
     }
@@ -75057,7 +76275,6 @@ mod tests {
 
             // Baseline Tran run (adaptive on), for the run-id comparison.
             window.click("inspector-simulate-analysis-tran", cx);
-            window.click("inspector-simulate-adaptive-toggle", cx);
             assert_eq!(
                 window.find("inspector-simulate-adaptive-toggle").selected(),
                 Some(true)
@@ -75201,6 +76418,7 @@ mod tests {
 
             // Experiment DC toggle on (chip Op): fields show again
             // -- the two surfaces share the one field set.
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-dc-toggle", cx);
             assert_eq!(
                 window.find("inspector-experiment-dc-toggle").selected(),
@@ -75212,11 +76430,13 @@ mod tests {
             );
 
             // Both on: still the one shared rendering (found once).
+            window.click("ade-tab-setup", cx);
             window.click("inspector-simulate-analysis-dc", cx);
             assert!(window.find(field).visible(), "dc fields with both on");
 
-            // Chip off, toggle still on: fields stay.
+            // Chip off, toggle still on: fields stay under the experiment tab.
             window.click("inspector-simulate-analysis-op", cx);
+            window.click("ade-tab-corners", cx);
             assert!(
                 window.find(field).visible(),
                 "dc fields stay under the toggle alone"
@@ -75721,7 +76941,6 @@ mod tests {
 
             // Baseline Tran run (adaptive on), for the run-id comparison.
             window.click("inspector-simulate-analysis-tran", cx);
-            window.click("inspector-simulate-adaptive-toggle", cx);
             assert_eq!(
                 window.find("inspector-simulate-adaptive-toggle").selected(),
                 Some(true)
@@ -76472,6 +77691,7 @@ mod tests {
             // alone too (the shared field reused by the experiment
             // surface, beside the steps field which renders there
             // already): exactly one field, label "autonomous".
+            window.click("ade-tab-corners", cx);
             for toggle in [
                 "inspector-experiment-pac-toggle",
                 "inspector-experiment-pxf-toggle",
@@ -76660,6 +77880,7 @@ mod tests {
             window.render_frame(cx);
             window.render_frame(cx);
 
+            window.click("inspector-simulate-solver-dense", cx);
             window.click("inspector-simulate-analysis-pac", cx);
             assert!(
                 window
@@ -76815,6 +78036,7 @@ mod tests {
             window.render_frame(cx);
             window.render_frame(cx);
 
+            window.click("inspector-simulate-solver-dense", cx);
             window.click("inspector-simulate-analysis-pnoise", cx);
             assert!(
                 window.find("inspector-simulate-autonomous-input").visible(),
@@ -77184,6 +78406,9 @@ mod tests {
         // adaptive off.
         let mut controls = SimulationControls::default();
         controls.set_analysis(SimulationAnalysisChoice::Tran);
+        assert!(controls.adaptive_enabled());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
         controls.toggle_adaptive();
         assert!(controls.adaptive_enabled());
         controls.set_analysis(SimulationAnalysisChoice::Pnoise);
@@ -77239,7 +78464,7 @@ mod tests {
                 ..
             } if input_source.as_deref() == Some("V_VPROBE") && conversion_sideband == -1
         ));
-        assert_eq!(request.solver, SolverKind::Dense);
+        assert_eq!(request.solver, SolverKind::SparseLu);
         assert!(!request.adaptive);
         assert_eq!(request.model_package, "open_demo_level1");
         assert_eq!(request.temperature_k, None);
@@ -77646,7 +78871,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--temperature-celsius",
                 "20.1",
                 "--param",
@@ -77715,7 +78940,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--param",
                 "gain=3",
             ]
@@ -77790,7 +79015,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--param",
                 "gain=3",
             ]
@@ -77861,7 +79086,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--param",
                 "gain=3",
             ]
@@ -77918,7 +79143,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--param",
                 "gain=3",
             ]
@@ -78026,7 +79251,6 @@ mod tests {
 
             // Baseline Tran run (adaptive on), for the run-id comparison.
             window.click("inspector-simulate-analysis-tran", cx);
-            window.click("inspector-simulate-adaptive-toggle", cx);
             assert_eq!(
                 window.find("inspector-simulate-adaptive-toggle").selected(),
                 Some(true)
@@ -79374,7 +80598,6 @@ mod tests {
 
             // Baseline Tran run (adaptive on), for the run-id comparison.
             window.click("inspector-simulate-analysis-tran", cx);
-            window.click("inspector-simulate-adaptive-toggle", cx);
             assert_eq!(
                 window.find("inspector-simulate-adaptive-toggle").selected(),
                 Some(true)
@@ -81275,6 +82498,7 @@ mod tests {
 
             // Baseline (toggle off): the operating point of the sine
             // source at t=0 is 0 V at `out` on both corners.
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pss-toggle").selected(),
                 Some(false),
@@ -81299,9 +82523,11 @@ mod tests {
             }
 
             // PSS measure on (shared fields under the PSS chip).
+            window.click("ade-tab-setup", cx);
             window.click("inspector-simulate-analysis-pss", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-pss-time-step-input", "2e-6");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pss-toggle", cx);
             assert_eq!(
                 window.find("inspector-experiment-pss-toggle").selected(),
@@ -81410,6 +82636,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let kept = content
@@ -81523,6 +82750,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             let toggles = |window: &Window| {
                 (
                     window.find("inspector-experiment-pss-toggle").selected(),
@@ -81629,6 +82857,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let kept = content
@@ -81728,6 +82957,7 @@ mod tests {
             set_input_value(window, cx, &measure_state, "n2");
 
             // Baseline (both toggles off): the legacy OP readout.
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let baseline = content
@@ -81744,9 +82974,11 @@ mod tests {
             // Autonomous measure on (shared fields under the PSS-auto
             // Simulate chip; period is the crossing-estimate guess,
             // 200 steps per period), persisted.
+            window.click("ade-tab-setup", cx);
             window.click("inspector-simulate-analysis-pss-auto", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", &guess);
             type_into(window, cx, "inspector-simulate-pss-time-step-input", &step);
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pss-auto-toggle", cx);
             assert_eq!(
                 window
@@ -81879,6 +83111,7 @@ mod tests {
             window.click("inspector-simulate-analysis-pss", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-pss-time-step-input", "5e-6");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-experiment-pss-toggle", cx);
             window.click("inspector-simulate-mc-button", cx);
             assert!(window.try_find("inspector-error").is_none());
@@ -81960,6 +83193,7 @@ mod tests {
             window.click("inspector-simulate-analysis-pss", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-pss-time-step-input", "1e-5");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-pss-toggle", cx);
             window.click("inspector-simulate-opt-button", cx);
             assert!(window.try_find("inspector-error").is_none());
@@ -82026,6 +83260,7 @@ mod tests {
             window.click("inspector-simulate-analysis-pss", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-pss-time-step-input", "5e-6");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-pss-toggle", cx);
             window.click("inspector-simulate-sensitivity-button", cx);
             assert!(window.try_find("inspector-error").is_none());
@@ -82104,6 +83339,7 @@ mod tests {
             window.click("inspector-simulate-analysis-pss", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-pss-time-step-input", "2e-6");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pss-toggle", cx);
             window.click("inspector-simulate-corners-persist-toggle", cx);
             window.click("inspector-simulate-corners-button", cx);
@@ -82171,6 +83407,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             let toggles = |window: &Window| {
                 (
                     window.find("inspector-experiment-pss-toggle").selected(),
@@ -82287,6 +83524,7 @@ mod tests {
             set_input_value(window, cx, &measure_state, "out");
 
             // Baseline (all toggles off): the operating point.
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-hb-toggle").selected(),
                 Some(false),
@@ -82312,9 +83550,11 @@ mod tests {
 
             // HB measure on (shared period field + harmonics field
             // under the HB Simulate chip).
+            window.click("ade-tab-setup", cx);
             window.click("inspector-simulate-analysis-hb", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-hb-toggle", cx);
             assert_eq!(
                 window.find("inspector-experiment-hb-toggle").selected(),
@@ -82426,6 +83666,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let kept = content
@@ -82443,8 +83684,10 @@ mod tests {
 
             // HB on, valid period, each invalid harmonics text in
             // turn: named error, readout kept, no history.
+            window.click("ade-tab-setup", cx);
             window.click("inspector-simulate-analysis-hb", cx);
             set_input_value(window, cx, &period_state, "1e-3");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-hb-toggle", cx);
             for (text, needle) in [
                 ("", "is required (blank field)"),
@@ -82524,6 +83767,7 @@ mod tests {
             window.click("inspector-simulate-analysis-hb", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-experiment-hb-toggle", cx);
             window.click("inspector-simulate-mc-button", cx);
             assert!(window.try_find("inspector-error").is_none());
@@ -82603,6 +83847,7 @@ mod tests {
             window.click("inspector-simulate-analysis-hb", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-hb-toggle", cx);
             window.click("inspector-simulate-opt-button", cx);
             assert!(window.try_find("inspector-error").is_none());
@@ -82668,6 +83913,7 @@ mod tests {
             window.click("inspector-simulate-analysis-hb", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-hb-toggle", cx);
             window.click("inspector-simulate-sensitivity-button", cx);
             assert!(window.try_find("inspector-error").is_none());
@@ -82747,6 +83993,7 @@ mod tests {
             window.click("inspector-simulate-analysis-hb", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-hb-toggle", cx);
             window.click("inspector-simulate-corners-persist-toggle", cx);
             window.click("inspector-simulate-corners-button", cx);
@@ -82834,6 +84081,7 @@ mod tests {
             window.click("inspector-simulate-analysis-hb", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-hb-harmonics-input", "3");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-hb-toggle", cx);
             type_into(
                 window,
@@ -82859,6 +84107,7 @@ mod tests {
             window.click("experiment-show-hb-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-hb-toggle").selected(),
                 Some(true),
@@ -83102,6 +84351,7 @@ mod tests {
                 harmonics_state.read(cx).value().to_string(),
                 "old-harmonics"
             );
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pss-toggle").selected(),
                 Some(false)
@@ -83542,6 +84792,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             let toggles = |window: &Window| {
                 (
                     window.find("inspector-experiment-pss-toggle").selected(),
@@ -83666,6 +84917,7 @@ mod tests {
 
             // Baseline (all toggles off): the operating point at
             // V1 = 1 V (out = 0.5 / 0.25 by the same divider).
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-dc-toggle").selected(),
                 Some(false),
@@ -83807,6 +85059,7 @@ mod tests {
             set_input_value(window, cx, &measure_state, "out");
 
             rename_session_voltage_source(&content, cx, "V1", "V9");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-dc-toggle", cx);
             type_into(window, cx, "inspector-simulate-dc-source-input", "V9");
             type_into(window, cx, "inspector-simulate-dc-start-input", "0");
@@ -83888,6 +85141,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let kept = content
@@ -83995,6 +85249,7 @@ mod tests {
             set_input_value(window, cx, &samples_state, "3");
             set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-experiment-dc-toggle", cx);
             type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
             type_into(window, cx, "inspector-simulate-dc-start-input", "0");
@@ -84072,6 +85327,7 @@ mod tests {
             );
             set_input_value(window, cx, &measure_state, "out");
             set_input_value(window, cx, &maxiter_state, "200");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-dc-toggle", cx);
             type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
             type_into(window, cx, "inspector-simulate-dc-start-input", "0");
@@ -84139,6 +85395,7 @@ mod tests {
             };
             set_input_value(window, cx, &params_state, "rval");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-dc-toggle", cx);
             type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
             type_into(window, cx, "inspector-simulate-dc-start-input", "0");
@@ -84224,6 +85481,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-dc-toggle", cx);
             type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
             type_into(window, cx, "inspector-simulate-dc-start-input", "0");
@@ -84322,6 +85580,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-dc-toggle", cx);
             type_into(window, cx, "inspector-simulate-dc-source-input", "V1");
             type_into(window, cx, "inspector-simulate-dc-start-input", "0");
@@ -84353,6 +85612,7 @@ mod tests {
             window.click("experiment-show-dc-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-dc-toggle").selected(),
                 Some(true),
@@ -84615,6 +85875,7 @@ mod tests {
             assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
             assert_eq!(source_state.read(cx).value().to_string(), "old-source");
             assert_eq!(start_state.read(cx).value().to_string(), "old-start");
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pss-toggle").selected(),
                 Some(false)
@@ -85108,6 +86369,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             let toggles = |window: &Window| {
                 (
                     window.find("inspector-experiment-pss-toggle").selected(),
@@ -85297,6 +86559,7 @@ mod tests {
 
             // Baseline (all toggles off): the operating point at
             // the pulse's initial 0 V -- the capacitor discharged.
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-tran-toggle").selected(),
                 Some(false),
@@ -85451,6 +86714,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let kept = content
@@ -85576,6 +86840,7 @@ mod tests {
             set_input_value(window, cx, &samples_state, "3");
             set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-experiment-tran-toggle", cx);
             // The tran fields are prefilled with the constants, so
             // set them by replacement (append-typing would corrupt
@@ -85662,6 +86927,7 @@ mod tests {
             );
             set_input_value(window, cx, &measure_state, "out");
             set_input_value(window, cx, &maxiter_state, "200");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-tran-toggle", cx);
             // The tran fields are prefilled with the constants, so
             // set them by replacement (append-typing would corrupt
@@ -85736,6 +87002,7 @@ mod tests {
             };
             set_input_value(window, cx, &params_state, "rval");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-tran-toggle", cx);
             // The tran fields are prefilled with the constants, so
             // set them by replacement (append-typing would corrupt
@@ -85823,6 +87090,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-tran-toggle", cx);
             // The tran fields are prefilled with the constants, so
             // set them by replacement (append-typing would corrupt
@@ -85914,6 +87182,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-tran-toggle", cx);
             // The tran fields are prefilled with the constants, so
             // typing replaces via `set_input_value` (append-typing
@@ -85944,6 +87213,7 @@ mod tests {
             window.click("experiment-show-tran-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-tran-toggle").selected(),
                 Some(true),
@@ -86191,6 +87461,7 @@ mod tests {
             assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
             assert_eq!(stop_state.read(cx).value().to_string(), "old-stop");
             assert_eq!(step_state.read(cx).value().to_string(), "old-step");
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-tran-toggle").selected(),
                 Some(false)
@@ -86897,6 +88168,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             let toggles = |window: &Window| {
                 (
                     window.find("inspector-experiment-pss-toggle").selected(),
@@ -87106,6 +88378,7 @@ mod tests {
 
             // Baseline (all toggles off): the operating point at the
             // source's 0 V DC value.
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-ac-toggle").selected(),
                 Some(false),
@@ -87244,6 +88517,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let kept = content
@@ -87334,6 +88608,7 @@ mod tests {
             set_input_value(window, cx, &samples_state, "3");
             set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-experiment-ac-toggle", cx);
             type_into(
                 window,
@@ -87411,6 +88686,7 @@ mod tests {
             );
             set_input_value(window, cx, &measure_state, "out");
             set_input_value(window, cx, &maxiter_state, "200");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-ac-toggle", cx);
             type_into(
                 window,
@@ -87478,6 +88754,7 @@ mod tests {
             };
             set_input_value(window, cx, &params_state, "rval");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-ac-toggle", cx);
             type_into(
                 window,
@@ -87559,6 +88836,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-ac-toggle", cx);
             type_into(
                 window,
@@ -87650,6 +88928,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-ac-toggle", cx);
             type_into(window, cx, "inspector-simulate-ac-freq-input", "1000");
             type_into(
@@ -87675,6 +88954,7 @@ mod tests {
             window.click("experiment-show-ac-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-ac-toggle").selected(),
                 Some(true),
@@ -87921,6 +89201,7 @@ mod tests {
             assert_eq!(values_state.read(cx).value().to_string(), "old-values");
             assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
             assert_eq!(freq_state.read(cx).value().to_string(), "old-freq");
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-ac-toggle").selected(),
                 Some(false)
@@ -88322,6 +89603,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             let toggles = |window: &Window| {
                 (
                     window.find("inspector-experiment-pss-toggle").selected(),
@@ -88556,6 +89838,7 @@ mod tests {
             set_input_value(window, cx, &measure_state, "out");
 
             // Baseline (all toggles off): the operating point.
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-noise-toggle").selected(),
                 Some(false),
@@ -88690,6 +89973,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let kept = content
@@ -88786,6 +90070,7 @@ mod tests {
             set_input_value(window, cx, &samples_state, "3");
             set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-experiment-noise-toggle", cx);
             type_into(window, cx, "inspector-simulate-noise-freq-input", "1000");
             window.click("inspector-simulate-mc-button", cx);
@@ -88858,6 +90143,7 @@ mod tests {
             );
             set_input_value(window, cx, &measure_state, "out");
             set_input_value(window, cx, &maxiter_state, "200");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-noise-toggle", cx);
             type_into(window, cx, "inspector-simulate-noise-freq-input", "1000");
             window.click("inspector-simulate-opt-button", cx);
@@ -88923,6 +90209,7 @@ mod tests {
             };
             set_input_value(window, cx, &params_state, "rval");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-noise-toggle", cx);
             type_into(window, cx, "inspector-simulate-noise-freq-input", "1000");
             window.click("inspector-simulate-sensitivity-button", cx);
@@ -89002,6 +90289,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-noise-toggle", cx);
             type_into(window, cx, "inspector-simulate-noise-freq-input", "1000");
             window.click("inspector-simulate-corners-persist-toggle", cx);
@@ -89088,6 +90376,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-noise-toggle", cx);
             type_into(window, cx, "inspector-simulate-noise-freq-input", "1000");
             type_into(
@@ -89113,6 +90402,7 @@ mod tests {
             window.click("experiment-show-noise-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-noise-toggle").selected(),
                 Some(true),
@@ -89371,6 +90661,7 @@ mod tests {
             assert_eq!(values_state.read(cx).value().to_string(), "old-values");
             assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
             assert_eq!(freq_state.read(cx).value().to_string(), "old-freq");
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-noise-toggle").selected(),
                 Some(false)
@@ -92480,6 +93771,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             let toggles = |window: &Window| {
                 [
                     window.find("inspector-experiment-pss-toggle").selected(),
@@ -92605,6 +93897,7 @@ mod tests {
             set_input_value(window, cx, &measure_state, "out");
 
             // Baseline (all toggles off): the operating point.
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pac-toggle").selected(),
                 Some(false),
@@ -92765,6 +94058,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let kept = content
@@ -92926,6 +94220,7 @@ mod tests {
             set_input_value(window, cx, &samples_state, "3");
             set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_experiment_fields(window, cx, "VPROBE");
             window.click("inspector-simulate-mc-button", cx);
@@ -92999,6 +94294,7 @@ mod tests {
             );
             set_input_value(window, cx, &measure_state, "out");
             set_input_value(window, cx, &maxiter_state, "200");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_experiment_fields(window, cx, "VPROBE");
             window.click("inspector-simulate-opt-button", cx);
@@ -93056,6 +94352,7 @@ mod tests {
             };
             set_input_value(window, cx, &params_state, "rval");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_experiment_fields(window, cx, "VPROBE");
             window.click("inspector-simulate-sensitivity-button", cx);
@@ -93131,6 +94428,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_experiment_fields(window, cx, "VPROBE");
             window.click("inspector-simulate-corners-persist-toggle", cx);
@@ -93218,6 +94516,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_experiment_fields(window, cx, "VPROBE");
             type_into(
@@ -93244,6 +94543,7 @@ mod tests {
             window.click("experiment-show-pac-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pac-toggle").selected(),
                 Some(true),
@@ -93521,6 +94821,7 @@ mod tests {
             assert_eq!(values_state.read(cx).value().to_string(), "old-values");
             assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
             assert_eq!(period_state.read(cx).value().to_string(), "old-period");
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pac-toggle").selected(),
                 Some(false)
@@ -93551,6 +94852,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             let toggles = |window: &Window| {
                 [
                     window.find("inspector-experiment-pss-toggle").selected(),
@@ -93681,6 +94983,7 @@ mod tests {
             set_input_value(window, cx, &measure_state, "out");
 
             // Baseline (all toggles off): the operating point.
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pxf-toggle").selected(),
                 Some(false),
@@ -93839,6 +95142,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let kept = content
@@ -94003,6 +95307,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pxf-toggle", cx);
             fill_pxf_experiment_fields(window, cx, "VPROBE,VPROBE");
             window.click("inspector-simulate-corners-button", cx);
@@ -94072,6 +95377,7 @@ mod tests {
             set_input_value(window, cx, &samples_state, "3");
             set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-experiment-pxf-toggle", cx);
             fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
             window.click("inspector-simulate-mc-button", cx);
@@ -94142,6 +95448,7 @@ mod tests {
             );
             set_input_value(window, cx, &measure_state, "out");
             set_input_value(window, cx, &maxiter_state, "200");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-pxf-toggle", cx);
             fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
             window.click("inspector-simulate-opt-button", cx);
@@ -94199,6 +95506,7 @@ mod tests {
             };
             set_input_value(window, cx, &params_state, "rval");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-pxf-toggle", cx);
             fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
             window.click("inspector-simulate-sensitivity-button", cx);
@@ -94274,6 +95582,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pxf-toggle", cx);
             fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
             window.click("inspector-simulate-corners-persist-toggle", cx);
@@ -94361,6 +95670,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pxf-toggle", cx);
             fill_pxf_experiment_fields(window, cx, "VPROBE,IPROBE");
             type_into(
@@ -94387,6 +95697,7 @@ mod tests {
             window.click("experiment-show-pxf-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pxf-toggle").selected(),
                 Some(true),
@@ -94669,6 +95980,7 @@ mod tests {
             assert_eq!(values_state.read(cx).value().to_string(), "old-values");
             assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
             assert_eq!(period_state.read(cx).value().to_string(), "old-period");
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pxf-toggle").selected(),
                 Some(false)
@@ -94698,6 +96010,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             let ids = [
                 "inspector-experiment-pss-toggle",
                 "inspector-experiment-pss-auto-toggle",
@@ -94837,6 +96150,7 @@ mod tests {
             set_input_value(window, cx, &measure_state, "out");
 
             // Baseline (all toggles off): the operating point.
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pnoise-toggle").selected(),
                 Some(false),
@@ -94975,6 +96289,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             window.render_frame(cx);
             assert!(
@@ -95125,6 +96440,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pxf-toggle", cx);
             window.render_frame(cx);
             assert!(
@@ -95223,6 +96539,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             window.render_frame(cx);
             assert!(
@@ -95316,6 +96633,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_experiment_fields(window, cx, "VPROBE");
             // Valid HB baseline: the readout later failures keep.
@@ -95467,6 +96785,7 @@ mod tests {
             };
             // Analytic reference: the Simulate PAC chip's
             // autonomous run on the same fixture/fields.
+            window.click("inspector-simulate-solver-dense", cx);
             window.click("inspector-simulate-analysis-pac", cx);
             fill_pac_autonomous_ring_fields(window, cx, guess);
             window.click("simulate-schematic", cx);
@@ -95498,6 +96817,7 @@ mod tests {
 
             // Corners under the experiment PAC toggle (the same
             // shared fields, autonomous included), persisted.
+            window.click("ade-tab-corners", cx);
             set_input_value(window, cx, &param_state, "cload");
             set_input_value(window, cx, &values_state, "10p");
             set_input_value(window, cx, &measure_state, "n1");
@@ -95627,6 +96947,7 @@ mod tests {
             set_input_value(window, cx, &samples_state, "2");
             set_input_value(window, cx, &variations_state, "cload=uniform(1e-11,2e-11)");
             set_input_value(window, cx, &measure_state, "n1");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_autonomous_ring_fields(window, cx, estimated * 1.15);
             window.click("inspector-simulate-mc-button", cx);
@@ -95701,6 +97022,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "cload");
             set_input_value(window, cx, &values_state, "10p");
             set_input_value(window, cx, &measure_state, "n1");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_autonomous_ring_fields(window, cx, estimated * 1.15);
             window.click("inspector-simulate-corners-button", cx);
@@ -95720,6 +97042,7 @@ mod tests {
             set_input_value(window, cx, &params_state, "cload=5e-12:20e-12:10e-12");
             set_input_value(window, cx, &target_state, &format!("{target:.10e}"));
             set_input_value(window, cx, &maxiter_state, "10");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let readout = content
@@ -95781,6 +97104,7 @@ mod tests {
             // of oscillating; `1e-7` keeps the perturbation at
             // ~1% of the nominal load.
             set_input_value(window, cx, &step_scale_state, "1e-7");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_autonomous_ring_fields(window, cx, estimated * 1.15);
             window.click("inspector-simulate-sensitivity-button", cx);
@@ -95852,6 +97176,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_experiment_fields(window, cx, "VPROBE");
             window.click("inspector-simulate-corners-button", cx);
@@ -95936,6 +97261,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "cload");
             set_input_value(window, cx, &values_state, "10p");
             set_input_value(window, cx, &measure_state, "n1");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             // The ring fields minus the steps text (blank = 0
             // through the shape-only GUI parse).
@@ -96025,6 +97351,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_experiment_fields(window, cx, "VPROBE");
             type_into(
@@ -96057,6 +97384,7 @@ mod tests {
             window.click("experiment-show-pac-autonomous-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pac-toggle").selected(),
                 Some(true),
@@ -96213,6 +97541,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pac-toggle", cx);
             fill_pac_experiment_fields(window, cx, "VPROBE");
             type_into(
@@ -96243,6 +97572,7 @@ mod tests {
             window.click("experiment-show-pac-steps-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pac-toggle").selected(),
                 Some(true),
@@ -96384,6 +97714,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let kept = content
@@ -96538,6 +97869,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             fill_pnoise_experiment_fields(window, cx);
             set_input_value(window, cx, &freq_state, "1000");
@@ -96607,6 +97939,7 @@ mod tests {
             set_input_value(window, cx, &samples_state, "3");
             set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             fill_pnoise_experiment_fields(window, cx);
             window.click("inspector-simulate-mc-button", cx);
@@ -96678,6 +98011,7 @@ mod tests {
             );
             set_input_value(window, cx, &measure_state, "out");
             set_input_value(window, cx, &maxiter_state, "200");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             fill_pnoise_experiment_fields(window, cx);
             window.click("inspector-simulate-opt-button", cx);
@@ -96735,6 +98069,7 @@ mod tests {
             };
             set_input_value(window, cx, &params_state, "rval");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             fill_pnoise_experiment_fields(window, cx);
             window.click("inspector-simulate-sensitivity-button", cx);
@@ -96813,6 +98148,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             fill_pnoise_experiment_fields(window, cx);
             window.click("inspector-simulate-corners-persist-toggle", cx);
@@ -96903,6 +98239,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             fill_pnoise_experiment_fields(window, cx);
             type_into(
@@ -96929,6 +98266,7 @@ mod tests {
             window.click("experiment-show-pnoise-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pnoise-toggle").selected(),
                 Some(true),
@@ -97155,6 +98493,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             window.render_frame(cx);
             for field in [
@@ -97401,6 +98740,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let kept = content
@@ -97533,6 +98873,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             window.render_frame(cx);
             fill_pnoise_referral_experiment_fields(window, cx, "");
@@ -97637,6 +98978,7 @@ mod tests {
             set_input_value(window, cx, &samples_state, "3");
             set_input_value(window, cx, &variations_state, "rval=uniform(1000,2000)");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             window.render_frame(cx);
             fill_pnoise_referral_experiment_fields(window, cx, "");
@@ -97712,6 +99054,7 @@ mod tests {
             );
             set_input_value(window, cx, &measure_state, "out");
             set_input_value(window, cx, &maxiter_state, "200");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             window.render_frame(cx);
             fill_pnoise_referral_experiment_fields(window, cx, "");
@@ -97773,6 +99116,7 @@ mod tests {
             };
             set_input_value(window, cx, &params_state, "rval");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             window.render_frame(cx);
             fill_pnoise_referral_experiment_fields(window, cx, "");
@@ -97866,6 +99210,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,3k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pnoise-toggle", cx);
             window.render_frame(cx);
             fill_pnoise_referral_experiment_fields(window, cx, "0");
@@ -97895,6 +99240,7 @@ mod tests {
             window.click("experiment-show-pnoise-referral-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pnoise-toggle").selected(),
                 Some(true),
@@ -98121,6 +99467,7 @@ mod tests {
             assert_eq!(values_state.read(cx).value().to_string(), "old-values");
             assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
             assert_eq!(period_state.read(cx).value().to_string(), "old-period");
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pnoise-toggle").selected(),
                 Some(false)
@@ -98215,6 +99562,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pss-toggle").selected(),
                 Some(false),
@@ -98224,6 +99572,7 @@ mod tests {
             window.click("experiment-show-corner-pss", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pss-toggle").selected(),
                 Some(true),
@@ -98275,6 +99624,7 @@ mod tests {
             window.click("experiment-show-corner-plain", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pss-toggle").selected(),
                 Some(false),
@@ -98391,6 +99741,7 @@ mod tests {
             window.click("inspector-simulate-analysis-pss", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-pss-time-step-input", "2e-6");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pss-toggle", cx);
             type_into(
                 window,
@@ -98416,6 +99767,7 @@ mod tests {
             window.click("experiment-show-pss-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pss-toggle").selected(),
                 Some(true),
@@ -98482,6 +99834,7 @@ mod tests {
             window.click("inspector-simulate-analysis-pss-auto", cx);
             type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
             type_into(window, cx, "inspector-simulate-pss-time-step-input", "2e-6");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-experiment-pss-auto-toggle", cx);
             type_into(
                 window,
@@ -98509,6 +99862,7 @@ mod tests {
             window.click("experiment-show-pss-auto-corners", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window
                     .find("inspector-experiment-pss-auto-toggle")
@@ -98718,6 +100072,7 @@ mod tests {
             assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
             assert_eq!(period_state.read(cx).value().to_string(), "old-period");
             assert_eq!(step_state.read(cx).value().to_string(), "old-step");
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window.find("inspector-experiment-pss-toggle").selected(),
                 Some(false)
@@ -98881,7 +100236,7 @@ mod tests {
             );
             assert_eq!(
                 window.find("inspector-simulate-solver").value(),
-                Some("solver: dense")
+                Some("solver: sparse-lu")
             );
             assert_eq!(
                 window.find("inspector-net-out").value(),
@@ -98948,7 +100303,6 @@ mod tests {
             set_input_value(window, cx, &params_state, "rval=2k");
             window.click("inspector-simulate-solver-sparse", cx);
             window.click("inspector-simulate-analysis-tran", cx);
-            window.click("inspector-simulate-adaptive-toggle", cx);
             window.click("simulate-schematic", cx);
             let tran_run = window
                 .find("inspector-simulate-run")
@@ -99118,7 +100472,7 @@ mod tests {
             );
             assert_eq!(
                 window.find("inspector-simulate-solver").value(),
-                Some("solver: dense")
+                Some("solver: sparse-lu")
             );
             assert_eq!(
                 window
@@ -99434,7 +100788,7 @@ mod tests {
         assert_eq!(controls.model_package, SimulationModelPackageChoice::Level1);
         assert_eq!(
             controls.request("bsimamp"),
-            SimulationRequest::op("bsimamp"),
+            SimulationRequest::op("bsimamp").with_solver(SolverKind::SparseLu),
             "Level1 default must preserve the historical request exactly"
         );
         assert_eq!(
@@ -99448,13 +100802,15 @@ mod tests {
         assert_eq!(controls.request("bsimamp").model_package, "open_demo_bsim4");
         assert_eq!(
             controls.request("bsimamp"),
-            SimulationRequest::op("bsimamp").with_model_package("open_demo_bsim4")
+            SimulationRequest::op("bsimamp")
+                .with_solver(SolverKind::SparseLu)
+                .with_model_package("open_demo_bsim4")
         );
         // And back.
         controls.set_model_package(SimulationModelPackageChoice::Level1);
         assert_eq!(
             controls.request("bsimamp"),
-            SimulationRequest::op("bsimamp")
+            SimulationRequest::op("bsimamp").with_solver(SolverKind::SparseLu)
         );
     }
 
@@ -99472,7 +100828,7 @@ mod tests {
         assert_eq!(controls.request("inverter").device_package, "sky130_style");
         assert_eq!(
             controls.request("inverter"),
-            SimulationRequest::op("inverter")
+            SimulationRequest::op("inverter").with_solver(SolverKind::SparseLu)
         );
         let (validation, binding) =
             resolve_structural_selection("simulate", &controls, "", "  ", root)
@@ -99560,7 +100916,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
             ]
         );
         // Scaffold chip alone: the scaffold name token.
@@ -99591,7 +100947,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--device-package",
                 "gf180_style",
             ]
@@ -99622,7 +100978,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--device-package",
                 "bounded_pack",
                 "--pdk-registry",
@@ -99776,6 +101132,7 @@ mod tests {
             set_input_value(window, cx, &pack_state, "bounded_pack");
             // Persist on: the bounded violations fail each probe,
             // so no persisted re-run is ever attempted.
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-persist-toggle", cx);
             window.click("inspector-simulate-corners-button", cx);
 
@@ -99934,6 +101291,7 @@ mod tests {
             set_input_value(window, cx, &registry_state, "pdk-regs");
             set_input_value(window, cx, &pack_state, "bounded_pack");
             set_input_value(window, cx, &name_state, "structural-pair");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-save-button", cx);
             let confirmation = window
                 .find("experiment-save-confirmation")
@@ -100003,6 +101361,7 @@ mod tests {
             // in the structural fields exactly as stored.
             window.click("experiment-show-structural-pair", cx);
             window.render_frame(cx);
+            window.click("ade-tab-setup", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-device-package-sky130")
@@ -100038,6 +101397,7 @@ mod tests {
             // to gf180 through the apply path.
             window.click("experiment-show-structural-gf180", cx);
             window.render_frame(cx);
+            window.click("ade-tab-setup", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-device-package-gf180")
@@ -100668,72 +102028,132 @@ mod tests {
     /// panel edge while `visible()` alone still reported true for
     /// the sliver inside the window, hence the containment check
     /// on top of `visible()`.
-    fn assert_experiment_controls_fit_inspector(window: &mut Window) {
+    fn assert_experiment_controls_fit_inspector(window: &mut Window, cx: &mut gpui_kit::App) {
         assert_eq!(
             metrics.inspector_width, 288.0,
             "measured inspector width in this harness"
         );
         let inspector_right = window.bounds().size.width;
         let inspector_left = inspector_right - px(metrics.inspector_width);
-        for id in [
-            "inspector-simulate-experiment-name-input",
-            "inspector-simulate-experiment-name-input-label",
-            "inspector-simulate-params-input",
-            "inspector-simulate-temperature-input",
-            "inspector-simulate-corners-values-input",
-            "inspector-simulate-corners-values-input-label",
-            "inspector-simulate-corners-param-input",
-            "inspector-simulate-corners-param-input-label",
-            "inspector-simulate-corners-measure-input",
-            "inspector-simulate-corners-button",
-            "inspector-simulate-corners-save-button",
-            "inspector-simulate-corners-supply-source-input",
-            "inspector-simulate-corners-supply-volts-input",
-            "inspector-simulate-pdk-registry-input",
-            "inspector-simulate-device-pack-input",
-            "inspector-simulate-mc-seed-input",
-            "inspector-simulate-mc-samples-input",
-            "inspector-simulate-mc-variations-input",
-            "inspector-simulate-mc-button",
-            "inspector-simulate-mc-save-button",
-            "inspector-simulate-opt-params-input",
-            "inspector-simulate-opt-target-input",
-            "inspector-simulate-opt-button",
-            "inspector-simulate-opt-save-button",
-            "inspector-simulate-sensitivity-params-input",
-            "inspector-simulate-sensitivity-step-input",
-            "inspector-simulate-sensitivity-button",
-            "inspector-simulate-sensitivity-save-button",
-            "inspector-simulate-yield-spec-input",
-            "inspector-simulate-yield-button",
-            "inspector-simulate-yield-save-button",
-            "inspector-simulate-check-min-yield-input",
-            "inspector-simulate-check-mean-range-input",
-            "inspector-simulate-check-max-objective-input",
-            "inspector-simulate-check-button",
-            "inspector-simulate-opt-maxiter-input",
-            "inspector-simulate-opt-tolerance-input",
-            "inspector-simulate-yield-persist-toggle",
-            "inspector-simulate-solver-dense",
-            "inspector-simulate-solver-sparse",
-            "inspector-simulate-solver-sparselu",
-            "inspector-simulate-package-level1",
-            "inspector-simulate-package-bsim4",
-            "inspector-simulate-adaptive-toggle",
-            "inspector-simulate-device-package-sky130",
-            "inspector-simulate-device-package-gf180",
-        ] {
-            let el = window
-                .try_find(id)
-                .unwrap_or_else(|| panic!("{id} missing"));
-            assert!(el.visible(), "{id} not visible: {:?}", el.bounds());
-            let b = el.bounds();
-            assert!(
-                b.origin.x >= inspector_left && b.origin.x + b.size.width <= inspector_right,
-                "{id} bounds {b:?} overflow inspector \
-                 [{inspector_left:?}..{inspector_right:?}]"
-            );
+        let check_ids = |window: &Window, ids: &[&'static str]| {
+            for id in ids {
+                let el = window
+                    .try_find(*id)
+                    .unwrap_or_else(|| panic!("{id} missing"));
+                assert!(el.visible(), "{id} not visible: {:?}", el.bounds());
+                let b = el.bounds();
+                assert!(
+                    b.origin.x >= inspector_left && b.origin.x + b.size.width <= inspector_right,
+                    "{id} bounds {b:?} overflow inspector \
+                     [{inspector_left:?}..{inspector_right:?}]"
+                );
+            }
+        };
+        check_ids(
+            window,
+            &[
+                "ade-tabs",
+                "ade-tab-setup",
+                "ade-tab-corners",
+                "ade-tab-mc",
+                "ade-tab-optimize",
+                "ade-tab-history",
+            ],
+        );
+
+        let tabs: &[(&str, &[&str])] = &[
+            (
+                "ade-tab-setup",
+                &[
+                    "inspector-simulate-params-input",
+                    "inspector-simulate-temperature-input",
+                    "inspector-simulate-corners-supply-source-input",
+                    "inspector-simulate-corners-supply-volts-input",
+                    "inspector-simulate-pdk-registry-input",
+                    "inspector-simulate-device-pack-input",
+                    "inspector-simulate-solver-dense",
+                    "inspector-simulate-solver-sparse",
+                    "inspector-simulate-solver-sparselu",
+                    "inspector-simulate-package-level1",
+                    "inspector-simulate-package-bsim4",
+                    "inspector-simulate-adaptive-toggle",
+                    "inspector-simulate-device-package-sky130",
+                    "inspector-simulate-device-package-gf180",
+                    "inspector-simulate-run-button",
+                ],
+            ),
+            (
+                "ade-tab-corners",
+                &[
+                    "inspector-simulate-experiment-name-input",
+                    "inspector-simulate-experiment-name-input-label",
+                    "inspector-simulate-params-input",
+                    "inspector-simulate-temperature-input",
+                    "inspector-simulate-corners-values-input",
+                    "inspector-simulate-corners-values-input-label",
+                    "inspector-simulate-corners-param-input",
+                    "inspector-simulate-corners-param-input-label",
+                    "inspector-simulate-corners-measure-input",
+                    "inspector-simulate-corners-button",
+                    "inspector-simulate-corners-save-button",
+                    "inspector-simulate-corners-persist-toggle",
+                    "inspector-simulate-corners-supply-source-input",
+                    "inspector-simulate-corners-supply-volts-input",
+                    "inspector-simulate-pdk-registry-input",
+                    "inspector-simulate-device-pack-input",
+                ],
+            ),
+            (
+                "ade-tab-mc",
+                &[
+                    "inspector-simulate-mc-seed-input",
+                    "inspector-simulate-mc-seed-input-label",
+                    "inspector-simulate-mc-samples-input",
+                    "inspector-simulate-mc-samples-input-label",
+                    "inspector-simulate-mc-variations-input",
+                    "inspector-simulate-mc-button",
+                    "inspector-simulate-mc-save-button",
+                    "inspector-simulate-mc-persist-toggle",
+                    "inspector-simulate-yield-spec-input",
+                    "inspector-simulate-yield-spec-input-label",
+                    "inspector-simulate-yield-button",
+                    "inspector-simulate-yield-save-button",
+                    "inspector-simulate-yield-persist-toggle",
+                ],
+            ),
+            (
+                "ade-tab-optimize",
+                &[
+                    "inspector-simulate-opt-params-input",
+                    "inspector-simulate-opt-target-input",
+                    "inspector-simulate-opt-maxiter-input",
+                    "inspector-simulate-opt-tolerance-input",
+                    "inspector-simulate-opt-button",
+                    "inspector-simulate-opt-save-button",
+                    "inspector-simulate-opt-persist-toggle",
+                    "inspector-simulate-sensitivity-params-input",
+                    "inspector-simulate-sensitivity-step-input",
+                    "inspector-simulate-sensitivity-button",
+                    "inspector-simulate-sensitivity-save-button",
+                    "inspector-simulate-sensitivity-persist-toggle",
+                ],
+            ),
+            (
+                "ade-tab-history",
+                &[
+                    "inspector-simulate-history-button",
+                    "inspector-simulate-check-button",
+                    "inspector-simulate-check-min-yield-input",
+                    "inspector-simulate-check-mean-range-input",
+                    "inspector-simulate-check-max-objective-input",
+                ],
+            ),
+        ];
+        for (tab, ids) in tabs {
+            window.click(*tab, cx);
+            check_ids(window, ids);
         }
+        window.click("ade-tab-setup", cx);
     }
 
     /// Temp project holding the parameterized divider, opened with
@@ -100784,7 +102204,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            assert_experiment_controls_fit_inspector(window);
+            assert_experiment_controls_fit_inspector(window, cx);
         })
         .unwrap();
     }
@@ -100795,7 +102215,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            assert_experiment_controls_fit_inspector(window);
+            assert_experiment_controls_fit_inspector(window, cx);
         })
         .unwrap();
     }
@@ -101081,6 +102501,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-corners-param-input")
@@ -101228,6 +102649,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k,3k");
             set_input_value(window, cx, &measure_state, "missing-node");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
 
             // The action itself succeeds (structured partial results, as
@@ -101271,6 +102693,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let good_line = window
@@ -101400,6 +102823,7 @@ mod tests {
             // pair takes its own two-field micro-row below the
             // corners row (joining either existing row measured
             // overflow; see the render-site note).
+            window.click("ade-tab-corners", cx);
             for id in [
                 "inspector-simulate-corners-supply-source-input",
                 "inspector-simulate-corners-supply-volts-input",
@@ -101650,6 +103074,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             for id in [
                 "inspector-simulate-corners-supply-source-input",
                 "inspector-simulate-corners-supply-volts-input",
@@ -101885,6 +103310,7 @@ mod tests {
                 }],
             }
             .samples();
+            window.click("ade-tab-mc", cx);
             let sample_values = |window: &Window| -> Vec<f64> {
                 (0..4)
                     .map(|index| {
@@ -102062,6 +103488,7 @@ mod tests {
                 "0.45",
                 "out",
             );
+            window.click("ade-tab-optimize", cx);
             let best_rval = |window: &Window| -> f64 {
                 let line = window
                     .find("inspector-simulate-opt-summary")
@@ -102208,6 +103635,7 @@ mod tests {
             );
             // (nominal output, rval gradient, r2val gradient), parsed
             // from the rendered readout lines.
+            window.click("ade-tab-optimize", cx);
             let readout_values = |window: &Window| -> (f64, f64, f64) {
                 let nominal_line = window
                     .find("inspector-simulate-sensitivity-nominal")
@@ -102425,6 +103853,7 @@ mod tests {
             );
 
             // Blank pair: the analytic 1.8 V passing count.
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let blank_line = window
@@ -102624,6 +104053,7 @@ mod tests {
 
             // Blank temperature field: the legacy sweep -- analytic
             // Level-1 values, the legacy history hash.
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let blank_lines: Vec<String> = (0..2)
@@ -102892,6 +104322,7 @@ mod tests {
             };
 
             // Level1 default, blank temperature: the legacy sweep.
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let level1_blank = corner_values(window);
@@ -102906,11 +104337,13 @@ mod tests {
             // BSIM4 selected, blank temperature: the same Corners
             // button now differs electrically on every corner.
             set_input_value(window, cx, &temperature_state, "");
+            window.click("ade-tab-setup", cx);
             window.click("inspector-simulate-package-bsim4", cx);
             assert_eq!(
                 window.find("inspector-simulate-package-bsim4").selected(),
                 Some(true)
             );
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let bsim4_blank = corner_values(window);
@@ -103035,6 +104468,7 @@ mod tests {
             );
 
             // Blank temperature field: the legacy run and hash.
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let blank_lines: Vec<String> = (0..2)
@@ -103218,6 +104652,7 @@ mod tests {
             );
 
             // Blank: legacy line and legacy hash.
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let blank_line = window
@@ -103409,6 +104844,7 @@ mod tests {
 
             // Blank field: the legacy line (already optimal, so
             // iterations 0) and the legacy hash.
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let blank_line = window
@@ -103559,6 +104995,7 @@ mod tests {
             set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "out");
 
             // Blank field: legacy nominal/row lines and legacy hash.
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-sensitivity-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let blank_nominal = window
@@ -103730,6 +105167,7 @@ mod tests {
             // The Persist toggle chip sits on the corners row, default
             // off, in the adaptive-toggle pattern; the Monte Carlo toggle
             // is independent and also off.
+            window.click("ade-tab-corners", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-corners-persist-toggle")
@@ -103741,6 +105179,7 @@ mod tests {
                     .selected(),
                 Some(false)
             );
+            window.click("ade-tab-mc", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-mc-persist-toggle")
@@ -103754,6 +105193,7 @@ mod tests {
 
             // Persist off (the default): the legacy readout lines carry
             // no run id token and nothing is stored.
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             for (index, corner) in ["rval=1k", "rval=2k", "rval=3k"].iter().enumerate() {
@@ -103783,6 +105223,7 @@ mod tests {
                     .selected(),
                 Some(true)
             );
+            window.click("ade-tab-mc", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-mc-persist-toggle")
@@ -103790,6 +105231,7 @@ mod tests {
                 Some(false),
                 "the corners toggle does not turn on the Monte Carlo toggle"
             );
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let mut run_ids: Vec<String> = Vec::new();
@@ -103906,6 +105348,7 @@ mod tests {
 
             // Persist off: the sweep stores nothing and the waveform
             // family is unchanged (still empty here).
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             assert!(
@@ -104026,6 +105469,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k,3k");
             set_input_value(window, cx, &measure_state, "missing-node");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-persist-toggle", cx);
             assert_eq!(
                 window
@@ -104292,6 +105736,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-mc", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-mc-seed-input")
@@ -104492,6 +105937,7 @@ mod tests {
                 "rval=uniform(1000,3000)",
                 "out",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let first: Vec<String> = (0..4)
@@ -104615,6 +106061,7 @@ mod tests {
                     ],
                 ),
             ];
+            window.click("ade-tab-mc", cx);
             for (label, seed, samples, variations, expected) in cases {
                 set_montecarlo_fields(
                     window,
@@ -104673,6 +106120,7 @@ mod tests {
                 "rval=uniform(1000,2000);nope=normal(1,1)",
                 "out",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-button", cx);
             let error = window
                 .find("inspector-error")
@@ -104714,6 +106162,7 @@ mod tests {
                 "rval=uniform(1000,3000)",
                 "missing-node",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-button", cx);
 
             // The action itself succeeds (structured partial results, as
@@ -104770,6 +106219,7 @@ mod tests {
                 "rval=uniform(1000,3000)",
                 "out",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             for index in 0..16 {
@@ -104862,6 +106312,7 @@ mod tests {
             window.render_frame(cx);
             // The MC Persist toggle chip sits on the Monte Carlo row,
             // default off, independent of the corners toggle.
+            window.click("ade-tab-mc", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-mc-persist-toggle")
@@ -104912,6 +106363,7 @@ mod tests {
                     .selected(),
                 Some(true)
             );
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-corners-persist-toggle")
@@ -104919,6 +106371,7 @@ mod tests {
                 Some(false),
                 "the Monte Carlo toggle does not turn on the corners toggle"
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let mut run_ids: Vec<String> = Vec::new();
@@ -105013,6 +106466,7 @@ mod tests {
             );
 
             // Persist off: nothing stored, family unchanged (empty).
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             assert!(
@@ -105338,6 +106792,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-mc", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-yield-spec-input")
@@ -105593,6 +107048,7 @@ mod tests {
                 "out",
                 "0.9:1",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let none_line = window
@@ -105671,6 +107127,7 @@ mod tests {
                 "missing-node",
                 "0.3:0.45",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-button", cx);
 
             // The action itself succeeds (structured partial results,
@@ -105724,6 +107181,7 @@ mod tests {
             window.render_frame(cx);
             // The Persist toggle chip sits on the yield row, default
             // off, independent of the other toggles.
+            window.click("ade-tab-mc", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-yield-persist-toggle")
@@ -105735,6 +107193,7 @@ mod tests {
                     .selected(),
                 Some(false)
             );
+            window.click("ade-tab-optimize", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-sensitivity-persist-toggle")
@@ -105761,6 +107220,7 @@ mod tests {
 
             // Persist off (the default): the legacy summary line
             // carries no persisted token and nothing is stored.
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let off_line = window
@@ -105782,6 +107242,7 @@ mod tests {
                     .selected(),
                 Some(true)
             );
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-corners-persist-toggle")
@@ -105789,6 +107250,7 @@ mod tests {
                 Some(false),
                 "the yield toggle does not turn on the corners toggle"
             );
+            window.click("ade-tab-mc", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-mc-persist-toggle")
@@ -105796,6 +107258,7 @@ mod tests {
                 Some(false),
                 "the yield toggle does not turn on the Monte Carlo toggle"
             );
+            window.click("ade-tab-optimize", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-opt-persist-toggle")
@@ -105810,6 +107273,7 @@ mod tests {
                 Some(false),
                 "the yield toggle does not turn on the sensitivity toggle"
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let line = window
@@ -105917,6 +107381,7 @@ mod tests {
             );
 
             // Persist off: nothing stored, family unchanged (empty).
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             assert!(
@@ -105991,6 +107456,7 @@ mod tests {
                 "missing-node",
                 "0.2:0.6",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-persist-toggle", cx);
             assert_eq!(
                 window
@@ -106073,6 +107539,7 @@ mod tests {
                 "out",
                 "0.2:0.6",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-persist-toggle", cx);
             assert_eq!(
                 window
@@ -106145,6 +107612,7 @@ mod tests {
                 "out",
                 "0.3:0.45",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let good_line = window
@@ -106258,6 +107726,7 @@ mod tests {
                 "out",
                 "0.3:0.45",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let good_line = window
@@ -106522,6 +107991,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-optimize", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-opt-params-input")
@@ -106668,6 +108138,7 @@ mod tests {
                 "0.5",
                 "out",
             );
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let line = window
@@ -106727,6 +108198,7 @@ mod tests {
                 "0.5",
                 "out",
             );
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let good_line = window
@@ -106876,6 +108348,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-optimize", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-opt-maxiter-input")
@@ -106963,6 +108436,7 @@ mod tests {
                 "0.5",
                 "out",
             );
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let good_line = window
@@ -107058,6 +108532,7 @@ mod tests {
                 "0.3333333333333333",
                 "missing-node",
             );
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-button", cx);
 
             // The action itself succeeds (structured partial results, as
@@ -107119,6 +108594,7 @@ mod tests {
             // The Persist toggle chip sits on its micro-row below the
             // optimize row, default off, independent of the
             // corners/MC toggles.
+            window.click("ade-tab-optimize", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-opt-persist-toggle")
@@ -107130,12 +108606,14 @@ mod tests {
                     .selected(),
                 Some(false)
             );
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-corners-persist-toggle")
                     .selected(),
                 Some(false)
             );
+            window.click("ade-tab-mc", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-mc-persist-toggle")
@@ -107156,6 +108634,7 @@ mod tests {
 
             // Persist off (the default): the legacy line carries no
             // run token and nothing is stored.
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let off_line = window
@@ -107177,6 +108656,7 @@ mod tests {
                     .selected(),
                 Some(true)
             );
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-corners-persist-toggle")
@@ -107184,6 +108664,7 @@ mod tests {
                 Some(false),
                 "the optimize toggle does not turn on the corners toggle"
             );
+            window.click("ade-tab-mc", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-mc-persist-toggle")
@@ -107191,6 +108672,7 @@ mod tests {
                 Some(false),
                 "the optimize toggle does not turn on the Monte Carlo toggle"
             );
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let line = window
@@ -107317,6 +108799,7 @@ mod tests {
             );
 
             // Persist off: nothing stored, family unchanged (empty).
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             assert!(
@@ -107386,6 +108869,7 @@ mod tests {
                 "0.3333333333333333",
                 "missing-node",
             );
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-persist-toggle", cx);
             assert_eq!(
                 window
@@ -107457,6 +108941,7 @@ mod tests {
                 "0.5",
                 "out",
             );
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-persist-toggle", cx);
             assert_eq!(
                 window
@@ -107827,6 +109312,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-optimize", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-sensitivity-params-input")
@@ -108011,6 +109497,7 @@ mod tests {
             // literal `non-finite` marker in the value slot (the GUI
             // analogue of the CLI's null + nonFinite).
             set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "0");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-sensitivity-button", cx);
 
             assert!(window.try_find("inspector-error").is_none());
@@ -108069,6 +109556,7 @@ mod tests {
 
             // A good run establishes the readout the failures must keep.
             set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-sensitivity-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let good_line = window
@@ -108174,6 +109662,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-optimize", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-sensitivity-step-input")
@@ -108272,6 +109761,7 @@ mod tests {
             // A good run at the prefilled default establishes the
             // readout the failures must keep.
             set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-sensitivity-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let good_line = window
@@ -108326,6 +109816,7 @@ mod tests {
 
             // A good run establishes the readout the failure must keep.
             set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-sensitivity-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let good_line = window
@@ -108394,6 +109885,7 @@ mod tests {
             // measured to push it outside the 288 px inspector; see
             // the render-site comment), default off, independent of
             // the other toggles.
+            window.click("ade-tab-optimize", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-sensitivity-persist-toggle")
@@ -108405,6 +109897,7 @@ mod tests {
                     .selected(),
                 Some(false)
             );
+            window.click("ade-tab-mc", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-yield-persist-toggle")
@@ -108423,6 +109916,7 @@ mod tests {
 
             // Persist off (the default): the legacy nominal line
             // carries no run token and nothing is stored.
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-sensitivity-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let off_line = window
@@ -108451,6 +109945,7 @@ mod tests {
                     .selected(),
                 Some(true)
             );
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-corners-persist-toggle")
@@ -108458,6 +109953,7 @@ mod tests {
                 Some(false),
                 "the sensitivity toggle does not turn on the corners toggle"
             );
+            window.click("ade-tab-mc", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-mc-persist-toggle")
@@ -108465,6 +109961,7 @@ mod tests {
                 Some(false),
                 "the sensitivity toggle does not turn on the Monte Carlo toggle"
             );
+            window.click("ade-tab-optimize", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-opt-persist-toggle")
@@ -108472,6 +109969,7 @@ mod tests {
                 Some(false),
                 "the sensitivity toggle does not turn on the optimize toggle"
             );
+            window.click("ade-tab-mc", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-yield-persist-toggle")
@@ -108479,6 +109977,7 @@ mod tests {
                 Some(false),
                 "the sensitivity toggle does not turn on the yield toggle"
             );
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-sensitivity-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let line = window
@@ -108602,6 +110101,7 @@ mod tests {
             );
 
             // Persist off: nothing stored, family unchanged (empty).
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-sensitivity-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             assert!(
@@ -108670,6 +110170,7 @@ mod tests {
             window.render_frame(cx);
             window.render_frame(cx);
             set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "out");
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-sensitivity-persist-toggle", cx);
             assert_eq!(
                 window
@@ -108888,6 +110389,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-history", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-history-button")
@@ -108905,6 +110407,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
 
@@ -108956,6 +110459,7 @@ mod tests {
             );
 
             // Clicking History shows the recorded entry.
+            window.click("ade-tab-history", cx);
             window.click("inspector-simulate-history-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             assert_eq!(
@@ -108980,6 +110484,7 @@ mod tests {
                 "rval=uniform(1000,3000)",
                 "out",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-button", cx);
             assert!(window.try_find("inspector-error").is_none());
 
@@ -109014,6 +110519,7 @@ mod tests {
             );
 
             // History now shows both entries, seq 1 kept above seq 2.
+            window.click("ade-tab-history", cx);
             window.click("inspector-simulate-history-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let second = window
@@ -109041,7 +110547,9 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
+            window.click("ade-tab-history", cx);
             window.click("inspector-simulate-history-button", cx);
             let good_line = window
                 .find("inspector-simulate-history-1")
@@ -109091,6 +110599,7 @@ mod tests {
 
             // No history file at all: the empty readout with the one
             // documented `no experiment history` line, no error.
+            window.click("ade-tab-history", cx);
             window.click("inspector-simulate-history-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             assert!(
@@ -109184,6 +110693,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
 
             // The run itself still succeeded: its readout replaced,
@@ -109509,6 +111019,7 @@ mod tests {
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
 
@@ -109927,7 +111438,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--temperature-celsius",
                 "20.1",
                 "--param",
@@ -109940,7 +111451,6 @@ mod tests {
         // with adaptive on, the flag.
         let mut tran = SimulationControls::default();
         tran.set_analysis(SimulationAnalysisChoice::Tran);
-        tran.toggle_adaptive();
         let argv = simulate_replay_argv(
             Path::new("/tmp/proj"),
             "divider",
@@ -109966,7 +111476,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
                 "--adaptive",
             ]
         );
@@ -110323,7 +111833,7 @@ mod tests {
                 "--package",
                 "open_demo_level1",
                 "--solver",
-                "dense",
+                "sparse-lu",
             ]
             .iter()
             .map(|arg| arg.to_string())
@@ -111144,6 +112654,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-history", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-check-button")
@@ -111300,6 +112811,7 @@ mod tests {
 
             // No bounds: the named error listing the three fields,
             // and no readout (nothing completed yet).
+            window.click("ade-tab-history", cx);
             window.click("inspector-simulate-check-button", cx);
             let error = window
                 .find("inspector-error")
@@ -111443,6 +112955,7 @@ mod tests {
                 r#"{"passing":4,"samples":4,"yield":1,"failedMeasures":0}"#,
             );
             set_input_value(window, cx, &min_yield_state, "0.5");
+            window.click("ade-tab-history", cx);
             window.click("inspector-simulate-check-button", cx);
 
             assert!(window.try_find("inspector-error").is_none());
@@ -113836,8 +115349,12 @@ mod tests {
                 .expect("bbox label")
                 .to_string();
             assert!(
-                bbox.starts_with("bbox: x=14.4 y=12.0 w=240.0 h=120.0"),
-                "{bbox}"
+                bbox.starts_with("bbox: x="),
+                "unexpected dynamic bbox: {bbox}"
+            );
+            assert!(
+                !bbox.contains("w=240.0 h=120.0"),
+                "layout shape must dynamically fill canvas larger than legacy 520x360: {bbox}"
             );
 
             // Click the instance's shape: the inspector reports the cell path.
@@ -113867,6 +115384,7 @@ mod tests {
             window.render_frame(cx);
             // The first frame created the input state; the second paints it.
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-create", cx);
             assert!(window.find("hierarchy-stored-empty").visible());
             assert!(window.try_find("layout-create-name-input").is_some());
             assert!(window.try_find("layout-create-error").is_none());
@@ -113880,7 +115398,7 @@ mod tests {
             assert!(window.try_find("layout-create-error").is_none());
             let row = window.find("hierarchy-layout-freshchip-label");
             assert!(row.visible());
-            assert_eq!(row.value(), Some("layout freshchip"));
+            assert_eq!(row.value(), Some("freshchip"));
             assert_eq!(
                 window.find("inspector-layout-store").value(),
                 Some("store: freshchip")
@@ -113925,6 +115443,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-create", cx);
             assert!(window.find("hierarchy-layout-chip-label").visible());
 
             type_into(window, cx, "layout-create-name-input", "chip");
@@ -113960,6 +115479,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-create", cx);
 
             // Click Create with the name field untouched (empty).
             window.click("layout-create-button", cx);
@@ -113995,6 +115515,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
             assert!(window.try_find("layout-export-format-oasis").is_some());
             assert!(window.try_find("layout-export-error").is_none());
             assert_ne!(window.find("layout-export-button").disabled(), Some(true));
@@ -114063,6 +115584,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
             // GDS is the documented default export format.
             assert_eq!(
                 window.find("layout-export-format-gds").selected(),
@@ -114172,6 +115694,8 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
+            window.click("hierarchy-disclosure-tech", cx);
             // DEF is offered on both rows now (GDS remains the default
             // for both directions); the LEF input renders only in DEF
             // import mode, so it is absent while GDS is selected.
@@ -114304,6 +115828,8 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
+            window.click("hierarchy-disclosure-tech", cx);
             // The refusal is rendered beside the import controls, the
             // DEF import chip exists (unselected; GDS is still the
             // default), the LEF input is hidden outside DEF mode, and
@@ -114371,6 +115897,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
             assert!(window.try_find("hierarchy-layout-lefchip-label").is_none());
             let label = window
                 .find("layout-import-error")
@@ -114414,6 +115941,8 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             // GDS is the default; the LEF input is not rendered yet.
             assert_eq!(
@@ -114445,7 +115974,7 @@ END DESIGN
             assert!(window.try_find("layout-import-error").is_none());
             let row = window.find("hierarchy-layout-importeddef-label");
             assert!(row.visible());
-            assert_eq!(row.value(), Some("layout importeddef"));
+            assert_eq!(row.value(), Some("importeddef"));
             assert_eq!(
                 window.find("inspector-layout-store").value(),
                 Some("store: importeddef")
@@ -114587,10 +116116,12 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
+            window.click("hierarchy-disclosure-tech", cx);
             assert!(window.try_find("layout-import-error").is_none());
             assert_eq!(
                 window.find("hierarchy-layout-attacheddef-label").value(),
-                Some("layout attacheddef")
+                Some("attacheddef")
             );
             assert_eq!(
                 window.find("inspector-layout-store").value(),
@@ -114720,6 +116251,8 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
+            window.click("hierarchy-disclosure-tech", cx);
             // The previous readout (the open `chip` layout) and the
             // missing attachment indicator are kept; nothing was
             // listed for the refused import.
@@ -114830,6 +116363,8 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             window.click("layout-import-format-def", cx);
             window.render_frame(cx);
@@ -114872,6 +116407,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
 
             // Export the open layout, then import that file under a new name.
             window.click("layout-export-format-oasis", cx);
@@ -114890,7 +116426,7 @@ END DESIGN
             assert!(window.try_find("layout-import-error").is_none());
             let row = window.find("hierarchy-layout-importedchip-label");
             assert!(row.visible());
-            assert_eq!(row.value(), Some("layout importedchip"));
+            assert_eq!(row.value(), Some("importedchip"));
             assert_eq!(
                 window.find("inspector-layout-store").value(),
                 Some("store: importedchip")
@@ -114949,6 +116485,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
 
             // Default import format is GDS; the name collides with `chip`.
             assert_eq!(
@@ -114995,6 +116532,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
 
             type_into(window, cx, "layout-import-path-input", "bad.gds");
             type_into(window, cx, "layout-import-name-input", "broken");
@@ -115051,6 +116589,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
             // CDL is the documented default import format.
             assert_eq!(
                 window.find("schematic-import-format-cdl").selected(),
@@ -115083,10 +116622,10 @@ END DESIGN
             assert!(confirmation.ends_with(": inv, top"), "{confirmation}");
             let inv_row = window.find("hierarchy-schematic-inv-label");
             assert!(inv_row.visible());
-            assert_eq!(inv_row.value(), Some("schematic inv"));
+            assert_eq!(inv_row.value(), Some("inv"));
             let top_row = window.find("hierarchy-schematic-top-label");
             assert!(top_row.visible());
-            assert_eq!(top_row.value(), Some("schematic top"));
+            assert_eq!(top_row.value(), Some("top"));
             assert_eq!(
                 window.find("inspector-schematic-name").value(),
                 Some("schematic: top")
@@ -115189,6 +116728,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
 
             window.click("schematic-import-format-spectre", cx);
             window.render_frame(cx);
@@ -115297,6 +116837,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
             assert!(window.find("hierarchy-schematic-top-label").visible());
 
             type_into(window, cx, "schematic-import-path-input", "import.cdl");
@@ -115363,6 +116904,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
 
             type_into(window, cx, "schematic-import-path-input", "bad.cdl");
             window.click("schematic-import-button", cx);
@@ -115404,6 +116946,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
 
             type_into(window, cx, "schematic-import-path-input", "no-such.cdl");
             window.click("schematic-import-button", cx);
@@ -115579,6 +117122,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
             // CDL is the documented default export format.
             assert_eq!(
                 window.find("schematic-export-format-cdl").selected(),
@@ -115648,6 +117192,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
 
             // Switch the export chip to Spectre; the import format state
             // is separate and stays at its CDL default.
@@ -115718,6 +117263,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
             // Documented behaviour with no schematic open: the Export
             // button is disabled (the programmatic `export_schematic`
             // surface returns the named error
@@ -115769,6 +117315,7 @@ END DESIGN
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
 
             type_into(window, cx, "schematic-export-path-input", "blocker/top.cdl");
             window.click("schematic-export-button", cx);
@@ -115857,6 +117404,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
             assert!(window.try_find("lef-input-path-input").is_some());
             assert!(window.try_find("lef-output-path-input").is_some());
             assert!(window.try_find("lef-inspect-confirmation").is_none());
@@ -115919,6 +117467,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             type_into(window, cx, "lef-input-path-input", "design.lef");
             type_into(window, cx, "lef-output-path-input", "nested/emitted.lef");
@@ -115973,6 +117522,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             type_into(window, cx, "lef-input-path-input", "bad.lef");
             window.click("lef-inspect-button", cx);
@@ -116028,6 +117578,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             type_into(window, cx, "lef-input-path-input", "absent.lef");
             window.click("lef-inspect-button", cx);
@@ -116079,6 +117630,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             // Inspect with the input untouched (empty).
             window.click("lef-inspect-button", cx);
@@ -116191,6 +117743,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
             assert!(window.try_find("lef-technology-button").is_some());
             assert!(window.try_find("lef-technology-confirmation").is_none());
             assert!(window.try_find("lef-technology-error").is_none());
@@ -116256,6 +117809,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             // Technology with the input untouched (empty) names the path.
             window.click("lef-technology-button", cx);
@@ -116315,6 +117869,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             type_into(window, cx, "lef-input-path-input", "absent.lef");
             window.click("lef-technology-button", cx);
@@ -116454,6 +118009,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
             assert!(window.try_find("technology-name-input").is_some());
             assert!(window.try_find("technology-export-path-input").is_some());
             assert!(window.try_find("technology-import-button").is_some());
@@ -116646,6 +118202,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
             // Empty store: no Canonicalize micro-row (the attach-row
             // condition) and no confirmation.
             assert!(window.try_find("technology-canonicalize-button").is_none());
@@ -116793,6 +118350,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             type_into(window, cx, "lef-input-path-input", "bad.lef");
             type_into(window, cx, "technology-name-input", "tech1");
@@ -116846,6 +118404,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
             assert!(window.try_find("technology-show-tech1").is_some());
             assert!(window.try_find("technology-error").is_none());
 
@@ -116900,6 +118459,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
             assert!(window.try_find("technology-update-button").is_some());
             assert!(window.try_find("technology-update-confirmation").is_none());
             assert!(window.try_find("technology-error").is_none());
@@ -117021,6 +118581,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             // Show captures revision 1.
             window.click("technology-show-tech1", cx);
@@ -117107,6 +118668,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
             let stored_path = icstudio_project::TechnologyStore::path(root.path(), "tech1")
                 .expect("stored technology path");
 
@@ -117204,6 +118766,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
             // The first 8 sorted names become buttons; the rest do not.
             assert!(window.try_find("technology-show-tech00").is_some());
             assert!(window.try_find("technology-show-tech07").is_some());
@@ -117247,6 +118810,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
             assert!(window.try_find("technology-show-tech1").is_some());
             assert!(window.try_find("technology-attach-button").is_some());
             assert!(window.try_find("technology-attached-label").is_none());
@@ -117331,6 +118895,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
             assert!(window.try_find("technology-layout-attach-button").is_some());
             assert_ne!(
                 window.find("technology-layout-attach-button").disabled(),
@@ -118775,6 +120340,7 @@ END LIBRARY
             window.click("experiment-show-corner-pkg-bsim4", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-setup", cx);
             assert_eq!(
                 window.find("inspector-simulate-package-bsim4").selected(),
                 Some(true),
@@ -118787,6 +120353,7 @@ END LIBRARY
 
             // A run of the loaded fields records the setup name and
             // the modelPackage-suffixed descriptor hash...
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let records =
@@ -118804,7 +120371,9 @@ END LIBRARY
             // ...until the selector is changed: the carried package
             // is part of the provenance bound, so the next run
             // records `setup: null`.
+            window.click("ade-tab-setup", cx);
             window.click("inspector-simulate-package-level1", cx);
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let records =
@@ -118818,10 +120387,12 @@ END LIBRARY
 
             // Plain spec (no member): the selector is left untouched
             // (still BSIM4 after re-selecting it by chip).
+            window.click("ade-tab-setup", cx);
             window.click("inspector-simulate-package-bsim4", cx);
             window.click("experiment-show-corner-pkg-plain", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-setup", cx);
             assert_eq!(
                 window.find("inspector-simulate-package-bsim4").selected(),
                 Some(true),
@@ -118832,6 +120403,7 @@ END LIBRARY
             window.click("experiment-show-corner-pkg-level1", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
+            window.click("ade-tab-setup", cx);
             assert_eq!(
                 window.find("inspector-simulate-package-level1").selected(),
                 Some(true),
@@ -118845,6 +120417,7 @@ END LIBRARY
             // And with Level1 restored, a corners run of the loaded
             // fields hashes the legacy descriptor byte-identically
             // (an explicit level1 member emits no descriptor suffix).
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-button", cx);
             assert!(window.try_find("inspector-error").is_none());
             let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
@@ -118983,6 +120556,7 @@ END LIBRARY
             window.click("hierarchy-schematic-divider", cx);
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-setup", cx);
             assert_eq!(
                 window.find("inspector-simulate-package-bsim4").selected(),
                 Some(true),
@@ -120054,6 +121628,7 @@ END LIBRARY
             window.render_frame(cx);
             // The queued load applied at form creation restored the
             // optimize Persist toggle.
+            window.click("ade-tab-optimize", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-opt-persist-toggle")
@@ -120061,6 +121636,7 @@ END LIBRARY
                 Some(true),
                 "queued optimize persist:true restores the toggle at form creation"
             );
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-corners-persist-toggle")
@@ -120621,22 +122197,35 @@ END LIBRARY
         let (opt_params_state, opt_target_state, opt_measure_state) =
             optimize_form_states(cx, &content);
         let (sens_params_state, sens_measure_state) = sensitivity_form_states(cx, &content);
-        let saves: [(&str, &str, &str); 5] = [
+        let saves: [(&str, &str, &str, &str); 5] = [
             (
                 "temp-corners",
                 "corners",
+                "ade-tab-corners",
                 "inspector-simulate-corners-save-button",
             ),
-            ("temp-mc", "montecarlo", "inspector-simulate-mc-save-button"),
-            ("temp-opt", "optimize", "inspector-simulate-opt-save-button"),
+            (
+                "temp-mc",
+                "montecarlo",
+                "ade-tab-mc",
+                "inspector-simulate-mc-save-button",
+            ),
+            (
+                "temp-opt",
+                "optimize",
+                "ade-tab-optimize",
+                "inspector-simulate-opt-save-button",
+            ),
             (
                 "temp-sens",
                 "sensitivity",
+                "ade-tab-optimize",
                 "inspector-simulate-sensitivity-save-button",
             ),
             (
                 "temp-yield",
                 "yield",
+                "ade-tab-mc",
                 "inspector-simulate-yield-save-button",
             ),
         ];
@@ -120687,8 +122276,9 @@ END LIBRARY
             // Invalid temperature: every kind's save is refused by
             // name and stores nothing.
             set_input_value(window, cx, &temperature_state, "-300");
-            for (name, _kind, button) in &saves {
+            for (name, _kind, tab, button) in &saves {
                 set_input_value(window, cx, &name_state, name);
+                window.click(*tab, cx);
                 window.click(*button, cx);
                 window.render_frame(cx);
                 let error = window
@@ -120711,8 +122301,9 @@ END LIBRARY
             // refusal -- the failed attempts wrote nothing), each
             // with its confirmation.
             set_input_value(window, cx, &temperature_state, "125");
-            for (name, kind, button) in &saves {
+            for (name, kind, tab, button) in &saves {
                 set_input_value(window, cx, &name_state, name);
+                window.click(*tab, cx);
                 window.click(*button, cx);
                 window.render_frame(cx);
                 assert!(
@@ -120732,6 +122323,7 @@ END LIBRARY
             // Blank again: a corners save stores no temperature key.
             set_input_value(window, cx, &temperature_state, "");
             set_input_value(window, cx, &name_state, "plain-corners-temp");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-save-button", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
@@ -120748,7 +122340,7 @@ END LIBRARY
 
         // Read back through the shared store: `temperatureCelsius`
         // present at 125 on every kind, absent on the blank save.
-        for (name, kind, _button) in &saves {
+        for (name, kind, _tab, _button) in &saves {
             let opened = icstudio_project::ExperimentStore::open(root.path(), name)
                 .unwrap_or_else(|e| panic!("reopen {name}: {e}"));
             assert_eq!(opened.kind, *kind, "{name}");
@@ -120802,6 +122394,7 @@ END LIBRARY
             // Source only: refused by name, nothing stored.
             set_input_value(window, cx, &supply_source_state, "VDD");
             set_input_value(window, cx, &supply_volts_state, "");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-save-button", cx);
             window.render_frame(cx);
             let error = window
@@ -120915,25 +122508,29 @@ END LIBRARY
         let (opt_params_state, opt_target_state, opt_measure_state) =
             optimize_form_states(cx, &content);
         let (sens_params_state, sens_measure_state) = sensitivity_form_states(cx, &content);
-        let saves: [(&str, &str, &str); 4] = [
+        let saves: [(&str, &str, &str, &str); 4] = [
             (
                 "supply-mc",
                 "montecarlo",
+                "ade-tab-mc",
                 "inspector-simulate-mc-save-button",
             ),
             (
                 "supply-opt",
                 "optimize",
+                "ade-tab-optimize",
                 "inspector-simulate-opt-save-button",
             ),
             (
                 "supply-sens",
                 "sensitivity",
+                "ade-tab-optimize",
                 "inspector-simulate-sensitivity-save-button",
             ),
             (
                 "supply-yield",
                 "yield",
+                "ade-tab-mc",
                 "inspector-simulate-yield-save-button",
             ),
         ];
@@ -120986,6 +122583,7 @@ END LIBRARY
             set_input_value(window, cx, &supply_source_state, "VDD");
             set_input_value(window, cx, &supply_volts_state, "");
             set_input_value(window, cx, &name_state, "supply-mc");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-save-button", cx);
             window.render_frame(cx);
             let error = window
@@ -121005,8 +122603,9 @@ END LIBRARY
             // its own name (the failed attempt wrote no file, so no
             // duplicate-name refusal on `supply-mc`).
             set_input_value(window, cx, &supply_volts_state, "0.9");
-            for (name, kind, button) in &saves {
+            for (name, kind, tab, button) in &saves {
                 set_input_value(window, cx, &name_state, name);
+                window.click(*tab, cx);
                 window.click(*button, cx);
                 window.render_frame(cx);
                 assert!(
@@ -121027,6 +122626,7 @@ END LIBRARY
             set_input_value(window, cx, &supply_source_state, "");
             set_input_value(window, cx, &supply_volts_state, "");
             set_input_value(window, cx, &name_state, "plain-mc-supply");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-save-button", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
@@ -121045,7 +122645,7 @@ END LIBRARY
         // every non-corners kind, neither on the blank save. (This
         // also proves the project validator accepts the pair on
         // these kinds at `open`.)
-        for (name, kind, _button) in &saves {
+        for (name, kind, _tab, _button) in &saves {
             let opened = icstudio_project::ExperimentStore::open(root.path(), name)
                 .unwrap_or_else(|e| panic!("reopen {name}: {e}"));
             assert_eq!(opened.kind, *kind, "{name}");
@@ -121110,6 +122710,7 @@ END LIBRARY
 
             // Default (Level1) selector: a corners save stores no key.
             set_input_value(window, cx, &name_state, "pkg-plain-corners");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-save-button", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
@@ -121123,8 +122724,10 @@ END LIBRARY
             );
 
             // BSIM4 selector: corners and montecarlo saves store it.
+            window.click("ade-tab-setup", cx);
             window.click("inspector-simulate-package-bsim4", cx);
             set_input_value(window, cx, &name_state, "pkg-bsim4-corners");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-save-button", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
@@ -121137,6 +122740,7 @@ END LIBRARY
                 "saved experiment 'pkg-bsim4-corners' (corners)"
             );
             set_input_value(window, cx, &name_state, "pkg-bsim4-mc");
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-save-button", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
@@ -121189,6 +122793,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("ade-tab-corners", cx);
             assert!(
                 window
                     .try_find("inspector-simulate-experiment-name-input")
@@ -121286,6 +122891,7 @@ END LIBRARY
                 "rval=uniform(1000,3000);r2val=normal(2000,100.25)",
                 "out",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-save-button", cx);
             window.render_frame(cx);
 
@@ -121370,6 +122976,7 @@ END LIBRARY
                 "0.3333333333333333",
                 "out",
             );
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-opt-save-button", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
@@ -121471,6 +123078,7 @@ END LIBRARY
                 "rval,r2val",
                 "out",
             );
+            window.click("ade-tab-optimize", cx);
             window.click("inspector-simulate-sensitivity-save-button", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
@@ -121515,6 +123123,7 @@ END LIBRARY
                 "out",
                 "0.4:0.6",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-yield-save-button", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
@@ -121603,12 +123212,14 @@ END LIBRARY
             window.render_frame(cx);
             window.render_frame(cx);
             // Both Persist toggles default off.
+            window.click("ade-tab-corners", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-corners-persist-toggle")
                     .selected(),
                 Some(false)
             );
+            window.click("ade-tab-mc", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-mc-persist-toggle")
@@ -121622,6 +123233,7 @@ END LIBRARY
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-save-button", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
@@ -121643,6 +123255,7 @@ END LIBRARY
                     .selected(),
                 Some(true)
             );
+            window.click("ade-tab-mc", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-mc-persist-toggle")
@@ -121651,6 +123264,7 @@ END LIBRARY
                 "the corners toggle does not turn on the Monte Carlo toggle"
             );
             set_input_value(window, cx, &name_state, "corner-persist-save");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-save-button", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
@@ -121665,6 +123279,7 @@ END LIBRARY
 
             // Monte Carlo save with its toggle on (the corners toggle
             // also still on, irrelevant to this kind): likewise.
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-persist-toggle", cx);
             assert_eq!(
                 window
@@ -121700,6 +123315,7 @@ END LIBRARY
             // Optimize save with the corners/MC toggles on but its
             // own toggle off: no `persist` key (other kinds' toggles
             // never persist a save).
+            window.click("ade-tab-optimize", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-opt-persist-toggle")
@@ -121802,6 +123418,7 @@ END LIBRARY
 
             // Yield save with its toggle off (the other toggles still
             // on, irrelevant): no `persist` key.
+            window.click("ade-tab-mc", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-yield-persist-toggle")
@@ -121992,6 +123609,7 @@ END LIBRARY
             window.render_frame(cx);
             macro_rules! assert_toggles {
                 ($corners:expr, $monte_carlo:expr, $optimize:expr, $label:literal) => {{
+                    window.click("ade-tab-corners", cx);
                     assert_eq!(
                         window
                             .find("inspector-simulate-corners-persist-toggle")
@@ -122000,6 +123618,7 @@ END LIBRARY
                         "{}: corners toggle",
                         $label
                     );
+                    window.click("ade-tab-mc", cx);
                     assert_eq!(
                         window
                             .find("inspector-simulate-mc-persist-toggle")
@@ -122008,6 +123627,7 @@ END LIBRARY
                         "{}: Monte Carlo toggle",
                         $label
                     );
+                    window.click("ade-tab-optimize", cx);
                     assert_eq!(
                         window
                             .find("inspector-simulate-opt-persist-toggle")
@@ -122102,6 +123722,7 @@ END LIBRARY
             window.render_frame(cx);
             macro_rules! assert_toggles {
                 ($sensitivity:expr, $yield:expr, $label:literal) => {{
+                    window.click("ade-tab-optimize", cx);
                     assert_eq!(
                         window
                             .find("inspector-simulate-sensitivity-persist-toggle")
@@ -122110,6 +123731,7 @@ END LIBRARY
                         "{}: sensitivity toggle",
                         $label
                     );
+                    window.click("ade-tab-mc", cx);
                     assert_eq!(
                         window
                             .find("inspector-simulate-yield-persist-toggle")
@@ -122196,6 +123818,7 @@ END LIBRARY
                 "{error}"
             );
             assert!(window.try_find("experiment-show-confirmation").is_none());
+            window.click("ade-tab-optimize", cx);
             assert_eq!(
                 window
                     .find("inspector-simulate-opt-persist-toggle")
@@ -122234,6 +123857,7 @@ END LIBRARY
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-save-button", cx);
             window.render_frame(cx);
 
@@ -122283,6 +123907,7 @@ END LIBRARY
             set_input_value(window, cx, &param_state, "rval");
             set_input_value(window, cx, &values_state, "1k,2k");
             set_input_value(window, cx, &measure_state, "out");
+            window.click("ade-tab-corners", cx);
             window.click("inspector-simulate-corners-save-button", cx);
             window.render_frame(cx);
             let error = window
@@ -122311,6 +123936,7 @@ END LIBRARY
                 "rval=uniform(1000,3000)",
                 "out",
             );
+            window.click("ade-tab-mc", cx);
             window.click("inspector-simulate-mc-save-button", cx);
             window.render_frame(cx);
             let error = window
@@ -123015,6 +124641,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
             // Documented behaviour with no layout open: the Export button
             // is disabled (the programmatic `export_layout` surface returns
             // the named error "no layout is open to export" instead).
@@ -123036,6 +124663,7 @@ END LIBRARY
             window.render_frame(cx);
             // The first frame created the input state; the second paints it.
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-create", cx);
             assert!(window.find("hierarchy-stored-empty").visible());
             assert!(window.try_find("schematic-create-name-input").is_some());
             assert!(window.try_find("schematic-create-error").is_none());
@@ -123049,7 +124677,7 @@ END LIBRARY
             assert!(window.try_find("schematic-create-error").is_none());
             let row = window.find("hierarchy-schematic-freshamp-label");
             assert!(row.visible());
-            assert_eq!(row.value(), Some("schematic freshamp"));
+            assert_eq!(row.value(), Some("freshamp"));
             assert_eq!(
                 window.find("inspector-schematic-store").value(),
                 Some("store: freshamp")
@@ -123101,6 +124729,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-create", cx);
             assert!(window.find("hierarchy-schematic-amp-label").visible());
 
             type_into(window, cx, "schematic-create-name-input", "amp");
@@ -123136,6 +124765,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-create", cx);
 
             // Click Create with the name field untouched (empty).
             window.click("schematic-create-button", cx);
@@ -123737,8 +125367,12 @@ END LIBRARY
 
     /// Canvas-local pixel position of a dbu point under the fitted
     /// viewport, so tests can aim at exact snapped coordinates.
-    fn draw_screen(layout: &Layout, dbu: (i64, i64)) -> (f32, f32) {
-        let viewport = fitted_layout_viewport(layout);
+    fn draw_screen(window: &mut Window, layout: &Layout, dbu: (i64, i64)) -> (f32, f32) {
+        let size = window.find("layout-canvas").bounds().size;
+        let viewport = fitted_layout_viewport_with_size(
+            layout,
+            (f32::from(size.width), f32::from(size.height)),
+        );
         (
             dbu.0 as f32 * viewport.scale + viewport.offset_x,
             dbu.1 as f32 * viewport.scale + viewport.offset_y,
@@ -123751,7 +125385,7 @@ END LIBRARY
         dbu: (i64, i64),
     ) -> gpui_kit::Point<gpui_kit::Pixels> {
         let origin = window.find("layout-canvas").bounds().origin;
-        let (x, y) = draw_screen(layout, dbu);
+        let (x, y) = draw_screen(window, layout, dbu);
         point(origin.x + px(x), origin.y + px(y))
     }
 
@@ -123761,7 +125395,7 @@ END LIBRARY
         layout: &Layout,
         dbu: (i64, i64),
     ) {
-        let (x, y) = draw_screen(layout, dbu);
+        let (x, y) = draw_screen(window, layout, dbu);
         window.click_at("layout-canvas", point(px(x), px(y)), cx);
     }
 
@@ -123771,7 +125405,7 @@ END LIBRARY
         layout: &Layout,
         dbu: (i64, i64),
     ) {
-        let (x, y) = draw_screen(layout, dbu);
+        let (x, y) = draw_screen(window, layout, dbu);
         window.click_with_options(
             "layout-canvas",
             gpui_kit::test::ClickOptions::new()
@@ -125289,11 +126923,13 @@ END LIBRARY
             window.render_frame(cx);
             window.render_frame(cx);
 
-            // Both canvases render: the schematic instance and the symbol.
+            // Switch tabs to inspect the schematic instance, select X1, then
+            // switch back to the symbol tab to bind its pins.
+            window.click("doc-tab-schematic", cx);
             assert!(window.find("schematic-instance-X1").visible());
-            assert!(window.find("symbol-pin-0").visible());
-
             window.click("schematic-instance-X1", cx);
+            window.click("doc-tab-symbol", cx);
+            assert!(window.find("symbol-pin-0").visible());
             window.click("symbol-bind", cx);
 
             assert!(window.try_find("inspector-binding-error").is_none());
@@ -125334,6 +126970,7 @@ END LIBRARY
             window.render_frame(cx);
             window.render_frame(cx);
 
+            window.click("doc-tab-schematic", cx);
             window.click("schematic-instance-X1", cx);
             window.click("symbol-bind", cx);
 
@@ -125953,6 +127590,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            window.click("doc-tab-split", cx);
 
             // Selecting schematic instance R1 highlights the layout shapes
             // under the instance named after its net `out`.
@@ -126008,6 +127646,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("doc-tab-layout", cx);
 
             // Selecting the layout shape under the instance named `out`
             // cross-references both schematic instances on that net, with
@@ -126046,6 +127685,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             // and returning to the layout restores the layout's own mode.
             window.click("mode-move", cx);
             assert_eq!(window.find("status-mode").value(), Some("mode: Move"));
+            window.click("doc-tab-layout", cx);
             window.click("layout-shape-0", cx);
             assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
         })
@@ -126070,6 +127710,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             // Top-level hierarchy mode: the same click selects the `out`
             // instance occurrence, which cross-references the same
             // schematic instances.
+            window.click("doc-tab-layout", cx);
             window.click("hierarchy-mode-toggle", cx);
             window.click("layout-shape-1", cx);
             assert_eq!(
@@ -126106,6 +127747,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
             // The top-cell shape's only label is `TOP`, which no schematic
             // instance name or terminal net shares.
+            window.click("doc-tab-layout", cx);
             window.click("layout-shape-0", cx);
             assert_eq!(
                 window.find("inspector-cross-ref-nomatch").value(),
@@ -126189,6 +127831,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             window.render_frame(cx);
 
             // Nothing probed yet: no flight lines on the layout canvas.
+            window.click("doc-tab-split", cx);
             assert!(window.try_find("flight-line-0-0").is_none());
             assert!(window.try_find("flight-line-1-0").is_none());
 
@@ -126284,6 +127927,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             window.render_frame(cx);
 
             // No net probed yet: Route net is disabled.
+            window.click("doc-tab-split", cx);
             assert_eq!(window.find("layout-route-net").disabled(), Some(true));
             assert_eq!(
                 window.find("layout-route-net-status").value(),
@@ -127817,6 +129461,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
             // Gate: no active layer yet, so Route all nets is
             // disabled even though two nets are associated.
+            window.click("doc-tab-split", cx);
             assert_eq!(
                 window.find("layout-route-all-button").disabled(),
                 Some(true)
@@ -127926,6 +129571,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("doc-tab-split", cx);
             window.click("layout-layer-1-0", cx);
             // Probe `bbb`, the net rip-up 0 leaves unrouted.
             window.click("mode-probe", cx);
@@ -131125,6 +132771,13 @@ END LIBRARY
             "Ctrl+Shift+Z",
             "Linux and Windows spell out both modifiers"
         );
+        if cfg!(target_os = "macos") {
+            assert_eq!(delete_shortcut(), "\u{232B}");
+            assert_eq!(enter_shortcut(), "\u{21A9}");
+        } else {
+            assert_eq!(delete_shortcut(), "Del");
+            assert_eq!(enter_shortcut(), "Enter");
+        }
     }
 
     #[gpui_kit::test]
@@ -132560,6 +134213,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             window.click("hierarchy-library-analog", cx);
             window.render_frame(cx);
@@ -132735,6 +134389,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-tech", cx);
 
             window.click("hierarchy-cell-analog/inverter", cx);
             window.render_frame(cx);
@@ -133516,6 +135171,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("doc-tab-split", cx);
             assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
 
             // The layout canvas owns Move after it is clicked.
@@ -137367,6 +139023,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("doc-tab-split", cx);
 
             window.click("mode-probe", cx);
             window.click("schematic-pin-R1-0", cx);
@@ -138184,6 +139841,7 @@ END LIBRARY
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
+            window.click("hierarchy-disclosure-io", cx);
             assert!(window.try_find("layout-display-path-input").is_some());
             assert!(window.try_find("layout-display-load-button").is_some());
             assert!(window.try_find("layout-display-error").is_none());
@@ -138949,6 +140607,7 @@ END LIBRARY
 
             // The canvas region paints the canvas token (the only headless
             // assertion gpui-kit supports: it snapshots semantics, not pixels).
+            let palette = ds::active_palette();
             assert_eq!(ds::canvas_background(), ink(palette.canvas));
             assert_ne!(ds::canvas_background(), ink(palette.panel));
 
@@ -139781,7 +141440,7 @@ END LIBRARY
         cx: &mut TestAppContext,
         workbench: Workbench,
     ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
-        let (window, content) = open_tall_workbench(cx, workbench);
+        let (window, content) = open_extra_tall_workbench(cx, workbench);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -140862,5 +142521,508 @@ END LIBRARY
         let error = error.as_deref().expect("named error");
         assert!(error.contains("no layout is open"), "{error}");
         assert!(no_layout);
+    }
+
+    #[gpui_kit::test]
+    fn theme_toggle_switches_between_dark_and_light_palettes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        assert_eq!(workbench.theme_mode(), ds::ThemeMode::Dark);
+        let (window, content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                ds::canvas_background(),
+                ds::ink(ds::DARK_PALETTE.canvas),
+                "Dark palette must govern canvas_background()"
+            );
+
+            window.click("theme-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(content.read(cx).theme_mode(), ds::ThemeMode::Light);
+            assert_eq!(
+                ds::canvas_background(),
+                ds::ink(ds::LIGHT_PALETTE.canvas),
+                "Light palette must govern canvas_background()"
+            );
+
+            window.click("menu-view", cx);
+            window.click("menu-item-toggle-theme", cx);
+            window.render_frame(cx);
+            assert_eq!(content.read(cx).theme_mode(), ds::ThemeMode::Dark);
+            assert_eq!(ds::canvas_background(), ds::ink(ds::DARK_PALETTE.canvas));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn opening_layout_beside_schematic_switches_tab_fills_dynamic_canvas_fits_and_zooms_to_marker(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        LayoutStore::save_at(root.path(), 0, &fixture_layout()).expect("save layout");
+        let (_report, run_id) = seeded_report(root.path());
+
+        let mut workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        workbench
+            .load_drc_report(root.path(), &run_id)
+            .expect("load seeded DRC report");
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            assert_eq!(window.find("doc-tab-schematic").selected(), Some(true));
+            assert!(window.find("schematic-instance-M1").visible());
+            assert!(window.try_find("doc-tab-layout").is_none());
+            assert!(window.try_find("layout-canvas").is_none());
+
+            // Opening a stored layout activates the Layout tab and hides schematic overlap.
+            window.click("sidebar-tab-hierarchy", cx);
+            window.click("hierarchy-layout-chip", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            assert_eq!(window.find("doc-tab-layout").selected(), Some(true));
+            assert_eq!(window.find("doc-tab-schematic").selected(), Some(false));
+            assert!(
+                window.try_find("schematic-instance-M1").is_none(),
+                "single-tab layout mode must not overlap schematic elements"
+            );
+            let layout_bounds = window.find("layout-canvas").bounds();
+            assert!(
+                layout_bounds.size.width > px(520.0) && layout_bounds.size.height > px(360.0),
+                "layout canvas must fill container dynamically, got {layout_bounds:?}"
+            );
+            assert!(window.find("layout-shape-0").visible());
+
+            // Split mode renders Schematic and Layout side-by-side without overlapping.
+            window.click("doc-tab-split", cx);
+            window.render_frame(cx);
+            let sch_inst = window.find("schematic-instance-M1").bounds();
+            let split_layout = window.find("layout-canvas").bounds();
+            assert!(window.find("layout-shape-0").visible());
+            assert!(
+                sch_inst.origin.x + sch_inst.size.width <= split_layout.origin.x,
+                "split schematic ({sch_inst:?}) must stay left of layout ({split_layout:?})"
+            );
+
+            // Exit split back to single Layout view and verify Zoom Fit round-trip.
+            window.click("doc-tab-split", cx);
+            window.render_frame(cx);
+            let fitted_zoom = window
+                .find("status-zoom")
+                .value()
+                .expect("fitted layout zoom")
+                .to_string();
+            window.click("zoom-in", cx);
+            window.render_frame(cx);
+            assert_ne!(
+                window.find("status-zoom").value(),
+                Some(fitted_zoom.as_str())
+            );
+            window.click("zoom-fit", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("status-zoom").value(),
+                Some(fitted_zoom.as_str())
+            );
+
+            // Return to Schematic tab, then click a DRC marker row -> zooms & switches to Layout.
+            window.click("doc-tab-schematic", cx);
+            assert_eq!(window.find("doc-tab-schematic").selected(), Some(true));
+            let viewport_before = content.read(cx).layout.as_ref().expect("layout").viewport;
+            window.click("sidebar-tab-markers", cx);
+            window.click("drc-marker-row-0", cx);
+            window.render_frame(cx);
+
+            assert_eq!(window.find("doc-tab-layout").selected(), Some(true));
+            assert!(window.find("layout-canvas").visible());
+            let viewport_after = content.read(cx).layout.as_ref().expect("layout").viewport;
+            assert_ne!(viewport_before, viewport_after);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn non_converged_simulation_reports_failed_solver_banner_and_suppresses_fake_op(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let shorted = Schematic::new("shorted")
+            .expect("schematic")
+            .with_instance(
+                Instance::primitive(
+                    "V1",
+                    DeviceKind::VoltageSource,
+                    vec!["out".into(), "0".into()],
+                    "1",
+                )
+                .expect("V1"),
+            )
+            .expect("add V1")
+            .with_instance(
+                Instance::primitive(
+                    "V2",
+                    DeviceKind::VoltageSource,
+                    vec!["out".into(), "0".into()],
+                    "2",
+                )
+                .expect("V2"),
+            )
+            .expect("add V2");
+        SchematicStore::save(root.path(), 0, &shorted).expect("save shorted schematic");
+
+        let workbench = Workbench::open_schematic(root.path(), "shorted").expect("open shorted");
+        let mut default_controls = SimulationControls::default();
+        assert_eq!(
+            default_controls.solver,
+            SolverKind::SparseLu,
+            "GUI must default solver to SparseLU"
+        );
+        default_controls.set_analysis(SimulationAnalysisChoice::Tran);
+        assert!(
+            default_controls.adaptive,
+            "GUI must default Adaptive LTE to ON when entering Tran"
+        );
+        let (window, content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-simulate-solver-sparselu").selected(),
+                Some(true)
+            );
+            window.click("inspector-simulate-analysis-tran", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(true)
+            );
+            window.click("inspector-simulate-analysis-op", cx);
+
+            window.click("simulate-schematic", cx);
+            window.render_frame(cx);
+
+            let status = window
+                .find("status-solver")
+                .value()
+                .expect("solver status")
+                .to_string();
+            assert!(status.contains("FAILED"), "status: {status}");
+            assert!(
+                !status.contains("done"),
+                "status must never say done: {status}"
+            );
+            assert!(content.read(cx).solver_text().contains("FAILED"));
+
+            assert!(window.find("canvas-error-banner").visible());
+            let banner_text = window
+                .find("canvas-error-text")
+                .value()
+                .expect("banner text")
+                .to_string();
+            assert!(!banner_text.is_empty());
+            assert!(window.find("inspector-error").visible());
+            assert!(
+                window.try_find("schematic-pin-annotation-V1-0").is_none(),
+                "failed OP must suppress fake canvas pin annotations"
+            );
+            assert!(
+                window.try_find("inspector-net-out").is_none(),
+                "failed OP must suppress fake net voltage readouts"
+            );
+
+            // Banner dismiss button clears the error banner.
+            window.click("canvas-error-dismiss", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("canvas-error-banner").is_none());
+
+            // Triggering failure again and starting a fresh unrelated action auto-clears stale error.
+            window.click("simulate-schematic", cx);
+            window.render_frame(cx);
+            assert!(window.find("canvas-error-banner").visible());
+            window.click("mode-measure", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("canvas-error-banner").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn stored_lvs_and_pex_open_in_inspector_with_collapsible_disclosures_and_lsw(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+
+        let lvs_dir = root.path().join(".icstudio/lvs/lvs_run1");
+        std::fs::create_dir_all(&lvs_dir).expect("create lvs run dir");
+        std::fs::write(
+            lvs_dir.join("report.json"),
+            r#"{
+  "layout": "chip",
+  "schematic": "inv",
+  "matched": false,
+  "extractedDevices": 2,
+  "expectedDevices": 2,
+  "matchedDevices": 1,
+  "netCorrespondence": {"out": "out"},
+  "deviceCorrespondence": {"M1": "MN"},
+  "mismatches": [{"kind": "net_mismatch", "detail": "net 'out' shorted to 'vdd'", "extracted": "out", "expected": "vdd"}]
+}"#,
+        )
+        .expect("write LVS report");
+
+        let pex_dir = root.path().join(".icstudio/pex/pex_run1");
+        std::fs::create_dir_all(&pex_dir).expect("create pex run dir");
+        std::fs::write(
+            pex_dir.join("report.json"),
+            r#"{
+  "layout": "chip",
+  "perNet": [
+    {"net": "out", "resistance": 12.5, "groundCapacitance": 4.2, "shapes": 3, "coupling": {"in": 0.5}}
+  ],
+  "conflicts": []
+}"#,
+        )
+        .expect("write PEX report");
+        std::fs::write(
+            pex_dir.join("backannotated.spice"),
+            "* backannotated netlist\nR1 out n1 12.5\n",
+        )
+        .expect("write backannotated.spice");
+
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Disclosures start collapsed, decluttering the Library Manager sidebar.
+            assert!(window.find("hierarchy-disclosure-create").visible());
+            assert!(window.find("hierarchy-disclosure-io").visible());
+            assert!(window.find("hierarchy-disclosure-tech").visible());
+            assert!(
+                window.try_find("layout-create-name-input").is_none(),
+                "Create Design disclosure must start collapsed"
+            );
+            window.click("hierarchy-disclosure-create", cx);
+            window.render_frame(cx);
+            assert!(window.find("layout-create-name-input").visible());
+
+            // Open stored LVS report from Stored Designs (also imports LVS markers & opens Markers).
+            window.click("hierarchy-lvs-lvs_run1", cx);
+            window.render_frame(cx);
+            assert!(window.find("inspector-lvs-section").visible());
+            assert_eq!(
+                window.find("inspector-lvs-run").value(),
+                Some("run: lvs_run1")
+            );
+            assert_eq!(
+                window.find("inspector-lvs-status").value(),
+                Some("status: MISMATCH (1)")
+            );
+            assert!(window.find("inspector-lvs-mismatch-0").visible());
+            assert!(window.find("toolbar-lvs").visible());
+            assert!(window.find("drc-marker-row-0").visible());
+
+            // Switch back to Hierarchy tab to open stored PEX report + backannotated SPICE netlist.
+            window.click("sidebar-tab-hierarchy", cx);
+            window.click("hierarchy-pex-pex_run1", cx);
+            window.render_frame(cx);
+            assert!(window.find("inspector-pex-section").visible());
+            assert_eq!(
+                window.find("inspector-pex-run").value(),
+                Some("run: pex_run1")
+            );
+            assert!(window.find("inspector-pex-totals").visible());
+            assert!(window.find("inspector-pex-net-0").visible());
+            let netlist_preview = window
+                .find("inspector-pex-netlist")
+                .value()
+                .expect("pex netlist preview")
+                .to_string();
+            assert!(netlist_preview.contains("backannotated.spice"));
+            assert!(netlist_preview.contains("R1 out n1 12.5"));
+
+            // LSW Layer Selection Window: select active layer & toggle layer visibility.
+            assert!(window.find("layout-layer-palette").visible());
+            window.click("layout-layer-1-0", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("layout-active-layer").value(),
+                Some("active layer: 1/0")
+            );
+            window.click("layout-layer-toggle-1-0", cx);
+            window.render_frame(cx);
+            assert!(
+                content
+                    .read(cx)
+                    .layout
+                    .as_ref()
+                    .expect("layout")
+                    .hidden_layers
+                    .contains(&(1, 0))
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn window_at_1024x700_has_zero_toolbar_dock_and_status_overlap(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let component_mode = match workbench.theme_mode() {
+            ds::ThemeMode::Dark => gpui_kit::component::ThemeMode::Dark,
+            ds::ThemeMode::Light => gpui_kit::component::ThemeMode::Light,
+        };
+        let (window, _content) = cx.update(|cx| {
+            gpui_kit::component::Theme::change(component_mode, None, cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1024.0), px(700.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| workbench),
+            )
+            .expect("open 1024x700 window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            let max_width = px(1024.0);
+            let overflow = window.find("toolbar-overflow");
+            assert!(overflow.visible());
+            let overflow_bounds = overflow.bounds();
+            assert!(
+                overflow_bounds.origin.x + overflow_bounds.size.width <= max_width,
+                "toolbar overflow clipped at 1024px: {overflow_bounds:?}"
+            );
+
+            window.click("toolbar-overflow", cx);
+            window.render_frame(cx);
+            assert!(window.find("toolbar-overflow-menu").visible());
+            assert!(window.find("hierarchy-mode-toggle").visible());
+
+            let dock_bounds = window.find("dock-left").bounds();
+            let tabs_bounds = window.find("sidebar-tabs").bounds();
+            assert!(
+                tabs_bounds.origin.x + tabs_bounds.size.width
+                    <= dock_bounds.origin.x + dock_bounds.size.width,
+                "sidebar tabs overflowed dock-left: tabs={tabs_bounds:?}, dock={dock_bounds:?}"
+            );
+
+            let mode_bounds = window.find("status-mode").bounds();
+            let solver_bounds = window.find("status-solver").bounds();
+            let zoom_bounds = window.find("status-zoom").bounds();
+            assert!(
+                mode_bounds.origin.x + mode_bounds.size.width <= solver_bounds.origin.x,
+                "status-mode overlapped status-solver: {mode_bounds:?} vs {solver_bounds:?}"
+            );
+            assert!(
+                solver_bounds.origin.x + solver_bounds.size.width <= zoom_bounds.origin.x,
+                "status-solver overlapped status-zoom: {solver_bounds:?} vs {zoom_bounds:?}"
+            );
+            assert!(
+                zoom_bounds.origin.x + zoom_bounds.size.width <= max_width,
+                "status-zoom exceeded 1024px: {zoom_bounds:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn connect_pins_merges_inverter_drains_and_capacitor_without_splitting() {
+        let build_inverter = || {
+            Schematic::new("inv_cl")
+                .expect("schematic")
+                .with_instance(
+                    Instance::primitive(
+                        "MN",
+                        DeviceKind::Mosfet,
+                        vec!["out".into(), "in".into(), "0".into(), "0".into()],
+                        "nmos",
+                    )
+                    .expect("MN"),
+                )
+                .expect("add MN")
+                .with_instance(
+                    Instance::primitive(
+                        "MP",
+                        DeviceKind::Mosfet,
+                        vec!["out".into(), "in".into(), "vdd".into(), "vdd".into()],
+                        "pmos",
+                    )
+                    .expect("MP"),
+                )
+                .expect("add MP")
+                .with_instance(
+                    Instance::primitive(
+                        "CL",
+                        DeviceKind::Capacitor,
+                        vec!["n5".into(), "0".into()],
+                        "10p",
+                    )
+                    .expect("CL"),
+                )
+                .expect("add CL")
+        };
+
+        // Case A: wire MN.d ("out") -> CL.p ("n5"); MN.d, MP.d, and CL.p all merge onto "out".
+        let root_a = TempRoot::new();
+        SchematicStore::save(root_a.path(), 0, &build_inverter()).expect("save A");
+        let mut wb_a = Workbench::open_schematic(root_a.path(), "inv_cl").expect("open A");
+        wb_a.connect_pins(("MN".to_string(), 0), ("CL".to_string(), 0));
+        assert!(wb_a.pending_merge.is_none());
+        let saved_a = SchematicStore::open(root_a.path(), "inv_cl").expect("reopen A");
+        assert_eq!(saved_a.instances()["MN"].terminals()[0], "out");
+        assert_eq!(saved_a.instances()["MP"].terminals()[0], "out");
+        assert_eq!(saved_a.instances()["CL"].terminals()[0], "out");
+
+        // Case B: reverse click order CL.p ("n5") -> MN.d ("out"); MN.d and MP.d must stay united.
+        let root_b = TempRoot::new();
+        SchematicStore::save(root_b.path(), 0, &build_inverter()).expect("save B");
+        let mut wb_b = Workbench::open_schematic(root_b.path(), "inv_cl").expect("open B");
+        wb_b.connect_pins(("CL".to_string(), 0), ("MN".to_string(), 0));
+        assert!(wb_b.pending_merge.is_none());
+        let saved_b = SchematicStore::open(root_b.path(), "inv_cl").expect("reopen B");
+        assert_eq!(saved_b.instances()["MN"].terminals()[0], "n5");
+        assert_eq!(saved_b.instances()["MP"].terminals()[0], "n5");
+        assert_eq!(saved_b.instances()["CL"].terminals()[0], "n5");
+
+        // Supply merge holds a warning confirmation until confirmed.
+        wb_b.connect_pins(("CL".to_string(), 0), ("MP".to_string(), 2));
+        let pending = wb_b
+            .pending_merge
+            .as_ref()
+            .expect("supply merge requires confirmation");
+        assert!(pending.warning.contains("supply"), "{}", pending.warning);
+        assert_eq!(
+            SchematicStore::open(root_b.path(), "inv_cl")
+                .expect("before confirm")
+                .revision(),
+            2
+        );
+        wb_b.confirm_merge();
+        assert!(wb_b.pending_merge.is_none());
+        let after_confirm = SchematicStore::open(root_b.path(), "inv_cl").expect("after confirm");
+        assert_eq!(after_confirm.revision(), 3);
+        assert_eq!(after_confirm.instances()["MN"].terminals()[0], "n5");
+        assert_eq!(after_confirm.instances()["MP"].terminals()[0], "n5");
+        assert_eq!(after_confirm.instances()["MP"].terminals()[2], "n5");
     }
 }

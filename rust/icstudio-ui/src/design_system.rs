@@ -13,6 +13,8 @@
 //! Colours are stored as `0xRRGGBB` integers so they can be `const`; convert
 //! them at the paint site with [`ink`] (opaque) or [`wash`] (alpha).
 
+use std::cell::Cell;
+
 use gpui_kit::Rgba;
 
 // ---------------------------------------------------------------------------
@@ -47,7 +49,43 @@ pub mod alpha {
 // Palette
 // ---------------------------------------------------------------------------
 
-/// Semantic colour roles of the light theme.
+/// Active colour theme mode of the workbench shell and canvases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    /// Deep slate dark EDA theme (default).
+    #[default]
+    Dark,
+    /// High-contrast daytime light EDA theme.
+    Light,
+}
+
+impl ThemeMode {
+    /// Human-readable name of this mode.
+    pub const fn label(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "Dark",
+            ThemeMode::Light => "Light",
+        }
+    }
+
+    /// Compact button label shown in the title bar toggle.
+    pub const fn toggle_label(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "Dark",
+            ThemeMode::Light => "Light",
+        }
+    }
+
+    /// Switch to the opposite theme mode.
+    pub const fn toggled(self) -> Self {
+        match self {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        }
+    }
+}
+
+/// Semantic colour roles of a workbench theme.
 ///
 /// Roles, not shades: `panel` is "chrome behind content", `canvas` is "where
 /// engineering data is drawn", `selection` is "the fill of a selected row",
@@ -114,30 +152,63 @@ pub struct Palette {
     pub scrim: u32,
 }
 
-/// The ICStudio light palette.
+/// The ICStudio dark EDA palette.
+pub const DARK_PALETTE: Palette = Palette {
+    surface: 0x0B0F17,
+    panel: 0x171C26,
+    panel_raised: 0x1E2532,
+    canvas: 0x11161F,
+    border: 0x2B3547,
+    border_strong: 0x3E4C66,
+    text: 0xE6EDF7,
+    muted: 0x94A3B8,
+    faint: 0x64748B,
+    accent: 0x3B82F6,
+    accent_hover: 0x60A5FA,
+    accent_soft: 0x1E3A5F,
+    on_accent: 0xF8FAFC,
+    success: 0x22C55E,
+    warning: 0xF59E0B,
+    error: 0xF87171,
+    selection: 0x1D3557,
+    selection_border: 0x38BDF8,
+    hover: 0x242D3D,
+    grid_minor: 0x19202D,
+    grid_major: 0x232D3F,
+    wire: 0x9DB0C8,
+    pin: 0x38BDF8,
+    device_fill: 0x161D29,
+    probe: 0xFBBF24,
+    probe_soft: 0x3D2E0F,
+    marker: 0xEF4444,
+    critical: 0xDC2626,
+    scrim: 0x05080F,
+};
+
+/// The ICStudio light palette (refined crisp contrast and subtle chrome).
 pub const LIGHT_PALETTE: Palette = Palette {
-    surface: 0xECEEF2,
-    panel: 0xF7F8FA,
+    surface: 0xE9EDF3,
+    panel: 0xF6F8FB,
     panel_raised: 0xFFFFFF,
     canvas: 0xFFFFFF,
-    border: 0xD8DCE2,
-    border_strong: 0xB6BDC7,
-    text: 0x1D2530,
-    muted: 0x657080,
-    faint: 0x98A1AD,
+    border: 0xD5DCE6,
+    border_strong: 0xAEB8C7,
+    text: 0x141B24,
+    muted: 0x556173,
+    faint: 0x8A95A5,
     accent: 0x2563EB,
     accent_hover: 0x1D4ED8,
-    accent_soft: 0xDBEAFE,
+    accent_soft: 0xE0ECFF,
     on_accent: 0xFFFFFF,
     success: 0x15803D,
     warning: 0xB45309,
     error: 0xC62828,
     selection: 0xDBEAFE,
     selection_border: 0x2563EB,
-    hover: 0xE8EBEF,
-    grid_minor: 0xEEF1F5,
-    grid_major: 0xE0E5EC,
-    wire: 0x6B7280,
+    hover: 0xEBF0F7,
+    grid_minor: 0xEFF2F7,
+    grid_major: 0xDFE5EE,
+    wire: 0x475569,
     pin: 0x2563EB,
     device_fill: 0xFFFFFF,
     probe: 0xF59E0B,
@@ -271,6 +342,8 @@ pub struct Metrics {
     pub menu_bar_height: f32,
     /// Height of the action toolbar.
     pub toolbar_height: f32,
+    /// Height of the center document tab bar.
+    pub doc_tab_bar_height: f32,
     /// Height of the status bar.
     pub status_bar_height: f32,
     /// Height of the bottom dock when it holds panels.
@@ -330,6 +403,7 @@ pub const METRICS: Metrics = Metrics {
     title_bar_height: 32.0,
     menu_bar_height: 26.0,
     toolbar_height: 38.0,
+    doc_tab_bar_height: 32.0,
     status_bar_height: 26.0,
     bottom_dock_height: 180.0,
     sidebar_width: 252.0,
@@ -380,6 +454,19 @@ pub const LAYER_COLORS: [u32; 8] = [
     0x2563EB, 0xDC2626, 0x16A34A, 0xD97706, 0x7C3AED, 0x0891B2, 0xDB2777, 0x65A30D,
 ];
 
+/// High-contrast per-layer palette for the dark EDA canvas.
+pub const DARK_LAYER_COLORS: [u32; 8] = [
+    0x60A5FA, 0xF87171, 0x4ADE80, 0xFBBF24, 0xA78BFA, 0x22D3EE, 0xF472B6, 0xA3E635,
+];
+
+/// Layer colour cycle for the given theme mode.
+pub const fn layer_colors(mode: ThemeMode) -> &'static [u32; 8] {
+    match mode {
+        ThemeMode::Dark => &DARK_LAYER_COLORS,
+        ThemeMode::Light => &LAYER_COLORS,
+    }
+}
+
 /// Eight net-highlight group colours, indexed by group number.
 ///
 /// Chosen to stay distinguishable on the light canvas and from the layer
@@ -387,6 +474,19 @@ pub const LAYER_COLORS: [u32; 8] = [
 pub const HIGHLIGHT_COLORS: [u32; 8] = [
     0x1D4ED8, 0xDC2626, 0x15803D, 0xB45309, 0x6D28D9, 0x0E7490, 0xBE185D, 0x4D7C0F,
 ];
+
+/// High-contrast net-highlight group colours on the dark EDA canvas.
+pub const DARK_HIGHLIGHT_COLORS: [u32; 8] = [
+    0x38BDF8, 0xFB7185, 0x34D399, 0xF59E0B, 0xC084FC, 0x2DD4BF, 0xF472B6, 0xBEF264,
+];
+
+/// Net-highlight colour cycle for the given theme mode.
+pub const fn highlight_colors(mode: ThemeMode) -> &'static [u32; 8] {
+    match mode {
+        ThemeMode::Dark => &DARK_HIGHLIGHT_COLORS,
+        ThemeMode::Light => &HIGHLIGHT_COLORS,
+    }
+}
 
 /// Opacity levels for de-emphasised geometry.
 pub mod opacity {
@@ -403,6 +503,18 @@ pub mod opacity {
 /// The same six hues as the deterministic draw-list palette, so a signal's
 /// identity colour matches between the plot and the golden snapshots.
 pub const WAVEFORM_COLORS: [u32; 6] = [0x2563EB, 0xDC2626, 0x16A34A, 0xD97706, 0x7C3AED, 0x0891B2];
+
+/// High-contrast waveform trace colours on the dark EDA canvas.
+pub const DARK_WAVEFORM_COLORS: [u32; 6] =
+    [0x38BDF8, 0xF87171, 0x4ADE80, 0xFBBF24, 0xC084FC, 0x22D3EE];
+
+/// Waveform trace colour cycle for the given theme mode.
+pub const fn waveform_colors(mode: ThemeMode) -> &'static [u32; 6] {
+    match mode {
+        ThemeMode::Dark => &DARK_WAVEFORM_COLORS,
+        ThemeMode::Light => &WAVEFORM_COLORS,
+    }
+}
 
 /// Database units moved by one arrow-key nudge of a layout shape.
 pub const NUDGE_DBU: i64 = 10;
@@ -452,6 +564,17 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// The ICStudio dark theme.
+    pub const fn dark() -> Self {
+        Theme {
+            palette: DARK_PALETTE,
+            spacing: SPACING,
+            radii: RADII,
+            typography: TYPOGRAPHY,
+            metrics: METRICS,
+        }
+    }
+
     /// The ICStudio light theme.
     pub const fn light() -> Self {
         Theme {
@@ -462,10 +585,58 @@ impl Theme {
             metrics: METRICS,
         }
     }
+
+    /// Theme matching `mode`.
+    pub const fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Dark => Self::dark(),
+            ThemeMode::Light => Self::light(),
+        }
+    }
 }
 
-/// The default (and currently only) theme.
+/// The default dark theme.
+pub const DARK_THEME: Theme = Theme::dark();
+
+/// The ICStudio light theme.
 pub const LIGHT_THEME: Theme = Theme::light();
+
+/// Palette matching `mode`.
+pub const fn palette_for(mode: ThemeMode) -> Palette {
+    match mode {
+        ThemeMode::Dark => DARK_PALETTE,
+        ThemeMode::Light => LIGHT_PALETTE,
+    }
+}
+
+thread_local! {
+    static ACTIVE_THEME_MODE: Cell<ThemeMode> = const { Cell::new(ThemeMode::Dark) };
+}
+
+/// Active theme mode for the current UI thread.
+pub fn active_theme_mode() -> ThemeMode {
+    ACTIVE_THEME_MODE.with(Cell::get)
+}
+
+/// Update the active theme mode for the current UI thread.
+pub fn set_active_theme_mode(mode: ThemeMode) {
+    ACTIVE_THEME_MODE.with(|slot| slot.set(mode));
+}
+
+/// Active palette for the current UI thread.
+pub fn active_palette() -> Palette {
+    palette_for(active_theme_mode())
+}
+
+/// Active complete theme for the current UI thread.
+pub fn active_theme() -> Theme {
+    Theme::for_mode(active_theme_mode())
+}
+
+/// Background of the engineering canvas region for `mode`.
+pub fn canvas_background_for(mode: ThemeMode) -> Rgba {
+    ink(palette_for(mode).canvas)
+}
 
 /// Background of the engineering canvas region.
 ///
@@ -473,7 +644,7 @@ pub const LIGHT_THEME: Theme = Theme::light();
 /// can assert the region resolves to the canvas role (gpui-kit snapshots
 /// semantics, not pixels).
 pub fn canvas_background() -> Rgba {
-    ink(LIGHT_THEME.palette.canvas)
+    ink(active_palette().canvas)
 }
 
 #[cfg(test)]
@@ -522,6 +693,40 @@ mod tests {
                 assert_ne!(role, other, "two semantic roles share a colour");
             }
         }
+    }
+
+    #[test]
+    fn dark_theme_exposes_every_semantic_colour() {
+        let theme = Theme::dark();
+        let roles = [
+            theme.palette.surface,
+            theme.palette.panel,
+            theme.palette.canvas,
+            theme.palette.border,
+            theme.palette.text,
+            theme.palette.muted,
+            theme.palette.accent,
+            theme.palette.success,
+            theme.palette.warning,
+            theme.palette.error,
+            theme.palette.selection,
+        ];
+        for (index, role) in roles.iter().enumerate() {
+            assert!(role >> 24 == 0, "token {role:#08x} is not 0xRRGGBB");
+            for other in &roles[index + 1..] {
+                assert_ne!(role, other, "two semantic roles share a colour");
+            }
+        }
+    }
+
+    #[test]
+    fn theme_mode_updates_canvas_background() {
+        let previous = active_theme_mode();
+        set_active_theme_mode(ThemeMode::Dark);
+        assert_eq!(canvas_background(), ink(DARK_PALETTE.canvas));
+        set_active_theme_mode(ThemeMode::Light);
+        assert_eq!(canvas_background(), ink(LIGHT_PALETTE.canvas));
+        set_active_theme_mode(previous);
     }
 
     #[test]
