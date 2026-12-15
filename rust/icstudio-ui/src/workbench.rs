@@ -19012,7 +19012,7 @@ impl Workbench {
         let path = root.join(LVS_DIRECTORY).join(run).join(DRC_REPORT_FILE);
         let raw = std::fs::read_to_string(&path)
             .map_err(|error| format!("cannot read LVS report {}: {error}", path.display()))?;
-        let report = parse_lvs_report_json(&raw)?;
+        let report = LvsReport::from_json(&raw).map_err(|error| error.0)?;
         self.load_lvs_report(&report, run);
         self.workspace.activate(PanelKind::Inspector);
         Ok(())
@@ -19028,7 +19028,7 @@ impl Workbench {
         let path = run_dir.join(DRC_REPORT_FILE);
         let raw = std::fs::read_to_string(&path)
             .map_err(|error| format!("cannot read PEX report {}: {error}", path.display()))?;
-        let result = parse_pex_result_json(&raw)?;
+        let result = icstudio_pex::PexReport::from_json(&raw).map_err(|error| error.0)?;
         let spice_path = run_dir.join("backannotated.spice");
         let spice_text = std::fs::read_to_string(&spice_path).ok();
         self.loaded_pex = Some((run.to_string(), result, spice_text));
@@ -20346,39 +20346,33 @@ impl Workbench {
                 max_x,
                 max_y,
             } => {
-                let margin_x = ((max_x - min_x).abs() * 2).max(200);
-                let margin_y = ((max_y - min_y).abs() * 2).max(200);
-                LayoutRect::new(
-                    min_x.saturating_sub(margin_x),
-                    min_y.saturating_sub(margin_y),
-                    max_x.saturating_add(margin_x),
-                    max_y.saturating_add(margin_y),
-                )
-                .ok()
+                let x0 = min_x.min(max_x);
+                let x1 = min_x.max(max_x).max(x0.saturating_add(1));
+                let y0 = min_y.min(max_y);
+                let y1 = min_y.max(max_y).max(y0.saturating_add(1));
+                LayoutRect::new(x0, y0, x1, y1).ok()
             }
             MarkerGeometry::Point { x, y } => LayoutRect::new(
-                x.saturating_sub(200),
-                y.saturating_sub(200),
-                x.saturating_add(200),
-                y.saturating_add(200),
+                x.saturating_sub(1),
+                y.saturating_sub(1),
+                x.saturating_add(1),
+                y.saturating_add(1),
             )
             .ok(),
         };
-        let (center_x, center_y) = geometry.center();
         if let Some(target_rect) = bounds {
-            let fitted = Viewport::fit(target_rect, size.0, size.1, metrics.canvas_padding);
-            let cx_screen = (center_x * f64::from(fitted.scale)) as f32;
-            let cy_screen = (center_y * f64::from(fitted.scale)) as f32;
-            layout.viewport = Viewport::new(
+            let fitted = Viewport::fit_with_min_span(
+                target_rect,
                 size.0,
                 size.1,
-                fitted.scale,
-                size.0 / 2.0 - cx_screen,
-                size.1 / 2.0 - cy_screen,
+                metrics.canvas_padding,
+                600,
             );
+            layout.viewport = fitted;
             layout.zoom = (fitted.scale / layout.fit.scale.max(f32::EPSILON))
                 .clamp(ds::zoom::MIN, ds::zoom::MAX);
         } else {
+            let (center_x, center_y) = geometry.center();
             layout.viewport.offset_x = size.0 / 2.0 - center_x as f32 * layout.viewport.scale;
             layout.viewport.offset_y = size.1 / 2.0 - center_y as f32 * layout.viewport.scale;
         }
@@ -34366,9 +34360,13 @@ impl Workbench {
         }
     }
 
-    /// Fits the schematic scene into the canvas, centred with padding.
+    /// Fits the schematic scene (including labels and annotations) into the canvas.
     fn fit_schematic(&mut self) {
-        let Some(bounds) = self.schematic.as_ref().map(|canvas| canvas.scene.bounds()) else {
+        let Some(bounds) = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.scene.visual_bounds())
+        else {
             return;
         };
         let (width, height) = self.schematic_canvas_size();
@@ -40824,13 +40822,6 @@ fn fitted_viewport_for_cell_with_size(layout: &Layout, cell: &str, size: (f32, f
         Some(bounds) => Viewport::fit(bounds, w, h, metrics.canvas_padding),
         None => Viewport::identity(w, h),
     }
-}
-
-/// Fits one cell's local subtree (in its own coordinates) into the default
-/// canvas viewport; used in layout viewport unit tests.
-#[cfg(test)]
-fn fitted_viewport_for_cell(layout: &Layout, cell: &str) -> Viewport {
-    fitted_viewport_for_cell_with_size(layout, cell, (metrics.canvas_width, metrics.canvas_height))
 }
 
 fn parse_u16(field: &str, text: &str) -> Result<u16, String> {
@@ -58551,11 +58542,22 @@ fn waveform_cursor_strip(view: &WaveformView) -> impl IntoElement {
             );
     }
     let pair = view.cursors();
+    let summary = view.cursor_summary();
     let label = |id: &'static str, text: String, color: u32| {
         Label::new(text)
             .id(id)
             .text_size(gpui_kit::px(type_.caption))
             .text_color(ink(color))
+    };
+    let summary_text = match summary.signals.first() {
+        Some(first) => format!(
+            "dX {} \u{00b7} 1/dX {} \u{00b7} dY({}) {}",
+            summary.dx_text, summary.inv_dx_text, first.signal, first.dy_text
+        ),
+        None => format!(
+            "dX {} \u{00b7} 1/dX {}",
+            summary.dx_text, summary.inv_dx_text
+        ),
     };
     div()
         .id("waveform-cursor-strip")
@@ -58578,6 +58580,11 @@ fn waveform_cursor_strip(view: &WaveformView) -> impl IntoElement {
         .child(label(
             "waveform-cursor-delta",
             format!("\u{0394} {}", metric(pair.delta())),
+            palette.muted,
+        ))
+        .child(label(
+            "waveform-cursor-summary",
+            summary_text,
             palette.muted,
         ))
         .child(label(
@@ -59011,6 +59018,70 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
                 },
             ),
         );
+
+    if !eye && !phase_mode && !histogram_mode && !smith_mode {
+        let grid = view.grid(width, height, 5);
+        for (index, line) in grid.x_lines.iter().enumerate() {
+            plot = plot.child(
+                div()
+                    .id(format!("waveform-grid-x-{index}"))
+                    .absolute()
+                    .left(gpui_kit::px(line.coord))
+                    .top(gpui_kit::px(PLOT_PADDING))
+                    .w(gpui_kit::px(space.hairline))
+                    .h(gpui_kit::px(height - 2.0 * PLOT_PADDING))
+                    .bg(wash(
+                        palette.border,
+                        if line.major {
+                            ds::alpha::TINT
+                        } else {
+                            ds::alpha::FAINT
+                        },
+                    )),
+            );
+            if line.major && !line.label.is_empty() {
+                plot = plot.child(
+                    Label::new(line.label.clone())
+                        .id(format!("waveform-tick-x-{index}"))
+                        .absolute()
+                        .left(gpui_kit::px(line.coord + space.hairline))
+                        .top(gpui_kit::px(height - PLOT_PADDING + space.hairline))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.muted)),
+                );
+            }
+        }
+        for (index, line) in grid.y_lines.iter().enumerate() {
+            plot = plot.child(
+                div()
+                    .id(format!("waveform-grid-y-{index}"))
+                    .absolute()
+                    .left(gpui_kit::px(PLOT_PADDING))
+                    .top(gpui_kit::px(line.coord))
+                    .w(gpui_kit::px(width - 2.0 * PLOT_PADDING))
+                    .h(gpui_kit::px(space.hairline))
+                    .bg(wash(
+                        palette.border,
+                        if line.major {
+                            ds::alpha::TINT
+                        } else {
+                            ds::alpha::FAINT
+                        },
+                    )),
+            );
+            if line.major && !line.label.is_empty() {
+                plot = plot.child(
+                    Label::new(line.label.clone())
+                        .id(format!("waveform-tick-y-{index}"))
+                        .absolute()
+                        .left(gpui_kit::px(space.xs))
+                        .top(gpui_kit::px((line.coord - space.sm).max(0.0)))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.muted)),
+                );
+            }
+        }
+    }
 
     plot = plot
         .child(
@@ -59864,12 +59935,13 @@ fn device_symbol_diagonal_segment(
     from: ScenePoint,
     to: ScenePoint,
     rect: crate::schematic_scene::Rect,
+    viewport: CanvasViewport,
 ) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
     let palette = ds::active_palette();
-    let from_x = from.x - rect.x;
-    let from_y = from.y - rect.y;
-    let to_x = to.x - rect.x;
-    let to_y = to.y - rect.y;
+    let from_x = viewport.map_len(from.x - rect.x);
+    let from_y = viewport.map_len(from.y - rect.y);
+    let to_x = viewport.map_len(to.x - rect.x);
+    let to_y = viewport.map_len(to.y - rect.y);
     let min_x = from_x.min(to_x);
     let min_y = from_y.min(to_y);
     let width = (to_x - from_x).abs().max(space.hairline);
@@ -59931,14 +60003,15 @@ fn device_symbol_text(
     position: ScenePoint,
     text: String,
     rect: crate::schematic_scene::Rect,
+    viewport: CanvasViewport,
 ) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
     let palette = ds::active_palette();
     div()
         .id(format!("schematic-symbol-{}-{index}", instance.name()))
         .test_support()
         .absolute()
-        .left(gpui_kit::px(position.x - rect.x))
-        .top(gpui_kit::px(position.y - rect.y))
+        .left(gpui_kit::px(viewport.map_len(position.x - rect.x)))
+        .top(gpui_kit::px(viewport.map_len(position.y - rect.y)))
         .child(
             Label::new(text)
                 .id(format!("schematic-symbol-{}-{index}-text", instance.name()))
@@ -59948,45 +60021,42 @@ fn device_symbol_text(
 }
 
 /// One device-symbol primitive inside an instance card, positioned in
-/// card-local coordinates (the card sits at the instance rectangle origin).
+/// scaled card-local coordinates (the card sits at the mapped instance rectangle origin).
 fn device_symbol_shape(
     instance: &SceneInstance,
     index: usize,
     shape: DeviceShape,
     rect: crate::schematic_scene::Rect,
+    viewport: CanvasViewport,
 ) -> impl IntoElement {
     let palette = ds::active_palette();
     let stroke = palette.wire;
     match shape {
         DeviceShape::Line { from, to } => {
-            // A stored diagonal segment (a hardcoded glyph's lines
-            // are axis-aligned by construction) paints as a true
-            // diagonal stroke, not as the vertical div the
-            // axis-aligned branch below would make of it.
             if from.x != to.x && from.y != to.y {
-                return device_symbol_diagonal_segment(instance, index, from, to, rect);
+                return device_symbol_diagonal_segment(instance, index, from, to, rect, viewport);
             }
             let (x, y, width, height) = if from.y == to.y {
                 (
-                    from.x.min(to.x),
-                    from.y,
-                    (to.x - from.x).abs().max(space.hairline),
+                    viewport.map_len(from.x.min(to.x) - rect.x),
+                    viewport.map_len(from.y - rect.y),
+                    viewport.map_len((to.x - from.x).abs()).max(space.hairline),
                     space.hairline,
                 )
             } else {
                 (
-                    from.x,
-                    from.y.min(to.y),
+                    viewport.map_len(from.x - rect.x),
+                    viewport.map_len(from.y.min(to.y) - rect.y),
                     space.hairline,
-                    (to.y - from.y).abs().max(space.hairline),
+                    viewport.map_len((to.y - from.y).abs()).max(space.hairline),
                 )
             };
             div()
                 .id(format!("schematic-symbol-{}-{index}", instance.name()))
                 .test_support()
                 .absolute()
-                .left(gpui_kit::px(x - rect.x))
-                .top(gpui_kit::px(y - rect.y))
+                .left(gpui_kit::px(x))
+                .top(gpui_kit::px(y))
                 .w(gpui_kit::px(width))
                 .h(gpui_kit::px(height))
                 .bg(ink(stroke))
@@ -59999,10 +60069,14 @@ fn device_symbol_shape(
                 .id(format!("schematic-symbol-{}-{index}", instance.name()))
                 .test_support()
                 .absolute()
-                .left(gpui_kit::px(outline.x - rect.x))
-                .top(gpui_kit::px(outline.y - rect.y))
-                .w(gpui_kit::px(outline.width.max(space.hairline)))
-                .h(gpui_kit::px(outline.height.max(space.hairline)))
+                .left(gpui_kit::px(viewport.map_len(outline.x - rect.x)))
+                .top(gpui_kit::px(viewport.map_len(outline.y - rect.y)))
+                .w(gpui_kit::px(
+                    viewport.map_len(outline.width).max(space.hairline),
+                ))
+                .h(gpui_kit::px(
+                    viewport.map_len(outline.height).max(space.hairline),
+                ))
                 .border(gpui_kit::px(space.hairline))
                 .border_color(ink(stroke));
             // Stored-symbol semantics: a filled rect paints its interior;
@@ -60012,19 +60086,22 @@ fn device_symbol_shape(
             }
             element
         }
-        DeviceShape::Circle { center, radius } => div()
-            .id(format!("schematic-symbol-{}-{index}", instance.name()))
-            .test_support()
-            .absolute()
-            .left(gpui_kit::px(center.x - radius - rect.x))
-            .top(gpui_kit::px(center.y - radius - rect.y))
-            .w(gpui_kit::px(radius * 2.0))
-            .h(gpui_kit::px(radius * 2.0))
-            .rounded(gpui_kit::px(radii.full))
-            .border(gpui_kit::px(space.hairline))
-            .border_color(ink(stroke)),
+        DeviceShape::Circle { center, radius } => {
+            let scaled_r = viewport.map_len(radius);
+            div()
+                .id(format!("schematic-symbol-{}-{index}", instance.name()))
+                .test_support()
+                .absolute()
+                .left(gpui_kit::px(viewport.map_len(center.x - rect.x) - scaled_r))
+                .top(gpui_kit::px(viewport.map_len(center.y - rect.y) - scaled_r))
+                .w(gpui_kit::px(scaled_r * 2.0))
+                .h(gpui_kit::px(scaled_r * 2.0))
+                .rounded(gpui_kit::px(radii.full))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(stroke))
+        }
         DeviceShape::Text { position, text } => {
-            device_symbol_text(instance, index, position, text, rect)
+            device_symbol_text(instance, index, position, text, rect, viewport)
         }
     }
 }
@@ -60207,11 +60284,7 @@ fn instance_box(
     let name = instance.name().to_string();
     let rect = instance.rect();
     let (left, top) = viewport.map(rect.x, rect.y);
-    let subtitle = if instance.model().is_empty() {
-        instance.master().to_string()
-    } else {
-        instance.model().to_string()
-    };
+    let subtitle = instance.subtitle_text();
     let group = instance
         .pins()
         .iter()
@@ -60330,20 +60403,55 @@ fn instance_box(
         } else {
             palette.border_strong
         }))
-        .hover(|style| style.bg(ink(palette.hover)))
-        .child(
+        .hover(|style| style.bg(ink(palette.hover)));
+
+    let name_rect = instance.name_label_rect();
+    let (cx_name, cy_name) = viewport.map(
+        name_rect.x + name_rect.width * 0.5,
+        name_rect.y + name_rect.height * 0.5,
+    );
+    let name_box_w = viewport.map_len(name_rect.width).max(name_rect.width);
+    let name_box_h = viewport
+        .map_len(name_rect.height)
+        .max(metrics.row_height_compact);
+    card = card.child(
+        div()
+            .absolute()
+            .left(gpui_kit::px(cx_name - left - name_box_w * 0.5))
+            .top(gpui_kit::px(cy_name - top - name_box_h * 0.5))
+            .w(gpui_kit::px(name_box_w))
+            .h(gpui_kit::px(name_box_h))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Label::new(name.clone())
+                    .id(format!("schematic-instance-{name}-title"))
+                    .font_weight(type_.weight_semibold.into())
+                    .text_size(gpui_kit::px(type_.label)),
+            ),
+    );
+    if let Some(model_rect) = instance.model_label_rect()
+        && !subtitle.is_empty()
+    {
+        let (cx_model, cy_model) = viewport.map(
+            model_rect.x + model_rect.width * 0.5,
+            model_rect.y + model_rect.height * 0.5,
+        );
+        let model_box_w = viewport.map_len(model_rect.width).max(model_rect.width);
+        let model_box_h = viewport
+            .map_len(model_rect.height)
+            .max(metrics.row_height_compact);
+        card = card.child(
             div()
+                .absolute()
+                .left(gpui_kit::px(cx_model - left - model_box_w * 0.5))
+                .top(gpui_kit::px(cy_model - top - model_box_h * 0.5))
+                .w(gpui_kit::px(model_box_w))
+                .h(gpui_kit::px(model_box_h))
                 .flex()
-                .flex_col()
-                .gap(gpui_kit::px(space.hairline))
-                .p(gpui_kit::px(space.xs))
-                .overflow_hidden()
-                .child(
-                    Label::new(name.clone())
-                        .id(format!("schematic-instance-{name}-title"))
-                        .font_weight(type_.weight_semibold.into())
-                        .text_size(gpui_kit::px(type_.label)),
-                )
+                .items_center()
+                .justify_center()
                 .child(
                     Label::new(subtitle)
                         .id(format!("schematic-instance-{name}-model"))
@@ -60351,6 +60459,7 @@ fn instance_box(
                         .text_color(ink(palette.muted)),
                 ),
         );
+    }
 
     for pin in instance.pins() {
         let pin_selected = selected_pins
@@ -60370,7 +60479,7 @@ fn instance_box(
         }
     }
     for (index, shape) in instance.symbol_shapes().into_iter().enumerate() {
-        card = card.child(device_symbol_shape(instance, index, shape, rect));
+        card = card.child(device_symbol_shape(instance, index, shape, rect, viewport));
     }
     if let Some(group) = group {
         card = card.aria_description(format!("highlight group {group}"));
@@ -60507,13 +60616,19 @@ fn pin_annotation(
 ) -> impl IntoElement {
     let palette = ds::active_palette();
     let rect = instance.rect();
-    let (pin_x, pin_y) = viewport.map(pin.position().x, pin.position().y);
     let (box_x, box_y) = viewport.map(rect.x, rect.y);
-    let x = match pin.side() {
-        PinSide::Left | PinSide::Top | PinSide::Bottom => {
-            pin_x - box_x + PIN_RADIUS * 2.0 + space.half
-        }
-        PinSide::Right => pin_x - box_x - metrics.pin_annotation_width,
+    let (x, y) = if let Some(ann_rect) = pin.annotation_rect() {
+        let (ann_x, ann_y) = viewport.map(ann_rect.x, ann_rect.y);
+        (ann_x - box_x, ann_y - box_y)
+    } else {
+        let (pin_x, pin_y) = viewport.map(pin.position().x, pin.position().y);
+        let fallback_x = match pin.side() {
+            PinSide::Left | PinSide::Top | PinSide::Bottom => {
+                pin_x - box_x + PIN_RADIUS * 2.0 + space.half
+            }
+            PinSide::Right => pin_x - box_x - metrics.pin_annotation_width,
+        };
+        (fallback_x, pin_y - box_y - space.sm)
     };
     Label::new(text.to_string())
         .id(format!(
@@ -60523,7 +60638,7 @@ fn pin_annotation(
         ))
         .absolute()
         .left(gpui_kit::px(x))
-        .top(gpui_kit::px(pin_y - box_y - space.sm))
+        .top(gpui_kit::px(y))
         .text_size(gpui_kit::px(type_.caption))
         .text_color(ink(palette.muted))
 }
@@ -64255,145 +64370,6 @@ fn inspector_pex_section(
         ));
     }
     inspector_section("PEX Parasitics", section)
-}
-
-fn json_string_field(obj: &JsonValue, key: &str) -> Result<String, String> {
-    obj.get(key)
-        .and_then(JsonValue::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| format!("missing string field '{key}'"))
-}
-
-fn json_usize_field(obj: &JsonValue, key: &str) -> Result<usize, String> {
-    let val = obj
-        .get(key)
-        .and_then(JsonValue::as_i64)
-        .ok_or_else(|| format!("missing integer field '{key}'"))?;
-    usize::try_from(val).map_err(|_| format!("invalid count '{key}': {val}"))
-}
-
-fn json_string_map(obj: &JsonValue, key: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    if let Some(JsonValue::Object(items)) = obj.get(key) {
-        for (k, v) in items.iter() {
-            if let Some(s) = v.as_str() {
-                map.insert(k.to_string(), s.to_string());
-            }
-        }
-    }
-    map
-}
-
-fn parse_lvs_report_json(raw: &str) -> Result<LvsReport, String> {
-    let root = icstudio_platform::json::parse(raw)
-        .map_err(|error| format!("invalid LVS report JSON: {error}"))?;
-    let layout = json_string_field(&root, "layout")?;
-    let schematic = json_string_field(&root, "schematic")?;
-    let matched = match root.get("matched") {
-        Some(JsonValue::Bool(b)) => *b,
-        _ => return Err("missing boolean field 'matched'".to_string()),
-    };
-    let extracted_devices = json_usize_field(&root, "extractedDevices")?;
-    let expected_devices = json_usize_field(&root, "expectedDevices")?;
-    let matched_devices = json_usize_field(&root, "matchedDevices")?;
-    let net_correspondence = json_string_map(&root, "netCorrespondence");
-    let device_correspondence = json_string_map(&root, "deviceCorrespondence");
-    let mut mismatches = Vec::new();
-    if let Some(entries) = root.get("mismatches").and_then(JsonValue::as_array) {
-        for entry in entries {
-            let kind_str = json_string_field(entry, "kind")?;
-            let kind = match kind_str.as_str() {
-                "missing_device" => icstudio_lvs::MismatchKind::MissingDevice,
-                "extra_device" => icstudio_lvs::MismatchKind::ExtraDevice,
-                "net_mismatch" => icstudio_lvs::MismatchKind::NetMismatch,
-                "parameter_mismatch" => icstudio_lvs::MismatchKind::ParameterMismatch,
-                "label_conflict" => icstudio_lvs::MismatchKind::LabelConflict,
-                other => return Err(format!("unknown LVS mismatch kind '{other}'")),
-            };
-            let detail = json_string_field(entry, "detail")?;
-            let extracted = entry
-                .get("extracted")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string);
-            let expected = entry
-                .get("expected")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string);
-            mismatches.push(icstudio_lvs::Mismatch {
-                kind,
-                detail,
-                extracted,
-                expected,
-            });
-        }
-    }
-    Ok(LvsReport {
-        layout,
-        schematic,
-        matched,
-        extracted_devices,
-        expected_devices,
-        matched_devices,
-        net_correspondence,
-        device_correspondence,
-        mismatches,
-    })
-}
-
-fn parse_pex_result_json(raw: &str) -> Result<icstudio_pex::PexResult, String> {
-    let root = icstudio_platform::json::parse(raw)
-        .map_err(|error| format!("invalid PEX report JSON: {error}"))?;
-    let layout = json_string_field(&root, "layout")?;
-    let mut nets = Vec::new();
-    if let Some(entries) = root.get("perNet").and_then(JsonValue::as_array) {
-        for entry in entries {
-            let net = json_string_field(entry, "net")?;
-            let resistance = entry
-                .get("resistance")
-                .and_then(JsonValue::as_f64)
-                .unwrap_or(0.0);
-            let ground_capacitance = entry
-                .get("groundCapacitance")
-                .and_then(JsonValue::as_f64)
-                .unwrap_or(0.0);
-            let shapes = entry
-                .get("shapes")
-                .and_then(JsonValue::as_i64)
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(0);
-            let mut coupling = BTreeMap::new();
-            if let Some(JsonValue::Object(obj)) = entry.get("coupling") {
-                for (other, val) in obj.iter() {
-                    if let Some(c) = val.as_f64() {
-                        coupling.insert(other.to_string(), c);
-                    }
-                }
-            }
-            nets.push(icstudio_pex::NetParasitic {
-                net,
-                resistance,
-                ground_capacitance,
-                coupling,
-                shapes,
-            });
-        }
-    }
-    let conflicts = root
-        .get("conflicts")
-        .and_then(JsonValue::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(JsonValue::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(icstudio_pex::PexResult {
-        layout,
-        nets,
-        conflicts,
-    })
 }
 
 /// Cursor state, exact-X entry, and the per-signal readout table.
@@ -126266,9 +126242,11 @@ END LIBRARY
         assert!(!instance.uses_stored_symbol());
         assert_eq!(
             instance.symbol_shapes(),
-            crate::schematic_scene::symbol_shapes(
+            crate::schematic_scene::symbol_shapes_for_instance(
                 crate::schematic_scene::SymbolKind::Subcircuit,
                 instance.rect(),
+                instance.model(),
+                instance.pins(),
             )
         );
     }
@@ -126321,20 +126299,13 @@ END LIBRARY
             };
             let expected_left = from.x.min(to.x) - rect.x;
             let expected_top = from.y.min(to.y) - rect.y;
-            let expected_width = (to.x - from.x).abs().max(space.hairline);
-            let expected_height = (to.y - from.y).abs().max(space.hairline);
             roots.push(root);
-            let (window, _content) = open_workbench(cx, workbench);
+            let (window, content) = open_workbench(cx, workbench);
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
                 assert!(window.find("schematic-instance-X1").visible());
-                // The painted element is the segment's bounding box
-                // at the segment's minimum corner (relative to the
-                // shape-0 rect element, which removes the card
-                // border from both origins), never the same-x
-                // hairline-wide vertical div the axis-aligned
-                // branch would have made of this segment.
+                let zoom = content.read(cx).viewport.zoom;
                 let anchor = window.find("schematic-symbol-X1-0").bounds();
                 let segment_id = format!("schematic-symbol-X1-{index}");
                 let element = window.find(segment_id);
@@ -126342,20 +126313,20 @@ END LIBRARY
                 let segment = element.bounds();
                 assert_eq!(
                     segment.origin.x,
-                    anchor.origin.x + px(expected_left - anchor_left)
+                    anchor.origin.x + px((expected_left - anchor_left) * zoom)
                 );
                 assert_eq!(
                     segment.origin.y,
-                    anchor.origin.y + px(expected_top - anchor_top)
+                    anchor.origin.y + px((expected_top - anchor_top) * zoom)
                 );
                 assert_eq!(
                     f32::from(segment.size.width),
-                    expected_width,
+                    ((to.x - from.x).abs() * zoom).max(space.hairline),
                     "{orientation}"
                 );
                 assert_eq!(
                     f32::from(segment.size.height),
-                    expected_height,
+                    ((to.y - from.y).abs() * zoom).max(space.hairline),
                     "{orientation}"
                 );
                 assert_ne!(segment.size.width, px(space.hairline), "{orientation}");
@@ -126396,15 +126367,12 @@ END LIBRARY
         };
         let expected_left = position.x - rect.x;
         let expected_top = position.y - rect.y;
-        let (window, _content) = open_workbench(cx, workbench);
+        let (window, content) = open_workbench(cx, workbench);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
             assert!(window.find("schematic-instance-X1").visible());
-            // The painted element sits at the text's mapped
-            // position relative to the shape-0 rect element (the
-            // diagonal test's anchor accounting) and carries the
-            // stored string as a caption label.
+            let zoom = content.read(cx).viewport.zoom;
             let anchor = window.find("schematic-symbol-X1-0").bounds();
             let element_id = format!("schematic-symbol-X1-{index}");
             let element = window.find(element_id);
@@ -126412,11 +126380,11 @@ END LIBRARY
             let bounds = element.bounds();
             assert_eq!(
                 bounds.origin.x,
-                anchor.origin.x + px(expected_left - anchor_left)
+                anchor.origin.x + px((expected_left - anchor_left) * zoom)
             );
             assert_eq!(
                 bounds.origin.y,
-                anchor.origin.y + px(expected_top - anchor_top)
+                anchor.origin.y + px((expected_top - anchor_top) * zoom)
             );
             let label_id = format!("schematic-symbol-X1-{index}-text");
             assert_eq!(window.find(label_id).value(), Some("hi"));
@@ -138546,8 +138514,16 @@ END LIBRARY
             type_into(window, cx, "add-rect-layer", "10");
             type_into(window, cx, "add-rect-datatype", "2");
             enter_draw_tool(window, cx, "draw-tool-via");
-            let viewport = fitted_viewport_for_cell(&layout, "LEAF");
-            let origin = window.find("layout-canvas").bounds().origin;
+            let canvas_bounds = window.find("layout-canvas").bounds();
+            let viewport = fitted_viewport_for_cell_with_size(
+                &layout,
+                "LEAF",
+                (
+                    f32::from(canvas_bounds.size.width),
+                    f32::from(canvas_bounds.size.height),
+                ),
+            );
+            let origin = canvas_bounds.origin;
             let at = point(
                 origin.x + px(15.0 * viewport.scale + viewport.offset_x),
                 origin.y + px(42.0 * viewport.scale + viewport.offset_y),
@@ -142763,35 +142739,46 @@ END LIBRARY
 
         let lvs_dir = root.path().join(".icstudio/lvs/lvs_run1");
         std::fs::create_dir_all(&lvs_dir).expect("create lvs run dir");
-        std::fs::write(
-            lvs_dir.join("report.json"),
-            r#"{
-  "layout": "chip",
-  "schematic": "inv",
-  "matched": false,
-  "extractedDevices": 2,
-  "expectedDevices": 2,
-  "matchedDevices": 1,
-  "netCorrespondence": {"out": "out"},
-  "deviceCorrespondence": {"M1": "MN"},
-  "mismatches": [{"kind": "net_mismatch", "detail": "net 'out' shorted to 'vdd'", "extracted": "out", "expected": "vdd"}]
-}"#,
-        )
-        .expect("write LVS report");
+        let mut lvs_net_corr = BTreeMap::new();
+        lvs_net_corr.insert("out".to_string(), "out".to_string());
+        let mut lvs_dev_corr = BTreeMap::new();
+        lvs_dev_corr.insert("M1".to_string(), "MN".to_string());
+        let lvs_report = LvsReport {
+            layout: "chip".to_string(),
+            schematic: "inv".to_string(),
+            matched: false,
+            extracted_devices: 2,
+            expected_devices: 2,
+            matched_devices: 1,
+            net_correspondence: lvs_net_corr,
+            device_correspondence: lvs_dev_corr,
+            mismatches: vec![icstudio_lvs::Mismatch {
+                kind: icstudio_lvs::MismatchKind::NetMismatch,
+                detail: "net 'out' shorted to 'vdd'".to_string(),
+                extracted: Some("out".to_string()),
+                expected: Some("vdd".to_string()),
+            }],
+        };
+        std::fs::write(lvs_dir.join("report.json"), lvs_report.to_json())
+            .expect("write LVS report");
 
         let pex_dir = root.path().join(".icstudio/pex/pex_run1");
         std::fs::create_dir_all(&pex_dir).expect("create pex run dir");
-        std::fs::write(
-            pex_dir.join("report.json"),
-            r#"{
-  "layout": "chip",
-  "perNet": [
-    {"net": "out", "resistance": 12.5, "groundCapacitance": 4.2, "shapes": 3, "coupling": {"in": 0.5}}
-  ],
-  "conflicts": []
-}"#,
-        )
-        .expect("write PEX report");
+        let mut coupling = BTreeMap::new();
+        coupling.insert("in".to_string(), 0.5);
+        let pex_report: icstudio_pex::PexReport = icstudio_pex::PexResult {
+            layout: "chip".to_string(),
+            nets: vec![icstudio_pex::NetParasitic {
+                net: "out".to_string(),
+                resistance: 12.5,
+                ground_capacitance: 4.2,
+                coupling,
+                shapes: 3,
+            }],
+            conflicts: Vec::new(),
+        };
+        std::fs::write(pex_dir.join("report.json"), pex_report.to_json())
+            .expect("write PEX report");
         std::fs::write(
             pex_dir.join("backannotated.spice"),
             "* backannotated netlist\nR1 out n1 12.5\n",
