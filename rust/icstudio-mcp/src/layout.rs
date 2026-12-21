@@ -3153,10 +3153,7 @@ impl McpServer {
                         Ok(library) => library,
                         Err(error) => return error_response(id, -32001, &error.to_string()),
                     };
-                    let lef_label = Path::new(".icstudio/technology")
-                        .join(format!("{attached}.lef"))
-                        .display()
-                        .to_string();
+                    let lef_label = format!(".icstudio/technology/{attached}.lef");
                     match def_layout_from_library(&def_text, &library, &path, &lef_label) {
                         Ok(layout) => layout,
                         Err(message) => return error_response(id, -32001, &message),
