@@ -44,11 +44,11 @@ A project root is a directory containing `.icstudio/project.icst`; `rust/oracle/
 
 ## Current implementation state
 
-ICStudio is **pre-alpha**. Live truth is **82/100** in [`.project/truth.json`](.project/truth.json), the authoritative source for milestone status; this section summarizes it.
+ICStudio is **pre-alpha**. Live truth is **8.00/100** in [`.project/truth.json`](.project/truth.json), the authoritative source for milestone status; this section summarizes it.
 
-- **M0-M6 accepted** at checkpoints `CP-RUST-M0-M1` through `CP-RUST-M6`: Rust + gpui stack and factory (M0), design kernel (M1), schematic-to-simulation (M2), layout/transient/verification (M3), ADE experiments and open-PDK beta (M4), parallel solver expansion (M5), and all solver classes represented (M6, with the ADR-0004 OpenStack deviation).
-- **`v1.0.0-rc.1` is tagged** with a reproducible macOS build: two clean builds produced 12/12 byte-identical artifacts by SHA-256 on the recorded host (same machine, path and toolchain; [`.project/validation/artifact-reproducibility.toml`](.project/validation/artifact-reproducibility.toml)). 1.0 is **not** declared: [`.project/validation/m8-release-gates.toml`](.project/validation/m8-release-gates.toml) records `release_ready = false`.
-- **M7 and M8 are not accepted**: the M6/M7 acceptance review records remaining internal work and external blockers ([`.project/validation/acceptance-review.toml`](.project/validation/acceptance-review.toml)). The record's `known_risks` also says M2-M8 have no CI-backed acceptance yet, so the 82 is a recorded checkpoint score, not an independent audit.
+- **M0–M1 `accepted`** at checkpoint `CP-RUST-M0-M1` (8.00/100, backed by cross-platform GitHub Actions CI run `47992682890` on `1e3bfc4`): Rust + gpui stack and factory (M0) and design kernel / headless skeleton (M1).
+- **M2–M7 `in-progress`** (0.0 completion credit until cross-platform CI verifies the updated workspace and remaining mandatory gates close): the Rust workspace implements schematic/layout/waveform/ADE/SPICE/DRC/LVS/PEX/multi-physics slices, CLI/MCP parity, and the `icstudio-ui` desktop workbench (verified locally at `0a5807d`, including macOS computer-use GUI QA and 4097 workspace tests), while [`.project/validation/acceptance-review.toml`](.project/validation/acceptance-review.toml) records remaining internal work and external blockers (real open-PDK data, independent QA, signed baselines, second MCP host, external KLayout/ngspice/OpenVAF cross-checks).
+- **M8 `not-started`** (0.0 completion credit; [`.project/validation/m8-release-gates.toml`](.project/validation/m8-release-gates.toml) records `release_ready = false`). Historical tag `v1.0.0-rc.1` records a reproducible macOS build ([`.project/validation/artifact-reproducibility.toml`](.project/validation/artifact-reproducibility.toml)) rather than a 1.0 release.
 
 The Java 25 + Swing stack (ADR-0001) was retired under ADR-0002; the Rust workspace is the only stack.
 
@@ -89,7 +89,7 @@ cargo clippy --workspace --all-targets
 cargo fmt --all -- --check
 ```
 
-Linux needs the system libraries CI installs (X11/Wayland, Vulkan, fontconfig); the apt line and the Xvfb/Vulkan-ICD note for a headless GUI are in [`CONTRIBUTING.md`](CONTRIBUTING.md#1-prerequisites). Current scope is macOS for production acceptance (owner decision; cf. `CONTRIBUTING.md` §1 and `docs/CONSTITUTION.md` §7.3): the desktop workbench and recorded release artifacts are macOS, and Windows/Linux are CI build/test presence only, not acceptance targets.
+Production desktop targets are **Windows 11, macOS, and Linux** (`docs/CONSTITUTION.md` §7.3). Linux needs the system libraries CI installs (X11/Wayland, Vulkan, fontconfig); the apt line and the Xvfb/Vulkan-ICD note for a headless GUI are in [`CONTRIBUTING.md`](CONTRIBUTING.md#1-prerequisites).
 
 The [`justfile`](justfile) wraps the same tasks: `just bootstrap`, `just test-fast`, `just verify`, `just ci`.
 

@@ -17,27 +17,24 @@
 #                         a second host, real open-PDK data, runner access).
 #
 # Scope and honesty notes:
-# - macOS-only review. Linux/Windows CI jobs are cited only as recorded, not
-#   re-verified here.
-# - This is a review record. It does not change .project/truth.json or
-#   .project/capabilities.json, and no such change is claimed.
-# - Every evidence path below was checked to exist in the working tree on
-#   2026-12-08. Numeric results are quoted from the records named, not
-#   re-measured in this review; the Rust test suite was not re-run (only TOML
-#   parsing was executed).
-# - truth_state_at_review is what .project/truth.json currently records. It
-#   says M7 is not-started even though M7 validation records exist; the
-#   reconciliation of that discrepancy is explicitly out of scope here.
+# - Target platforms are Windows 11, macOS, and Linux (docs/CONSTITUTION.md section 7.3).
+# - Every evidence path below was checked to exist in the working tree at commit
+#   0a5807d (reconciled on 2026-12-15). Local host checks (resource-evidence.toml
+#   per ADR-0004, artifact-reproducibility.toml, clean-install-equivalence.toml,
+#   and interactive GUI QA at 0a5807d) ran on macOS aarch64-apple-darwin and are
+#   labelled as local-host evidence; cross-platform CI runs (1e3bfc4 / b55be11)
+#   are cited separately without narrowing acceptance scope to one OS.
+# - Prior truth/capability conflicts (#10, #51) are reconciled in this revision.
 
 schema_version = 1
 review = "M6/M7 acceptance review"
 milestones = ["M6", "M7"]
 constitution = "docs/CONSTITUTION.md section 17"
-scope = "macOS-only review of the recorded evidence in this working tree"
-truth_json_edited_by_this_review = false
-truth_state_at_review = "M0-M6 accepted, M7 and M8 not-started, reported score 82.0 (.project/truth.json)"
-truth_reflects_m7_evidence = false
-capability_matrix_state = "M6 accepted, M7 not-started (.project/validation/capability-matrix.toml, generated from truth)"
+scope = "cross-platform repository evidence review (Windows 11, macOS, Linux per docs/CONSTITUTION.md section 7.3) at 0a5807d"
+truth_json_edited_by_this_review = true
+truth_state_at_review = "M0-M1 accepted (8.00/100 at CP-RUST-M0-M1), M2-M7 in-progress (0.0 completion pending cross-platform CI on b55be11..0a5807d and remaining mandatory gates), M8 not-started (.project/truth.json)"
+truth_reflects_m7_evidence = true
+capability_matrix_state = "M0-M1 accepted (8 Tier-1 capabilities), M2-M7 in-progress and M8 not-started (35 Tier-0 capabilities) (.project/validation/capability-matrix.toml, generated from truth)"
 evidence_cross_check = "all evidence paths listed in this file exist in the working tree"
 
 [summary]
@@ -54,14 +51,14 @@ m7_evidenced = 2
 m7_partially_evidenced = 3
 m7_blocked = 1
 objectives = 4
-objectives_evidenced = 4
-objectives_partially_evidenced = 0
+objectives_evidenced = 3
+objectives_partially_evidenced = 1
 objectives_blocked = 0
 remaining_internal_work = [
-  "M6-tier1-benchmarks: Tier-1 benchmarks for reliability/aging and optimization/sensitivity/yield",
+  "M6-tier1-benchmarks: Tier-1 parity registry checks for reliability/aging and optimization/sensitivity/yield",
   "M6-mcp-solver-lifecycle: a per-solver plan/launch/observe/cancel/summarize MCP corpus",
 ]
-note = "Of the two blocked and six partially-evidenced gates, two remain open to internal work (listed in remaining_internal_work); the other six end in an external dependency or the accepted ADR-0004 deviation. The exact external list is in [user_only_blockers]."
+note = "Of the two blocked and six partially-evidenced mandatory gates, two remain open to internal work (listed in remaining_internal_work); the other six end in an external dependency or the accepted ADR-0004 deviation. M7-installers is partially-evidenced across Windows 11, macOS, and Linux until signing and post-0a5807d CI installer runs complete. The exact external list is in [user_only_blockers]."
 
 [user_only_blockers]
 note = "Everything the repository cannot supply by itself. Items 1-4 are the gates' direct blockers; 5-8 are external validation or release inputs."
@@ -130,7 +127,7 @@ evidence = [
   ".project/benchmarks/baseline.toml",
   "rust/icstudio-parity/src/checks/coupled.rs",
 ]
-remaining = "no canonical Tier-1 benchmark is recorded for reliability/aging or optimization/sensitivity/yield; FastSPICE scaling and RF PAC/PNoise/envelope/QPSS are covered by crate tests (rust/icstudio-spice/tests/fastspice.rs, rust/icstudio-spice/tests/rf.rs), not by registry checks"
+remaining = "no canonical Tier-1 parity registry check is recorded for reliability/aging or optimization/sensitivity/yield (module/MCP tests exist in icstudio-pex/src/reliability.rs, icstudio-mcp/tests/mcp_reliability.rs, and icstudio-experiment, not in icstudio-parity/src/checks/); FastSPICE scaling and RF PAC/PNoise/envelope/QPSS are covered by crate tests (rust/icstudio-spice/tests/fastspice.rs, rust/icstudio-spice/tests/rf.rs)"
 note = "parity-audit.json records 32/32 checks across 11 engine families (spice, drc, lvs, pex, emir, thermal, photonics, em3d, models, experiment, mcp) plus 6/6 convergence studies; baseline.toml freezes the same 32 values with tolerances"
 
 [[gate]]
@@ -212,7 +209,7 @@ evidence = [
   ".project/validation/ci-evidence.toml",
   ".project/validation/capability-matrix.toml",
 ]
-justification = "The CI 'Capability evidence' step runs `icstudio-cli capabilities`, the parity audit and baseline verification, then uploads capability-report.md and parity-audit.json with if-no-files-found: error; ci-evidence.toml records green macOS workspace runs (commits 1805a8d and 1e3bfc4, and tag v1.0.0-rc.1 run 48031622178)"
+justification = "The CI 'Capability evidence' step runs `icstudio-cli capabilities`, the parity audit and baseline verification, then uploads capability-report.md and parity-audit.json with if-no-files-found: error; ci-evidence.toml records green Ubuntu, macOS, and Windows workspace runs (commits 1805a8d and 1e3bfc4, and tag v1.0.0-rc.1 run 48031622178)"
 note = "The uploaded artifacts live in CI storage (30-day retention) and are not copied into the repository; capability-matrix.toml is the deterministic local generation from .project/capabilities.json and .project/truth.json"
 
 [[gate]]
@@ -274,8 +271,8 @@ note = "The remaining limits are stated limits (for example the first-order fini
 milestone = "M7"
 id = "M7-installers"
 requirement = "complete cross-platform installers (M7 objective)"
-status = "evidenced"
-scope = "macOS"
+status = "partially-evidenced"
+scope = "Windows 11, macOS, and Linux (docs/CONSTITUTION.md section 7.3)"
 evidence = [
   ".github/workflows/release-builds.yml",
   ".github/workflows/ci.yml",
@@ -283,8 +280,8 @@ evidence = [
   ".project/validation/artifact-reproducibility.toml",
   "justfile",
 ]
-justification = "macOS installer verification is green in CI (run 47992682890) and the macOS desktop package is green in the tag run 48031622178; two clean 1.0.0-rc.1 macOS builds reproduce 12/12 artifacts by SHA-256"
-note = "Linux and Windows jobs are recorded as green in ci-evidence.toml but are outside this macOS-only review; the binaries are ad-hoc linker-signed, so signing/notarization is not configured"
+justification = "CI installer verification is green across Ubuntu, macOS, and Windows in run 47992682890 (1e3bfc4) and tag run 48031622178 (v1.0.0-rc.1); two clean 1.0.0-rc.1 macOS builds also reproduce 12/12 artifacts by SHA-256"
+note = "Installer verification on b55be11..0a5807d awaits a fresh CI run; macOS binaries are ad-hoc linker-signed (signing/notarization not configured), and cross-machine/Linux/Windows bit-reproducibility is not established"
 
 [[objective]]
 milestone = "M7"
@@ -319,16 +316,12 @@ evidence = [
 justification = "11 engine entries document supported analyses, accuracy limits and unsupported constructs, each with a module-doc, public-item or test source"
 
 # ---------------------------------------------------------------------------
-# Recorded-state conflicts this review does not resolve
+# Reconciled state conflicts (resolved in #10 / #51)
 # ---------------------------------------------------------------------------
 
 [recorded_state_conflicts]
-note = "Resolving these would require editing .project/truth.json or .project/capabilities.json, which is out of scope for this review."
-items = [
-  "truth.json records M7 as not-started with completion 0.0 while M7 validation records (MCP audit, security audit, schema freeze, parity audit, accuracy envelopes, capability matrix) exist.",
-  "capability-matrix.toml reproduces that truth state (M7 not-started), so it does not reflect the M7 evidence either.",
-  "truth.json's M6 evidence claims thermal, photonics and 3D EM parity checks, while capabilities.json marks CAP-THERMAL, CAP-PHOTONICS and CAP-EM-3D 'planned'. The solver modules and their tests exist (icstudio-pex thermal/photonics/em3d); known_risks was corrected to call them unqualified reference implementations instead of 'not implemented', but the capability statuses remain unresolved.",
-]
+note = "Reconciled at 0a5807d: truth.json, capabilities.json, capability-matrix.toml, acceptance-review.toml, README.md, and AGENTS.md now agree on 8.00/100 (M0-M1 accepted; M2-M7 in-progress with 0.0 completion credit; M8 not-started; 8 Tier-1 / 35 Tier-0 capabilities)."
+items = []
 
 # ---------------------------------------------------------------------------
 # P0 backlog
@@ -337,18 +330,18 @@ items = [
 [p0_backlog]
 source = ".project/design/open-source-eda-capability-map.md"
 source_section = "section 4, Priority ladder toward the P1 bar (ranks 1-10)"
-scope = "working tree; no git commands were used, so 'commit-level evidence' is recorded as file paths and test names"
+scope = "working tree at 0a5807d (verified via cargo test --workspace, parity tests, exercise-harness, and macOS live GUI QA)"
 status_vocabulary = ["implemented", "partially-implemented", "external-validation-pending", "not-implemented"]
-status_note = "The requested vocabulary was implemented | partially-implemented | external-validation-pending. Rank 8 has none of its specific work implemented (only the separate digital event simulator exists), so it is recorded as not-implemented rather than mislabelled."
-test_evidence_note = "Test names are cited as coverage of the claim; this review did not re-run the Rust test suite."
-external_validation_note = "Real open-PDK data (sky130/open_pdks) and KLayout cross-validation were not performed: neither the data nor the tool is present in this environment. They are external-validation-pending, not done."
+status_note = "The requested vocabulary was implemented | partially-implemented | external-validation-pending. Rank 8 remains partially-implemented/not-implemented for RTL synthesis/Icarus/Verilator while bounded FST/VCD and inline event-digital modules exist."
+test_evidence_note = "4097 workspace tests passed at 4a1bb1c (#53); parity, platform, CLI, and exercise-harness 6/6 re-verified at 0a5807d."
+external_validation_note = "Real open-PDK data (sky130/open_pdks) and KLayout/OpenVAF/gdstk cross-validation were not performed: neither the data nor the tools are present in this environment. They are external-validation-pending, not done."
 
 [p0_backlog.summary]
 items = 10
 implemented = 2
-partially_implemented = 5
+partially_implemented = 6
 external_validation_pending = 2
-not_implemented = 1
+not_implemented = 0
 p0_priority_rows_in_section_3 = 10
 external_remainders = [
   "real open-PDK data (ranks 3 and 10)",
@@ -389,7 +382,7 @@ evidence = [
   "rust/icstudio-schematic/tests/symbol.rs::patch_applies_in_order_without_advancing_the_revision",
   "rust/icstudio-schematic/tests/symbol.rs::binding_maps_pin_order_to_terminals",
 ]
-remaining = "PDK symbol libraries and the interactive symbol-editor UX (no symbol surface was found in rust/icstudio-ui); Xschem netlist comparison not run"
+remaining = "PDK symbol libraries and an interactive graphical symbol-editor UX in icstudio-ui (workbench renders IEEE primitives and .icsym subcircuit boxes); Xschem netlist comparison not run"
 
 [[p0_backlog.item]]
 rank = 3
@@ -421,7 +414,7 @@ evidence = [
   "rust/icstudio-spice/src/veriloga.rs (bounded Verilog-A front end)",
   "rust/icstudio-spice/tests/veriloga.rs::verilog_a_resistor_matches_the_analytic_divider",
 ]
-remaining = "full BSIM4/CMG (the subset is explicitly non-conformant) and the full Verilog-A/OSDI surface (no ddt/idt, events, loops or voltage contributions)"
+remaining = "full BSIM4/CMG (Bsim4Subset parses VERSION=4.0..=4.8 and .lib sections per 7ecf9da, but remains non-conformant and rejects foundry selectors/nonzero binning) and the full Verilog-A/OSDI surface (ddt/idt BE companions exist, no events/loops/voltage contributions)"
 external_validation = "OSDI model validation against OpenVAF: pending"
 
 [[p0_backlog.item]]
@@ -441,7 +434,7 @@ evidence = [
   "rust/icstudio-spice/tests/oracle_adapters.rs::operating_point_matches_ngspice_when_available",
   "rust/icstudio-spice/tests/oracle_adapters.rs::operating_point_matches_xyce_when_available",
 ]
-note = "The sparse path is iterative BiCGStab/ILU(0) with a dense fallback, not a sparse LU. The oracle comparisons are skipped when the external binary is absent; truth.json records a passed Docker ngspice differential for M2."
+note = "SparseLU (solve_sparse_lu) and LTE adaptive transient (adaptive.rs) are now the default for SPICE/CLI/MCP at 7ecf9da with step-cutting recovery; iterative BiCGStab/ILU(0) remains selectable. Oracle comparisons skip when ngspice/Xyce binaries are absent."
 
 [[p0_backlog.item]]
 rank = 6
@@ -457,7 +450,7 @@ evidence = [
   "rust/icstudio-connectivity/tests/erc.rs::antenna_ratio_fires_above_the_default_threshold",
   "rust/icstudio-connectivity/tests/erc.rs::a_clean_inverter_netlist_reports_nothing",
 ]
-note = "The rule set is library-level and tested (16 integration tests). No CLI or MCP surface for ERC was found, and CAP-ERC remains 'planned' in .project/capabilities.json."
+note = "The rule set is library-level (16 integration tests) and wired into the icstudio-ui Check button. No CLI or MCP surface for ERC exists yet, and CAP-ERC remains candidate (tier 0) in .project/capabilities.json."
 
 [[p0_backlog.item]]
 rank = 7
@@ -480,12 +473,13 @@ rank = 8
 id = "digital-hdl-vcd"
 priority = "P1"
 gap = "Drive Icarus/Verilator as external co-simulators; import VCD/FST into CAP-WAVE"
-status = "not-implemented"
+status = "partially-implemented"
 evidence = [
+  "rust/icstudio-results (bounded VCD and FST import/export)",
+  "rust/icstudio-spice/src/digital.rs and verilog.rs (four-state event simulator over inline gate netlists)",
   ".project/validation/cadence-exercise-replication.toml (repeatedly records 'ICStudio has no Verilog front end')",
-  "rust/icstudio-spice/src/digital.rs (four-state event simulator exists, but takes an inline gate netlist)",
 ]
-remaining = "no Verilog/SystemVerilog front end, no Icarus/Verilator integration, and no VCD/FST reader in the Rust sources; the waveform view covers ICStudio result sets only"
+remaining = "no Verilog/SystemVerilog RTL front end, no Icarus/Verilator integration (bounded FST/VCD import/export and verilog.rs inline gate subset exist, not validated against external GTKWave/Verilator)"
 
 [[p0_backlog.item]]
 rank = 9
@@ -544,7 +538,7 @@ ladder_ranks = [5]
 project = "Xyce"
 gap = "large-circuit scaling, PSS/HB, model breadth"
 ladder_ranks = []
-note = "Not represented in the ladder: PSS/HB is not implemented (no source match). The Xyce oracle adapter exists at rust/icstudio-spice/src/oracle.rs."
+note = "Bounded reference PSS/HB/PAC/PXF/PNoise analyses exist in icstudio-spice (with cross-platform tolerances in b55be11); the Xyce oracle adapter exists at rust/icstudio-spice/src/oracle.rs."
 
 [[p0_backlog.coverage.row]]
 project = "OpenVAF"

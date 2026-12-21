@@ -8,8 +8,8 @@ This file is the short instruction sheet for coding agents. The full product, so
 
 - **One authoritative stack: Rust + gpui + gpui-kit** (ADR-0002, `.project/decisions/ADR-0002-rust-gpui-pivot.toml`). The Cargo workspace is rooted at `rust/Cargo.toml`; the desktop is `icstudio-ui` (gpui-kit 0.12.0), and `icstudio-cli`/`icstudio-mcp` delegate to the same Rust services.
 - The Java 25 + Swing application of ADR-0001 was **retired and removed** at migration phase R3. There is no `java/`, `pom.xml`, `mvnw`, or Maven wrapper; the Java history remains in git and in the ADR record. The recorded M1 behaviour survives as the conformance corpus at `rust/oracle/`.
-- Live truth is **82/100** (`.project/truth.json`): M0-M6 are `accepted` (M6 under the documented ADR-0004 deviation) and M7-M8 are `not-started`. The same record's `known_risks` says M2-M8 have no CI-backed acceptance yet, and `.project/validation/acceptance-review.toml` still records internal work and external blockers; acceptance does not waive those gates.
-- Start milestone work through a workpack. Do not raise a status in `truth.json` or `capabilities.json` without the evidence the constitution requires.
+- Live truth is **8.00/100** (`.project/truth.json`): **M0–M1 are `accepted`** (`CP-RUST-M0-M1`, CI run `47992682890`), **M2–M7 are `in-progress`** (`0.0` completion credit pending cross-platform CI on the updated branch and closure of remaining mandatory gates in `.project/validation/acceptance-review.toml`), and **M8 is `not-started`**.
+- Start milestone work through a workpack. Do not raise a status in `truth.json` or `capabilities.json` without the evidence the constitution requires, including cross-platform CI across Windows 11, macOS, and Linux (`docs/CONSTITUTION.md` §7.3).
 
 ## Commands
 
@@ -36,13 +36,13 @@ The root `justfile` wraps the same Cargo tasks (`just verify`, `just ci`, `just 
 | `rust/icstudio-project` | Project model, deterministic codec, store, and GDSII record framing |
 | `rust/icstudio-command` | Revision-checked transactions, write-ahead journal, crash recovery |
 | `rust/icstudio-geometry` | Exact integer rectangles and the reference spatial index |
-| `rust/icstudio-connectivity`, `icstudio-experiment` | Contract types only; no rules or solvers yet |
+| `rust/icstudio-connectivity`, `icstudio-experiment` | Net merging / ERC & antenna checks; corners, MC, yield, optimize, sensitivity |
 | `rust/icstudio-pdk`, `icstudio-netlist`, `icstudio-results` | PDK metadata, structural SPICE IR, exact-bit result store |
 | `rust/icstudio-platform` | Strict JSON reader, programme evidence services, SBOM licence policy |
 | `rust/icstudio-worker` | Versioned RPC envelopes and the isolated worker process |
 | `rust/icstudio-cli`, `icstudio-mcp` | Headless CLI and MCP gateway over the same services |
-| `rust/icstudio-schematic`, `icstudio-spice`, `icstudio-waveform` | Schematic IR/netlisting, native SPICE engine, waveform calculator |
-| `rust/icstudio-drc`, `icstudio-lvs`, `icstudio-pex` | Native DRC, LVS, and parasitic extraction over the layout model |
+| `rust/icstudio-schematic`, `icstudio-spice`, `icstudio-waveform`, `icstudio-models` | Schematic IR/netlisting/symbols, native SPICE engine, waveform calculator, Level-1/BSIM4-subset/PCell models |
+| `rust/icstudio-drc`, `icstudio-lvs`, `icstudio-pex`, `icstudio-parity` | Native DRC, LVS, parasitic/multi-physics extraction, parity & audit harness |
 | `rust/icstudio-ui` | gpui + gpui-kit workbench, project/schematic/layout/waveform views |
 | `rust/oracle` | Recorded M1 conformance corpus (differential oracle; do not edit fixtures) |
 | `schemas/` | Language-neutral project, RPC, result, PDK and UI-snapshot contracts |

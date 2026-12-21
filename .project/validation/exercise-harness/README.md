@@ -8,7 +8,7 @@ uncommitted helper binaries and no private scratch paths are involved.
 
 ## How to run
 
-From the repository root (macOS):
+From the repository root:
 
 ```sh
 bash .project/validation/exercise-harness/run.sh
@@ -27,8 +27,8 @@ The script:
 4. Deletes the scratch directory on exit. Set `KEEP_SCRATCH=1` to keep it
    (the script prints its path) for inspection of logs and persisted reports.
 
-Requirements: `cargo`, and POSIX `sh` with `awk`, `sed`, `grep`, `mktemp`
-(all present on macOS). A first build may need the Cargo registry cache.
+Requirements: `cargo`, and POSIX `sh` with `awk`, `sed`, `grep`, `mktemp`.
+A first build may need the Cargo registry cache.
 
 ## Fixtures and what each proves
 
@@ -83,12 +83,12 @@ Geometry: 1 dbu = 1 nm. Layers: 10 metal, 11 via, 12 poly, 13 diffusion,
 
 ## Known limitations
 
-- **Fixture loading is file copying.** No shipped command creates a stored
-  schematic or layout (CLI `project add-*` registers metadata only; MCP
-  `schematic.patch`/`layout.patch` edit existing stores). The harness
-  therefore creates the project with the CLI and copies the durable-format
-  fixture files into its stores; every simulation/check after that uses the
-  shipped CLI/MCP surfaces.
+- **Fixture loading is file copying.** While CLI/MCP `schematic.create` and
+  `layout.create` exist for empty views (and `layout.import` imports GDS), the
+  harness creates the project with `icstudio-cli project create` and copies the
+  committed `.icsch` and `.gds` fixtures into `.icstudio/schematics/` and
+  `.icstudio/layouts/`; every simulation and check after that uses shipped
+  CLI/MCP surfaces.
 - **Demo models and decks only.** Simulations use the built-in
   `sky130_style` structural scaffold (unqualified) with the
   `open_demo_level1` Level-1 cards. DRC/LVS/PEX decks are generic,
@@ -100,16 +100,20 @@ Geometry: 1 dbu = 1 nm. Layers: 10 metal, 11 via, 12 poly, 13 diffusion,
   `waveform=` instance parameter, so pulse variants are distinct committed
   schematics rather than a runtime stimulus override. Constant-input
   schematics are used for OP/DC.
-- **No post-layout simulation.** `pex.run` persists a back-annotated SPICE
-  netlist; the harness only checks that it is written. The shipped
-  `simulate` surface accepts stored schematics, not that netlist.
+- **Post-layout simulation tested separately.** `pex.run` persists a
+  back-annotated SPICE netlist; `run.sh` checks that `backannotated.spice` is
+  written from the source-free `inverter_layout.icsch` fixture, while
+  post-layout simulation via `icstudio-cli simulate --netlist` (#20) is covered
+  in `rust/icstudio-pex/tests/post_layout.rs` and
+  `rust/icstudio-parity/tests/composition_pex_simulate.rs`.
 - **Idealised mirror.** The diode-connected reference forces equal drain
   voltages, so the mirror copy is shown ideally; channel-length-modulation
   error is not exercised.
-- **Simplified stimuli.** No input-slew/load-capacitance sweep, no
-  `.measure` automation, no GUI run — each exercise is one representative
-  circuit and analysis, per the issue scope.
-- **macOS scope.** Only macOS is claimed for this harness.
+- **Simplified stimuli.** No input-slew/load-capacitance sweep or `.measure`
+  automation in this CLI/MCP script; interactive GUI runs for inverter, full
+  adder, DRC, LVS, and PEX are recorded separately in
+  `cadence-exercise-replication.toml`. Target platforms follow
+  `docs/CONSTITUTION.md` §7.3 (Windows 11, macOS, Linux).
 
 ## Files
 

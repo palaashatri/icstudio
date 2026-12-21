@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "programme": "ICStudio 1.0",
-  "accepted_commit": "",
+  "accepted_commit": "1e3bfc4",
   "capabilities": [
     {
       "id": "CAP-INFRA-BOOT",
@@ -12,9 +12,9 @@
       "evidence": [
         "rust/Cargo.toml Cargo workspace (21 crates) builds and tests with the pinned Rust 1.100.1 toolchain",
         ".github/workflows/ci.yml runs cargo fmt --all -- --check, cargo clippy --workspace --all-targets -- -D warnings, and cargo test --workspace --locked on ubuntu-latest, macos-latest, and windows-latest, plus the Linux container image",
-        "Dockerfile.build: reproducible non-root Rust factory image (rust:1.100.1-slim-bookworm) built against the committed rust/Cargo.lock",
+        "Dockerfile.build: reproducible non-root Rust factory image (rust:1.100.1-slim-bookworm) built against rust/Cargo.lock",
         "icstudio-platform LicencePolicy and Cargo.lock SBOM generation enforce the dependency licence allowlist",
-        ".project/truth.json records GitHub Actions run 47992682890 (commit 1e3bfc4) as green on every job; run 47826700814 was cited earlier but failed"
+        "GitHub Actions run 47992682890 (commit 1e3bfc4) green on all targets; b55be11 fixes Linux/Windows test tolerances (#46) and Windows FileLock/commit lock (#47, #50) awaiting post-0a5807d CI"
       ],
       "limitations": [
         "Release packaging, signing, and notarization are not implemented (CAP-RELEASE)"
@@ -43,9 +43,9 @@
       "tier": 1,
       "milestone": "M1",
       "evidence": [
-        "rust/icstudio-command: revision-checked TransactionalProjectService with a write-ahead journal and recovery",
-        "icstudio-command/tests/journal.rs: atomic multi-command batches, stale-revision rejection, injected-crash recovery; concurrency.rs: exactly one winner with no silent overwrite",
-        "rust/icstudio-project LayoutStore: bounded undo/redo history with journaled crash recovery"
+        "rust/icstudio-command: revision-checked TransactionalProjectService with write-ahead journal, crash recovery, and unlocked commit.lock.owner sidecar (b55be11)",
+        "icstudio-command/tests/journal.rs, commit_lock.rs, and concurrency.rs: atomic multi-command batches, stale-revision rejection, child-death lock release",
+        "rust/icstudio-project LayoutStore and icstudio-schematic SchematicStore: bounded undo/redo history with journaled crash recovery and shared FileLock (b55be11)"
       ],
       "limitations": [
         "Project transactions are add-only; undo/redo exists for the layout store, not the project hierarchy",
@@ -98,12 +98,12 @@
     {
       "id": "CAP-MCP-MUTATE",
       "name": "Transactional semantic design patches",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M2",
       "evidence": [
-        "icstudio-mcp schematic.patch and layout.patch: all-or-nothing semantic operations with dry-run preview and revision-checked commit",
-        "icstudio-mcp/tests/mcp_m2.rs, mcp_layout.rs, and mcp_inverter_flow.rs (inspect, dry-run, revision-checked commit, stale-revision rejection)"
+        "icstudio-mcp schematic.patch and layout.patch plus schematic.create/layout.create: all-or-nothing semantic operations with dry-run preview and revision-checked commit",
+        "icstudio-mcp/tests/mcp_m2.rs, mcp_layout.rs, and mcp_inverter_flow.rs pass locally at 0a5807d"
       ],
       "limitations": [
         "Patch surface covers schematic instances, ports, and parameters plus layout rectangle add/remove/move; no general object-model edits"
@@ -112,12 +112,12 @@
     {
       "id": "CAP-MCP-JOBS",
       "name": "Cancellable solver jobs",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M2",
       "evidence": [
-        "icstudio-mcp/src/jobs.rs: durable bounded job registry (queued/running/done/failed/cancelled) with job.status and job.cancel tools and the icstudio://jobs resource",
-        "icstudio-mcp/tests/mcp_m5.rs: job round trip, done jobs are never cancelled, listing bounded to 32"
+        "icstudio-mcp/src/jobs.rs: durable bounded job registry with job.status, job.cancel, and icstudio://jobs resource",
+        "icstudio-mcp/tests/mcp_m5.rs passes locally at 0a5807d; M6 per-solver cancel/lifecycle corpus remains incomplete per acceptance-review.toml"
       ],
       "limitations": [
         "Cancellation updates the durable job state; it does not preempt a solver already running in-process"
@@ -126,12 +126,12 @@
     {
       "id": "CAP-MCP-AGENTFLOW",
       "name": "End-to-end LLM design flow",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M4",
       "evidence": [
-        "icstudio-mcp/src/recipe.rs: guarded inverter_characterize agent recipe with per-step provenance, exposed as the agent.recipe tool and the icstudio.recipe.inverter prompt",
-        "icstudio-mcp/tests/mcp_recipe.rs: guarded sequence, stale-revision abort before the commit writes, prompt listing"
+        "icstudio-mcp/src/recipe.rs: guarded inverter_characterize agent recipe with per-step provenance, exposed as agent.recipe and icstudio.recipe.inverter",
+        "icstudio-mcp/tests/mcp_recipe.rs passes locally at 0a5807d"
       ],
       "limitations": [
         "One guarded recipe; no general LLM-driven qualified design flow"
@@ -154,27 +154,27 @@
     {
       "id": "CAP-SCH-EDIT",
       "name": "Schematic and symbol editing",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M2",
       "evidence": [
-        "rust/icstudio-schematic: Schematic IR, SchematicStore, and SchematicPatch operations",
-        "icstudio-ui workbench schematic canvas with add/remove instance and parameter editing; icstudio-mcp schematic.patch",
-        "icstudio-schematic/tests/schematic.rs, durable.rs, diff.rs, concurrency.rs; icstudio-mcp/tests/mcp_m2.rs"
+        "rust/icstudio-schematic: Schematic IR, SchematicStore with shared FileLock (b55be11), symbol IR/store, and global ground 0 preservation in netlister.rs (7ecf9da)",
+        "icstudio-ui (9801534..0a5807d): IEEE symbol rendering, .icsym subcircuit instances, OP pin annotations, multi-instance drag, and interactive Wire net-merge (#23); CLI/MCP parity",
+        "icstudio-schematic/tests/schematic.rs, durable.rs, diff.rs, concurrency.rs, symbol.rs; icstudio-ui tests pass locally at 0a5807d"
       ],
       "limitations": [
-        "Schematic editing only; no symbol editor"
+        "No interactive graphical Symbol Editor canvas in icstudio-ui; no bus vector expansion (b<0:2>) or inherited netSet expressions"
       ]
     },
     {
       "id": "CAP-CONNECT",
       "name": "Connectivity and ERC foundation",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M2",
       "evidence": [
-        "rust/icstudio-connectivity: Net and Terminal contract types",
-        "icstudio-schematic connectivity: union-find net merging (NetMerge) and are_connected with tests; icstudio-lvs extracts nets from layout"
+        "rust/icstudio-connectivity: Net/Terminal contract types and ERC/antenna rules",
+        "icstudio-schematic connectivity: union-find NetMerge, interactive Wire net merge in GUI (#23), and icstudio-lvs net extraction"
       ],
       "limitations": [
         "Connectivity extraction only; no ERC rules or antenna checks (CAP-ERC)"
@@ -183,16 +183,15 @@
     {
       "id": "CAP-LAY-EDIT",
       "name": "Hierarchical layout editing",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M3",
       "evidence": [
-        "rust/icstudio-project layout model and LayoutStore with revision-checked saves and undo/redo",
-        "icstudio-ui layout editor with selection and revision-checked edits; icstudio-mcp layout.patch",
-        "icstudio-mcp/tests/mcp_layout.rs; icstudio-project layout store crash and undo tests"
+        "rust/icstudio-project LayoutStore with undo/redo; icstudio-ui centered layout canvas, mouse rect draw, multi-drag, PCell insertion, LSW palette, Fit, DRC marker zoom, and Split (4b23f83..0a5807d)",
+        "CLI/MCP layout.create, layout.patch, layout.route, layout.attachTechnology; icstudio-mcp/tests/mcp_layout.rs and macOS GUI verification at 0a5807d"
       ],
       "limitations": [
-        "Rectangle, path, and polygon shapes plus hierarchical instances, with bounded undo history"
+        "No Virtuoso XL connectivity-driven generation, edit-in-place hierarchy, or stretch/chop/merge tools; Linux/Windows live GUI QA pending"
       ]
     },
     {
@@ -212,13 +211,12 @@
     {
       "id": "CAP-IO-GDS",
       "name": "GDSII import and export",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M3",
       "evidence": [
-        "icstudio-project/src/gds.rs: bounded GDSII record framing and HEADER validation",
-        "icstudio-project/src/layout.rs read_gds/write_gds: the decoded layout equals the source after a hierarchical round trip",
-        "icstudio-project/tests/formats_oracle.rs replays the recorded format corpus"
+        "icstudio-project/src/gds.rs and layout.rs: deterministic GDSII framing, read_gds/write_gds, CLI/MCP/GUI export and import",
+        "icstudio-project/tests/formats_oracle.rs passes locally at 0a5807d"
       ],
       "limitations": [
         "GDSII support is bounded to the layout model's shape types; no OASIS (CAP-IO-OASIS)"
@@ -227,66 +225,68 @@
     {
       "id": "CAP-IO-OASIS",
       "name": "OASIS import and export",
-      "status": "planned",
+      "status": "candidate",
       "tier": 0,
       "milestone": "M3",
-      "evidence": [],
+      "evidence": [
+        "icstudio-project/src/oasis.rs: read_oasis/write_oasis round trip over hierarchy, geometry, and transforms; exposed on CLI/MCP/GUI layout import/export",
+        "icstudio-project/src/oasis.rs unit and truncation/fuzz tests pass locally at 0a5807d"
+      ],
       "limitations": [
-        "Not implemented; no OASIS reader or writer exists in the workspace"
+        "Not cross-validated against external KLayout/gdstk; CBLOCK, repetition tables, and some name tables are rejected"
       ]
     },
     {
       "id": "CAP-EXP",
       "name": "Experiment orchestration",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M4",
       "evidence": [
-        "rust/icstudio-experiment: deterministic corner sweeps, seeded Monte Carlo, summary statistics, and optimization helpers",
-        "icstudio-spice/tests/m4_experiment.rs (corner and Monte Carlo experiment); icstudio-parity experiment check"
+        "rust/icstudio-experiment: corners, seeded Monte Carlo, yield (Wilson bound), optimize, sensitivity, and saved setups/run history",
+        "CLI/MCP experiment commands and GUI ADE Explorer tabs (Setup, Corners, MC/Yield, Optimize, History in 4b23f83); icstudio-spice/tests/m4_experiment.rs"
       ],
       "limitations": [
-        "Deterministic single-process reference orchestration; no distributed execution"
+        "CLI/MCP/GUI corners, MC, optimize, sensitivity, and yield run Analysis::Op only without persisting multi-run waveform families"
       ]
     },
     {
       "id": "CAP-WAVE",
       "name": "Waveform and result platform",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M2",
       "evidence": [
-        "rust/icstudio-results: exact IEEE-754 bit-pattern result store with manifests and provenance; oracle test",
-        "rust/icstudio-waveform: validation, derivative, integral, statistics, interpolation, crossings, delay, resampling, and windowing",
-        "icstudio-ui waveform view"
+        "rust/icstudio-results: IEEE-754 exact result store, VCD and bounded FST import/export; rust/icstudio-waveform calculator (stats, crossings, delay, eye, FFT/Smith)",
+        "icstudio-ui dynamic waveform viewer with clean left-gutter Y ticks, horizontal X ticks, and linked A/B cursors (3352ce4, 0a5807d)"
       ],
       "limitations": [
-        "Bounded scalar vectors; no streaming or compression, and plotting is limited to the workbench view"
+        "FST reader is a bounded subset (no real-GTKWave validation; LZ4/string/sparse unsupported); no interactive zoom box or multi-run ADE family overlay"
       ]
     },
     {
       "id": "CAP-SIM-OP",
       "name": "Operating point analysis",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M2",
       "evidence": [
-        "icstudio-spice native MNA/Newton engine (Analysis::Op)",
-        "icstudio-spice/tests/analog.rs and canonical.rs; CLI simulate op and MCP simulate"
+        "icstudio-spice native MNA/Newton engine (Analysis::Op) with SparseLU default (7ecf9da) and hierarchical global ground 0 preservation",
+        "icstudio-spice/tests/analog.rs, canonical.rs, robustness.rs; CLI/MCP/GUI honest FAILED reporting on non-convergence (#48, 0a5807d)"
       ],
       "limitations": [
-        "Dense LU reference solver with Level-1 MOSFET, diode, and the BSIM4-class subset only"
+        "Level-1 MOSFET, diode, and non-conformant BSIM4 subset only; foundry BSIM4/CMG cards refuse unsupported selectors"
       ]
     },
     {
       "id": "CAP-SIM-DC",
       "name": "DC analysis",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M2",
       "evidence": [
-        "icstudio-spice Analysis::Dc source sweep",
-        "icstudio-spice/tests/analog.rs and canonical.rs; CLI simulate dc and MCP simulate"
+        "icstudio-spice Analysis::Dc source sweep with bare instance --source resolution (7ecf9da) and explicit transfer curve output (#14)",
+        "icstudio-spice/tests/analog.rs, canonical.rs, and exercise-harness inverter/current_mirror DC checks pass at 0a5807d"
       ],
       "limitations": [
         "Single-source sweep with the same bounded device set as CAP-SIM-OP"
@@ -295,12 +295,12 @@
     {
       "id": "CAP-SIM-AC",
       "name": "AC analysis",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M2",
       "evidence": [
         "icstudio-spice Analysis::Ac logarithmic small-signal sweep with complex LU",
-        "icstudio-spice/tests/analog.rs (ac_results_store_magnitudes_over_a_logarithmic_sweep) and canonical.rs"
+        "icstudio-spice/tests/analog.rs and canonical.rs pass locally at 0a5807d"
       ],
       "limitations": [
         "Small-signal AC only; no periodic steady-state or harmonic balance"
@@ -309,26 +309,26 @@
     {
       "id": "CAP-SIM-TRAN",
       "name": "Transient analysis",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M3",
       "evidence": [
-        "icstudio-spice transient analysis (backward Euler) with waveform sources and exact result storage",
-        "icstudio-spice/tests/analog.rs and modules.rs"
+        "icstudio-spice Analysis::Tran with LTE-controlled adaptive timestep default, step-cutting Newton recovery, SparseLU default, and pulse/pwl/sine sources (7ecf9da)",
+        "icstudio-spice/tests/adaptive.rs, waveform_source.rs, robustness.rs (clocked NAND DFF & 9-NAND full adder), and exercise-harness 6/6 pass at 0a5807d"
       ],
       "limitations": [
-        "Fixed-step backward Euler; no adaptive time stepping"
+        "Cross-platform CI re-verification pending for b55be11..0a5807d; device models remain demo Level-1 / BSIM4 subset"
       ]
     },
     {
       "id": "CAP-SIM-NOISE",
       "name": "Noise analysis",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M4",
       "evidence": [
         "icstudio-spice/src/noise.rs: resistor and MOSFET thermal plus flicker noise, input-referred and integrated",
-        "icstudio-spice/tests/noise.rs"
+        "icstudio-spice/tests/noise.rs passes locally at 0a5807d"
       ],
       "limitations": [
         "Analytic small-signal noise; no correlated noise or full BSIM4 noise model"
@@ -337,15 +337,15 @@
     {
       "id": "CAP-MODELS",
       "name": "Compact-model framework",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M4",
       "evidence": [
-        "rust/icstudio-models: Level-1 MOSFET, Bsim4Subset, device model packages, and a deterministic PCell cache and package manager",
-        "icstudio-models/tests/qualification.rs and pcell.rs; icstudio-spice/tests/bsim4.rs"
+        "rust/icstudio-models: Level-1 MOSFET, diode completeness, Bsim4Subset with VERSION=4.0..=4.8 and .lib section expansion (7ecf9da), deterministic PCell cache + 4 built-in devices",
+        "icstudio-models/tests/qualification.rs, pcell.rs, pcell_execution.rs; icstudio-spice/tests/bsim4.rs, bsim_deck.rs, bsim_binning.rs"
       ],
       "limitations": [
-        "Bsim4Subset is not BSIM4-conformant (no short-channel roll-off, overlap capacitance, or charge-based transient model)"
+        "Bsim4Subset is non-conformant and rejects real foundry selectors (CAPMOD/MOBMOD/nonzero binning); no real open-PDK data or KLayout GDS comparison"
       ]
     },
     {
@@ -354,16 +354,18 @@
       "status": "planned",
       "tier": 0,
       "milestone": "M4",
-      "evidence": [],
+      "evidence": [
+        "icstudio-spice/src/veriloga.rs: bounded experimental Verilog-A front-end subset (resistor/ddt/idt backward-Euler companions)"
+      ],
       "limitations": [
-        "Not implemented; no Verilog-A compiler or runtime exists (icstudio-spice documents Verilog-A as a later milestone)"
+        "Full Verilog-A/OSDI compiler and runtime (events, loops, voltage contributions, OpenVAF validation) not implemented"
       ]
     },
     {
       "id": "CAP-FASTSPICE",
       "name": "Accelerated circuit simulation",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M5",
       "evidence": [
         "icstudio-spice/src/fastspice.rs: deterministic partitioning, repeated-instance LU reuse, and block Gauss-Seidel",
@@ -376,36 +378,36 @@
     {
       "id": "CAP-RF",
       "name": "RF periodic analyses",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M5",
       "evidence": [
-        "icstudio-spice/src/rf.rs: two-port S-parameters with reciprocity and unitarity metrics and accuracy modes",
-        "icstudio-spice/tests/rf.rs; MCP rf.sparams; icstudio-mcp/tests/mcp_rf.rs"
+        "icstudio-spice/src/rf.rs, pss.rs, hb.rs, pac.rs, pnoise.rs: S-parameters, PSS/PSS-auto, HB, PAC, PXF, PNoise",
+        "icstudio-spice/tests/rf.rs, hb.rs, pnoise.rs (cross-platform tolerances in b55be11); MCP rf.sparams and simulate analyses"
       ],
       "limitations": [
-        "Small-signal two-port S-parameters; no periodic steady-state or harmonic-balance analysis"
+        "Reference periodic analyses only; true incommensurate QPSS and cross-platform CI run on b55be11 pending"
       ]
     },
     {
       "id": "CAP-DIGITAL",
       "name": "Four-state event simulation",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M5",
       "evidence": [
-        "icstudio-spice/src/digital.rs: four-state event simulation with inertial delay and DFFs",
+        "icstudio-spice/src/digital.rs and verilog.rs: four-state event simulation with inertial delay and inline gate netlists",
         "MCP digital.simulate; icstudio-mcp/tests/mcp_digital.rs"
       ],
       "limitations": [
-        "Bounded event simulator for AMS-style co-simulation, not a full digital design flow"
+        "No full Verilog/SystemVerilog RTL front end, synthesis, or DFF reset/init; bounded inline gate format only"
       ]
     },
     {
       "id": "CAP-AMS",
       "name": "Analog/mixed-signal co-simulation",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M5",
       "evidence": [
         "icstudio-spice/src/ams.rs: synchronized analog/digital bridges (AmsBridge, ams_cosim)",
@@ -418,145 +420,169 @@
     {
       "id": "CAP-DRC",
       "name": "Design-rule checking",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M3",
       "evidence": [
-        "rust/icstudio-drc: hierarchical rule-deck engine for min width, spacing, and enclosure with structured violation reports",
-        "icstudio-drc/tests/drc.rs and qualification.rs; MCP drc.run; icstudio-mcp/tests/mcp_drc.rs; icstudio-parity drc checks"
+        "rust/icstudio-drc: orthogonal polygon union/decomposition, exact path/polygon Euclidean spacing, width/enclosure rules, and JSON report round-trip (26c3e40)",
+        "icstudio-drc/tests/drc.rs, exact.rs, paths.rs, spacing_table.rs; GUI marker zoom (#49) and MCP drc.run (6/6 exercise harness)"
       ],
       "limitations": [
-        "Bounded reference deck (width, spacing, enclosure); paths and polygons are checked by bounding rectangle"
+        "Orthogonal geometry only (no 45-degree/arbitrary angles); no SVRF rule-deck compiler or real foundry PDK decks"
       ]
     },
     {
       "id": "CAP-ERC",
       "name": "Electrical and antenna checking",
-      "status": "planned",
+      "status": "candidate",
       "tier": 0,
       "milestone": "M3",
-      "evidence": [],
+      "evidence": [
+        "rust/icstudio-connectivity/src/erc.rs: floating-pin, multi-driver, port-mismatch, and antenna-ratio checks (16 integration tests in erc.rs)",
+        "icstudio-ui workbench Check button invokes connectivity ERC checks"
+      ],
       "limitations": [
-        "Not implemented; no ERC or antenna rules exist in the workspace"
+        "No dedicated CLI or MCP ERC tool yet"
       ]
     },
     {
       "id": "CAP-LVS",
       "name": "Layout versus schematic",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M3",
       "evidence": [
-        "rust/icstudio-lvs: net extraction, device recognition, graph matching, and mutation diagnosis over the layout model",
-        "icstudio-lvs/tests/engine.rs and qualification.rs; MCP lvs.run; icstudio-mcp/tests/mcp_lvs.rs; icstudio-parity lvs checks"
+        "rust/icstudio-lvs: exact orthogonal polygon net/device extraction, SI suffix parsing (#19), graph matching, mutation diagnosis, and JSON report round-trip (26c3e40)",
+        "icstudio-lvs/tests/engine.rs, polygon.rs, qualification.rs; GUI LVS inspector (#55) and MCP lvs.run (6/6 exercise harness)"
       ],
       "limitations": [
-        "Bounded reference extraction over axis-aligned geometry; paths and polygons are reduced to bounding rectangles"
+        "Generic extraction rules over orthogonal geometry; no foundry SVRF decks or KLayout/Netgen cross-check"
       ]
     },
     {
       "id": "CAP-PEX-RC",
       "name": "Rule and analytic RC extraction",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M3",
       "evidence": [
-        "rust/icstudio-pex: rule/analytic RC extraction with coupling, back-annotated netlist output, and report",
-        "icstudio-pex/tests/extraction.rs and annotate.rs; MCP pex.run; icstudio-mcp/tests/mcp_pex.rs; icstudio-parity pex checks"
+        "rust/icstudio-pex: rule/analytic RC extraction with coupling, JSON report round-trip (26c3e40), back-annotated SPICE netlist output, and CLI/MCP --netlist post-layout simulation (#20)",
+        "icstudio-pex/tests/extraction.rs, annotate.rs, post_layout.rs; icstudio-parity composition_pex_simulate; GUI PEX inspector (#55)"
       ],
       "limitations": [
-        "Rule/analytic extraction only; no field-solver extraction (CAP-PEX-FIELD, M6)"
+        "Generic RC rules only; no Quantus/foundry techfiles or GUI av_extracted/config-view post-layout flow"
       ]
     },
     {
       "id": "CAP-PEX-FIELD",
       "name": "Field-solver extraction",
-      "status": "planned",
+      "status": "candidate",
       "tier": 0,
       "milestone": "M6",
-      "evidence": [],
+      "evidence": [
+        "rust/icstudio-pex/src/field_pex.rs: 3D electrostatic field-solver PEX prototype",
+        "MCP pex.field tool; icstudio-parity pex field checks and resource.rs scaling evidence"
+      ],
       "limitations": [
-        "Not implemented"
+        "Unqualified reference solver; no per-solver MCP cancellation corpus or independent QA (M6)"
       ]
     },
     {
       "id": "CAP-EM-PLANAR",
       "name": "Planar electromagnetic solving",
-      "status": "accepted",
-      "tier": 1,
+      "status": "candidate",
+      "tier": 0,
       "milestone": "M5",
       "evidence": [
-        "icstudio-pex/src/mom.rs: planar method-of-moments prototype",
-        "icstudio-pex/tests/em.rs; icstudio-parity coupled::em_extracted_passive check"
+        "icstudio-pex/src/mom.rs: planar method-of-moments prototype and 2.5D electrostatic capacitance extraction",
+        "icstudio-pex/tests/em.rs; icstudio-parity coupled::em_extracted_passive check; MCP em.extract"
       ],
       "limitations": [
-        "2.5D reference solver, not a production planar EM engine"
+        "Reference prototype, not a production planar EM signoff engine"
       ]
     },
     {
       "id": "CAP-EM-3D",
       "name": "Three-dimensional electromagnetic solving",
-      "status": "planned",
+      "status": "candidate",
       "tier": 0,
       "milestone": "M6",
-      "evidence": [],
+      "evidence": [
+        "rust/icstudio-pex/src/em3d.rs: 3D electromagnetic reference solver prototype",
+        "MCP em3d.solve tool; icstudio-parity em3d check"
+      ],
       "limitations": [
-        "Not implemented"
+        "Unqualified reference solver; awaits M6 independent QA, per-solver MCP lifecycle corpus, and OpenStack scaling"
       ]
     },
     {
       "id": "CAP-EMIR",
       "name": "Voltage drop and electromigration",
-      "status": "planned",
+      "status": "candidate",
       "tier": 0,
       "milestone": "M6",
-      "evidence": [],
+      "evidence": [
+        "rust/icstudio-pex/src/emir.rs: IR-drop and electromigration reference solver",
+        "MCP emir.solve tool; icstudio-parity emir checks (2/2)"
+      ],
       "limitations": [
-        "Not implemented"
+        "Unqualified reference solver (first-order stencil, no inter-layer vias per accuracy-envelopes.toml)"
       ]
     },
     {
       "id": "CAP-THERMAL",
       "name": "Steady and transient thermal analysis",
-      "status": "planned",
+      "status": "candidate",
       "tier": 0,
       "milestone": "M6",
-      "evidence": [],
+      "evidence": [
+        "rust/icstudio-pex/src/thermal.rs: steady and transient finite-volume thermal reference solver",
+        "MCP thermal.solve tool; icstudio-parity thermal checks (2/2) including coupled::electrothermal"
+      ],
       "limitations": [
-        "Not implemented"
+        "Unqualified reference solver; awaits M6 independent QA and OpenStack runner verification"
       ]
     },
     {
       "id": "CAP-RELIABILITY",
       "name": "Aging and stress analysis",
-      "status": "planned",
+      "status": "candidate",
       "tier": 0,
       "milestone": "M6",
-      "evidence": [],
+      "evidence": [
+        "rust/icstudio-pex/src/reliability.rs: mission-profile aging/stress reference module",
+        "MCP reliability.solve tool; icstudio-mcp/tests/mcp_reliability.rs"
+      ],
       "limitations": [
-        "Not implemented"
+        "No canonical Tier-1 parity check in icstudio-parity/src/checks/ (M6-tier1-benchmarks partial per acceptance-review.toml)"
       ]
     },
     {
       "id": "CAP-PHOTONICS",
       "name": "Photonic design and simulation",
-      "status": "planned",
+      "status": "candidate",
       "tier": 0,
       "milestone": "M6",
-      "evidence": [],
+      "evidence": [
+        "rust/icstudio-pex/src/photonics.rs: photonic waveguide/compact-model reference solver",
+        "MCP photonics.solve tool; icstudio-parity photonics checks (2/2)"
+      ],
       "limitations": [
-        "Not implemented"
+        "Unqualified reference solver; awaits M6 independent QA and OpenStack runner verification"
       ]
     },
     {
       "id": "CAP-OPTIMIZE",
       "name": "Optimization, variation, and yield",
-      "status": "planned",
+      "status": "candidate",
       "tier": 0,
       "milestone": "M6",
-      "evidence": [],
+      "evidence": [
+        "rust/icstudio-experiment: optimization, sensitivity, and yield modules",
+        "CLI/MCP experiment optimize/sensitivity/yield and GUI ADE Explorer panels (4b23f83)"
+      ],
       "limitations": [
-        "Not implemented"
+        "Bounded OP-only single-node measurement; no canonical Tier-1 parity check in icstudio-parity/src/checks/ (M6-tier1-benchmarks partial)"
       ]
     },
     {
@@ -565,9 +591,11 @@
       "status": "planned",
       "tier": 0,
       "milestone": "M8",
-      "evidence": [],
+      "evidence": [
+        "icstudio-parity/tests/end_to_end.rs demonstrates reproducible demo-scaffold schematic-to-GDS packaging"
+      ],
       "limitations": [
-        "Not implemented"
+        "Real open-PDK data (sky130/open_pdks) and external cross-tool validation (KLayout/Magic/Netgen) are absent (M7-open-pdk-blockers)"
       ]
     },
     {
@@ -575,13 +603,13 @@
       "name": "Signed cross-platform release",
       "status": "planned",
       "tier": 0,
-      "milestone": "M0",
+      "milestone": "M8",
       "evidence": [
-        ".github/workflows/release-builds.yml builds per-platform binaries and desktop installers; .github/workflows/ci.yml verifies installer packaging on every OS"
+        ".github/workflows/release-builds.yml builds per-platform binaries and installers; .github/workflows/ci.yml verifies installer packaging on Ubuntu, macOS, and Windows",
+        "Historical tag v1.0.0-rc.1 verified 12/12 byte-identical macOS artifacts locally (.project/validation/artifact-reproducibility.toml)"
       ],
       "limitations": [
-        "No signed release exists; signing, notarization, and publishing are not configured",
-        "The release workflow has not been exercised by a version tag"
+        "No signed release exists; Developer ID signing/notarization and Windows/Linux release verification remain incomplete (release_ready = false)"
       ]
     }
   ],

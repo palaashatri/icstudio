@@ -11,11 +11,10 @@
 #         bash .project/validation/exercise-harness/run.sh
 # Env:    KEEP_SCRATCH=1   keep the scratch project (prints its path)
 #
-# There is no shipped "create schematic/layout" CLI command, so fixtures enter
-# the project by copying the durable store formats (`.icsch` text and GDSII)
-# into `.icstudio/schematics/` and `.icstudio/layouts/` of a project created
-# with `icstudio-cli project create`. Everything simulated or checked after
-# that point goes through the shipped CLI `simulate` command or MCP tools.
+# Fixtures enter the scratch project by copying the durable `.icsch` and `.gds`
+# files into `.icstudio/schematics/` and `.icstudio/layouts/` of a project
+# created with `icstudio-cli project create`. Everything simulated or checked
+# after that point goes through the shipped CLI `simulate` command or MCP tools.
 
 set -u
 
@@ -421,8 +420,8 @@ exercise_result layout_lvs
 
 # PEX: extraction over the same layout/deck must report the four labelled
 # metal nets with positive total resistance, and persist a back-annotated
-# netlist (post-layout simulation of that netlist is NOT claimed: the shipped
-# simulate surface takes stored schematics, not PEX output).
+# netlist (post-layout `--netlist` simulation of PEX netlists is tested in
+# `icstudio-pex/tests/post_layout.rs`; `inverter_layout.icsch` is source-free).
 ex_fail=0
 if [ "$mcp_rc" -ne 0 ]; then
     note_fail "mcp exited $mcp_rc"
