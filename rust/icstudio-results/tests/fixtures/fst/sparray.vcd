@@ -1,0 +1,12 @@
+$timescale 1ns $end
+$scope module top $end
+$var sparray 8 A sparse $end
+$var wire 1 B flag $end
+$upscope $end
+$enddefinitions $end
+#0
+b00000001 A
+0B
+#10
+b00000010 A
+1B

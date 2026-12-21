@@ -1,0 +1,158 @@
+id = "ADR-0003"
+title = "Dependency licence allowlist for the gpui/wgpu Rust dependency graph"
+status = "accepted"   # accepted by user direction; policy, tests and this record land together
+date = "2026-12-08"
+approved_by = "user"
+request = "Make the license-check gate pass on the real locked graph without relabelling any crate: record the true licences of the gpui/wgpu/window transitive stack and allow exactly the reviewed ones."
+decision_rationale = """
+The locked graph contains five SPDX ids outside the original permissive allowlist. Each was reviewed
+individually rather than waved through:
+  - Unicode-3.0, Zlib, CC0-1.0 and BSL-1.0 are permissive or public-domain grants with no copyleft obligation;
+  - MPL-2.0 is file-level copyleft whose obligations are met because cbindgen, dwrote and option-ext are used unmodified.
+Nothing is relabelled: the licence evidence file keeps each crate's true SPDX term and the policy is widened explicitly.
+"""
+
+[decision]
+policy = "LicencePolicy::ALLOWED_LICENCES in rust/icstudio-platform/src/licence.rs"
+added_ids = ["Unicode-3.0", "Zlib", "CC0-1.0", "BSL-1.0", "MPL-2.0"]
+existing_ids = ["0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "EPL-2.0", "ISC", "MIT"]
+evidence = "rust/icstudio-platform/data/dependency-licences.txt records one true SPDX term per locked crate; it is unchanged by this ADR"
+gate = "cargo run -q --manifest-path rust/Cargo.toml -p icstudio-cli -- license-check exits 0 on the locked graph"
+scope = "Allowlist only: no crate is vendored, patched or relabelled."
+
+[context]
+stack = "gpui/gpui-kit workbench -> wgpu -> Metal/Direct3D/Vulkan -> window, font, text and compression stack"
+transitive = "All five ids arrive through transitive crates of the gpui/wgpu/window stack; no ICStudio-owned crate uses them."
+observed_failure = """
+Before this ADR the gate reported 32 crates with disallowed licences:
+  MPL-2.0      cbindgen, dwrote, option-ext
+  Zlib         foldhash, slotmap, zlib-rs
+  Unicode-3.0  the ICU / litemap / potential_utf / tinystr / writeable / yoke / zerofrom / zerotrie / zerovec group
+  CC0-1.0      notify, tiny-keccak
+  BSL-1.0      xxhash-rust
+"""
+why_not_remove = "These crates are not optional: they are delivered by the gpui-kit/wgpu window and text stack, and cbindgen is a build-time dependency of the workspace. Removing or forking them to dodge a licence id would be a bigger risk than reviewing the licences."
+
+[[licences]]
+id = "Unicode-3.0"
+group = "ICU / Unicode text"
+classification = "permissive"
+rationale = "Unicode-3.0 is the Unicode Consortium's permissive licence: use, copy, modify and distribution are allowed with the copyright and permission notice, and it carries no copyleft or source-disclosure obligation. It is MIT-compatible."
+crates = [
+  "icu_collections@2.4.0",
+  "icu_locale_core@2.4.0",
+  "icu_locale_fallback@2.4.0",
+  "icu_locale_fallback_data@2.4.0",
+  "icu_normalizer@2.4.0",
+  "icu_normalizer_data@2.4.0",
+  "icu_properties@2.4.0",
+  "icu_properties_data@2.4.0",
+  "icu_provider@2.4.0",
+  "icu_segmenter@2.4.0",
+  "icu_segmenter_data@2.4.0",
+  "litemap@0.8.3",
+  "potential_utf@0.1.6",
+  "tinystr@0.8.5",
+  "writeable@0.6.4",
+  "yoke@0.8.4",
+  "yoke-derive@0.8.4",
+  "zerofrom@0.1.8",
+  "zerofrom-derive@0.1.8",
+  "zerotrie@0.2.5",
+  "zerovec@0.11.9",
+  "zerovec-derive@0.11.7",
+]
+
+[[licences]]
+id = "Zlib"
+group = "hash maps and compression"
+classification = "permissive"
+rationale = "The zlib licence is a permissive BSD-style grant covering use, modification and distribution, with the usual no-warranty and notice terms. It carries no copyleft obligation and is MIT-compatible."
+crates = ["foldhash@0.2.0", "slotmap@1.1.1", "zlib-rs@0.6.9"]
+
+[[licences]]
+id = "CC0-1.0"
+group = "notifications and hashing"
+classification = "public-domain dedication"
+rationale = "CC0-1.0 dedicates the work to the public domain (with a permissive fallback licence where a dedication is not effective). It imposes no attribution, copyleft or source-disclosure obligation and is MIT-compatible."
+crates = ["notify@9.0.0", "tiny-keccak@2.0.2"]
+
+[[licences]]
+id = "BSL-1.0"
+group = "hashing"
+classification = "permissive"
+rationale = "The Boost Software License 1.0 is a permissive grant: use, modification and distribution are allowed, with the licence notice required only for source distribution. It has no copyleft obligation and is MIT-compatible."
+crates = ["xxhash-rust@0.8.21"]
+
+[[licences]]
+id = "MPL-2.0"
+group = "build tooling, font interop, directory expansion"
+classification = "file-level copyleft"
+rationale = "MPL-2.0 is file-level ('weak') copyleft: it covers the MPL-covered files, not the larger work that combines them. ICStudio uses these crates unmodified, so no MPL-covered file is changed or copied into ICStudio source. It is accepted only under the obligations recorded below."
+crates = ["cbindgen@0.28.0", "dwrote@0.11.5", "option-ext@0.2.0"]
+
+[mpl_obligations]
+licence = "Mozilla Public License 2.0"
+obligations = """
+1. Source availability: if the covered software is distributed in executable form, the source of the MPL-covered files must be made available (MPL-2.0 section 3.2).
+2. Same licence for modifications: modified MPL-covered files must stay under MPL-2.0 and their source must be disclosed (section 3.1).
+3. Larger work: MPL-covered files may be combined with ICStudio's MIT code as a larger work distributed under other terms, provided the MPL terms are met for the covered files (section 3.3).
+4. Notices: the MPL notices and licence text must not be removed from the covered files (section 3.4).
+"""
+why_met = """
+ICStudio does not modify cbindgen, dwrote or option-ext. They are consumed unmodified from crates.io at the
+versions pinned in Cargo.lock, so the source for the exact covered files is already publicly available upstream
+and the same-licence obligation for modifications is vacuous. No MPL-covered file is copied into ICStudio source.
+If any of these crates is ever patched, forked or vendored with local changes, this ADR's review trigger fires:
+the modified files must be published under MPL-2.0 alongside the distribution.
+"""
+
+[non_goals]
+items = [
+  "Allowing GPL-2.0, GPL-3.0, AGPL-3.0 or SSPL-1.0. They stay outside the allowlist.",
+  "Allowing LGPL (any version) without the documented linkage and redistribution analysis required by constitution section 3.5.",
+  "Relabelling a crate's licence or changing dependency-licences.txt.",
+  "Modifying, forking or vendoring any MPL-covered crate.",
+  "Changing ICStudio's own MIT licensing or the MIT requirement on workspace crates.",
+  "Treating an allowlist entry as a legal opinion for a commercial distribution.",
+]
+
+[consequences]
+positive = "license-check and the SBOM licence gate accept the real locked graph, so the gate stops blocking on licences that have been reviewed."
+negative = "The allowlist is broader: any future crate carrying one of these ids is accepted without a new review. MPL-2.0 in particular attaches obligations to binary distribution."
+mitigation = "The review triggers below require a fresh ADR review when a new licence appears or an MPL-covered file is modified; release packaging must include third-party notices for the MPL crates."
+distribution_note = "Public releases that include the MPL crates must ship the MPL-2.0 text and a source pointer to the exact upstream versions recorded in Cargo.lock."
+
+[review_triggers]
+items = [
+  "Any SPDX id in Cargo.lock that is not in LicencePolicy::ALLOWED_LICENCES.",
+  "Any modification, patch, fork or vendoring of an MPL-covered crate (cbindgen, dwrote, option-ext).",
+  "A version change of an MPL-2.0 crate, or a licence change between versions of any allowed crate.",
+  "A proposal to add GPL, AGPL, SSPL or LGPL code.",
+  "Preparing a public binary release: re-check the MPL source-availability and notice obligations.",
+]
+
+[acceptance]
+requires_user_review = false
+note = "Accepted by user direction as part of the dependency-licence allowlist task; the policy change, tests and this ADR land together."
+
+[implementation]
+files = [
+  ".project/decisions/ADR-0003-dependency-licence-allowlist.toml",
+  "rust/icstudio-platform/src/licence.rs",
+  "rust/icstudio-platform/src/sbom.rs",
+]
+
+[verification]
+date = "2026-12-08"
+platform_tests = "cargo test -p icstudio-platform: 20 unit + 7 integration passed, 0 failed"
+cli_tests = "cargo test -p icstudio-cli: 13 library + 1 cli_oracle passed, 0 failed"
+workspace_tests = "cargo test --workspace: 707 passed, 0 failed across 109 test binaries"
+clippy = "cargo clippy --workspace --all-targets: clean, exit 0"
+fmt = "cargo fmt --all -- --check: clean, exit 0"
+license_check = """
+cargo run -q --manifest-path rust/Cargo.toml -p icstudio-cli -- license-check: exit 0
+licence policy: MIT project code with a permissive dependency allowlist
+locked graph: 869 packages checked against built-in default
+"""
+adr_toml = "parsed with python3 tomllib"

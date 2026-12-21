@@ -1,0 +1,9 @@
+ICSTUDIO_SCHEMATIC	1
+schematic	inverter_pulse	0
+port	in
+port	out
+instance	CL	primitive:capacitor	out,0	1p	
+instance	MN	primitive:mosfet	out,in,0,0	nmos	w=2u;l=0.15u
+instance	MP	primitive:mosfet	out,in,vdd,vdd	pmos	w=2u;l=0.15u
+instance	VDD	primitive:voltage_source	vdd,0	1.8	
+instance	VIN	primitive:voltage_source	in,0	0	waveform=pulse:0,1.8,0,1e-10,1e-10,5e-9,1e-8

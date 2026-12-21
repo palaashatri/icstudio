@@ -1,19 +1,77 @@
 ICStudio PDK metadata format, version 1
+=======================================
 
-Scope: technology identity, database units, layer-purpose to GDS mapping, and relative model references.
-Non-scope: executable PCells, rule decks, compact-model evaluation, foundry qualification, encrypted data, and proprietary PDK compatibility.
-Encoding: UTF-8 text with LF line endings and tab-separated escaped fields.
-Ordering: technology record, layer-purpose records ordered by canonical key, model records ordered by name.
+Scope: technology identity, database units, layer-purpose to GDS mapping, and
+relative model references. Non-scope: executable PCells, rule decks, compact
+model evaluation, foundry qualification, encrypted data, and proprietary PDK
+compatibility.
 
-Grammar:
+Encoding
+--------
+UTF-8 text with LF line endings, one record per line, TAB-separated fields.
+Inside a field, backslash, TAB, LF, and CR are escaped as `\\`, `\t`, `\n`,
+and `\r`. The reader uses line splitting that also tolerates CRLF and a final
+line without LF; the writer emits LF.
+
+Grammar
+-------
 ICSTUDIO_PDK<TAB>1
 technology<TAB>NAME<TAB>DBU_PER_MICRON
 layer<TAB>NAME<TAB>PURPOSE<TAB>GDS_LAYER<TAB>GDS_DATATYPE
 model<TAB>NAME<TAB>KIND<TAB>SAFE_RELATIVE_PATH
 
-Invariants:
-- DBU_PER_MICRON is non-zero.
-- layer-purpose pairs are unique.
-- GDS layer/datatype pairs are unique.
-- model names are unique.
-- model paths are relative and contain no parent traversal.
+The header is the first line and must be exactly `ICSTUDIO_PDK` + TAB + `1`.
+The next record is `technology` with exactly 3 fields. Every later non-empty
+line is `layer` (5 fields) or `model` (4 fields).
+
+Field rules
+-----------
+- NAME / PURPOSE / KIND: 1..=128 bytes, no control characters (spaces and
+  non-ASCII text are allowed).
+- DBU_PER_MICRON: decimal u64 in 1..=0xFFFFFFFF.
+- GDS_LAYER / GDS_DATATYPE: decimal 0..=65535.
+- SAFE_RELATIVE_PATH: non-empty; must not start with `/` or `\`; no path
+  component may be `..`; no control characters.
+
+Ordering
+--------
+Canonical writer order: technology record, then layer records by the
+composite key NAME + U+001F + PURPOSE, then model records by name. The reader
+accepts records in any order.
+
+Invariants
+----------
+- Technology name is valid and DBU_PER_MICRON is non-zero.
+- Layer-purpose pairs are unique, and each GDS layer/datatype pair is
+  assigned at most once.
+- Model names are unique, and model paths are safe relative paths.
+- Map keys must equal their record identity (layer key is
+  `name`+U+001F+`purpose`, model key is `name`).
+
+Documented errors
+-----------------
+- `PDK metadata is empty`
+- `unsupported PDK header '{header}'`
+- `technology record is missing`
+- `invalid technology record`
+- `invalid PDK record at line {1-based line}: '{line}'`
+- `dbu_per_micron must be greater than zero`
+- `invalid dbu_per_micron '{value}': value out of range`
+- `invalid dbu_per_micron '{value}': For input string: "{value}"`
+- `invalid GDS layer '{value}' at line {n}: value out of range`
+- `invalid GDS layer '{value}' at line {n}: For input string: "{value}"`
+  (same two forms for `GDS datatype`)
+- `layer-purpose '{layer}:{purpose}' already exists`
+- `GDS mapping {layer}/{datatype} is already assigned`
+- `model name already exists`
+- `duplicate GDS mapping {layer}/{datatype}`
+- `layer map key '{key}' is inconsistent`
+- `model map key '{key}' is inconsistent`
+- `{kind} must be 1 to 128 printable characters`
+- `model path '{path}' is not a safe relative path`
+- `unsupported field escape '\{char}'`
+- `unterminated field escape`
+
+History: v1, 2026-12-08 - refreshed against rust/icstudio-pdk/src/lib.rs:
+exact numeric ranges, identifier and path rules, ordering key, and error
+messages.

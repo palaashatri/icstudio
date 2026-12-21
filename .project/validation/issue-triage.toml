@@ -1,0 +1,326 @@
+# Triage of GitHub issues #10-#52 on palaashatri/icstudio at commit 0a5807d
+# plus the truth/docs audit reconciliation commit.
+# Statuses: fixed | partial | valid. Replaces the 9.5 MB boilerplate file (#52).
+
+schema_version = 1
+record = "issue-triage"
+repository = "palaashatri/icstudio"
+at_head = "0a5807d"
+scope = "Windows 11, macOS, and Linux (docs/CONSTITUTION.md section 7.3); workspace tests (4097 at 4a1bb1c, parity/platform/run.sh 6/6 at 0a5807d) and macOS GUI QA (#55/#60/#64)"
+
+[summary]
+total = 42
+fixed = 25
+partial = 2
+valid = 15
+
+[[issue]]
+number = 10
+title = "truth.json claims 82/100 with M2-M6 accepted, contradicting README, AGENTS.md, known_risks and acceptance-review"
+status = "fixed"
+evidence = "Reconciled truth.json, capabilities.json, capability-matrix.toml, acceptance-review.toml, README.md, and AGENTS.md to 8.00/100 (M0-M1 accepted at CP-RUST-M0-M1; M2-M7 in-progress at 0.0 pending CI/gates; M8 not-started; 8 Tier-1 / 35 Tier-0). Verified by icstudio-parity --test capabilities (9/9) and icstudio-cli truth/validate."
+code_reference = ".project/truth.json, .project/capabilities.json, .project/validation/capability-matrix.toml, .project/validation/acceptance-review.toml, README.md, AGENTS.md"
+
+[[issue]]
+number = 11
+title = "M0/M1 acceptance cites failed CI run 47826700814"
+status = "fixed"
+evidence = "Closed on GitHub; run 47826700814 replaced by green GitHub Actions run 47992682890 (1e3bfc4, Ubuntu/macOS/Windows/container/installers) in ci-evidence.toml and truth.json."
+code_reference = ".project/validation/ci-evidence.toml, .project/truth.json"
+
+[[issue]]
+number = 12
+title = "Desktop workbench cannot open schematic, layout, DRC report or result set"
+status = "fixed"
+evidence = "CLI --schematic/--layout/--drc-run/--results (1bd2966), Stored Designs Left Dock browser, Document Tabs, and LVS/PEX Inspector (4b23f83..0a5807d). Verified live in icstudio-ui at 0a5807d (#64: verify2_inverter_op.png, verify2_waveform.png, verify2_1024x700.png)."
+code_reference = "rust/icstudio-ui/src/main.rs, rust/icstudio-ui/src/workbench.rs, rust/icstudio-ui/tests/launch.rs"
+
+[[issue]]
+number = 13
+title = "Cadence exercise replication record is unreproducible, not in GUI, and partly stale"
+status = "fixed"
+evidence = "cadence-exercise-replication.toml updated with explicit surface fields (cli/mcp/gui), stale singular-MNA notes updated to 7ecf9da/0a5807d, every replicated entry reproduced via committed fixtures and exercise-harness/run.sh (6/6), and verified GUI runs (#55/#64) recorded."
+code_reference = ".project/validation/cadence-exercise-replication.toml, .project/validation/exercise-harness/run.sh, .project/validation/exercise-harness/fixtures/"
+
+[[issue]]
+number = 14
+title = "simulate --analysis dc reports swept input node as output; no transfer curve"
+status = "fixed"
+evidence = "Closed on GitHub; DcSummary emits sweptNode and transfer curve (--output-node), verified in exercise-harness/run.sh (inverter dc, current_mirror dc)."
+code_reference = "rust/icstudio-spice/src/simulate.rs, rust/icstudio-cli/src/lib.rs, .project/validation/exercise-harness/run.sh"
+
+[[issue]]
+number = 15
+title = "Schematics cannot express time-varying sources (pulse/PWL/sine)"
+status = "fixed"
+evidence = "Closed on GitHub; waveform=pulse:/pwl:/sine: syntax parsed in netlist.rs; verified by waveform_source.rs and run.sh inverter_pulse/nand_pulse."
+code_reference = "rust/icstudio-spice/src/netlist.rs, rust/icstudio-spice/tests/waveform_source.rs"
+
+[[issue]]
+number = 16
+title = "0777cd4 singular-MNA fix incomplete: clocked DFF and NAND full adder fail"
+status = "fixed"
+evidence = "7ecf9da preserved global ground 0 (#44) and added adaptive step cutting (#45). Verified by robustness.rs::nand_full_adder_global_ground_subcircuit_simulates_all_inputs, clocked_nand_subcircuit_dff_captures_and_holds, and #53 CLI runs."
+code_reference = "rust/icstudio-schematic/src/netlister.rs, rust/icstudio-spice/src/adaptive.rs, rust/icstudio-spice/tests/robustness.rs"
+
+[[issue]]
+number = 17
+title = "DRC does not merge same-layer geometry"
+status = "fixed"
+evidence = "Closed on GitHub; 1bd2966/26c3e40 merge same-layer geometry via orthogonal decomposition (icstudio-drc/tests/drc.rs, exact.rs::rect_abutting_polygon_forming_wide_wire_passes_min_width)."
+code_reference = "rust/icstudio-drc/src/engine.rs, rust/icstudio-drc/tests/drc.rs, rust/icstudio-drc/tests/exact.rs"
+
+[[issue]]
+number = 18
+title = "DRC reduces paths/polygons to bounding boxes; non-Euclidean spacing"
+status = "fixed"
+evidence = "26c3e40 added orthogonal polygon decomposition and exact Euclidean corner spacing; verified by icstudio-drc/tests/exact.rs (12 tests, e.g. u_notch_polygon_spacing_uses_exact_geometry_not_bbox, euclidean_corner_spacing_is_exact_for_polygons_and_paths) and paths.rs (10 tests)."
+code_reference = "rust/icstudio-drc/src/engine.rs, rust/icstudio-drc/tests/exact.rs, rust/icstudio-drc/tests/paths.rs"
+
+[[issue]]
+number = 19
+title = "LVS parse_si rejects SPICE unit suffixes; unparseable W/L silently passes"
+status = "fixed"
+evidence = "Closed on GitHub; 1bd2966 fixed SI suffixes/W/L errors, 26c3e40 added polygon extraction (icstudio-lvs/tests/polygon.rs::shape_in_polygon_notch_does_not_connect, bent_path_does_not_connect_through_its_bounding_box)."
+code_reference = "rust/icstudio-lvs/src/extract.rs, rust/icstudio-lvs/tests/engine.rs, rust/icstudio-lvs/tests/polygon.rs"
+
+[[issue]]
+number = 20
+title = "Post-layout simulation impossible: simulate only accepts stored schematics"
+status = "fixed"
+evidence = "Closed on GitHub; simulate --netlist and MCP netlist execution run PEX backannotated.spice directly (icstudio-pex/tests/post_layout.rs, composition_pex_simulate.rs)."
+code_reference = "rust/icstudio-cli/src/lib.rs, rust/icstudio-pex/tests/post_layout.rs, rust/icstudio-parity/tests/composition_pex_simulate.rs"
+
+[[issue]]
+number = 21
+title = "Demo Level-1 MOSFET cards: PMOS stronger than NMOS, no capacitances"
+status = "fixed"
+evidence = "Closed on GitHub; open_demo_level1 sets kp_n > kp_p and intrinsic gate/junction capacitances."
+code_reference = "rust/icstudio-models/src/package.rs"
+
+[[issue]]
+number = 22
+title = "Schematic editor is a fixed 3-col grid of text boxes; CAP-SCH-EDIT accepted"
+status = "partial"
+evidence = "CAP-SCH-EDIT moved to candidate (tier 0) in capabilities.json; 9801534..0a5807d added signal-flow layout, IEEE symbols, .icsym boxes, OP labels, multi-drag, and Wire net merge."
+code_reference = "rust/icstudio-ui/src/schematic_scene.rs, rust/icstudio-ui/src/workbench.rs, .project/capabilities.json"
+remaining = "No freeform orthogonal wire/bus capture, property-form parity, or GUI Symbol Editor canvas."
+
+[[issue]]
+number = 23
+title = "GUI Wire mode does not merge nets: moves pin and disconnects old net"
+status = "fixed"
+evidence = "1bd2966 fixed Wire net merge with short guard; verified live in #55 Screen 2 (inv_merge united MN.d/MP.d/CL.p onto out and guarded 0->out merge)."
+code_reference = "rust/icstudio-ui/src/workbench.rs"
+
+[[issue]]
+number = 24
+title = "Workbench visual/UX QA on Linux: glyphs, toolbar clipping, dock controls, sticky errors"
+status = "partial"
+evidence = "4b23f83..0a5807d fixed 1024x700 Split/toolbar compaction, pinned LEFT/RIGHT dock headers, single-line OP labels, waveform Y gutter, wrapped errors, and accent buttons; verified on macOS (#64: verify2_inverter_op.png, verify2_waveform.png, verify2_1024x700.png)."
+code_reference = "rust/icstudio-ui/src/workbench.rs, rust/icstudio-ui/src/design_system.rs"
+remaining = "Live Linux and Windows GUI visual QA not yet re-executed post-0a5807d."
+
+[[issue]]
+number = 25
+title = "icstudio-ui hangs forever when no display is available"
+status = "fixed"
+evidence = "Closed on GitHub; --headless and no-display exit checks verified in icstudio-ui/tests/launch.rs."
+code_reference = "rust/icstudio-ui/src/main.rs, rust/icstudio-ui/tests/launch.rs"
+
+[[issue]]
+number = 26
+title = "CLI usability gaps: --help omits simulate, DC --source needs mangled name, missing commands"
+status = "fixed"
+evidence = "1bd2966 added simulate/schematic/layout/drc/lvs/pex to --help; 7ecf9da resolved bare instance names in --source (e.g. --source VIN -> V_VIN), verified in run.sh and #53."
+code_reference = "rust/icstudio-cli/src/lib.rs, rust/icstudio-spice/src/simulate.rs"
+
+[[issue]]
+number = 27
+title = "Toolchain not pinned; Linux prerequisites only in CI YAML"
+status = "fixed"
+evidence = "Closed on GitHub; rust/rust-toolchain.toml pins 1.100.1 and CONTRIBUTING.md documents Linux apt packages."
+code_reference = "rust/rust-toolchain.toml, CONTRIBUTING.md"
+
+[[issue]]
+number = 28
+title = "Hostile audit of the Rust/gpui branch (Dec 2026): index of findings"
+status = "valid"
+evidence = "Tracking index for #10-#27: #10-#21, #23, #25-#27 are fixed at 0a5807d + audit commit; #22 and #24 remain partial."
+code_reference = ".project/validation/issue-triage.toml"
+remaining = "Owner closes once remaining partial/valid child issues are reviewed."
+
+[[issue]]
+number = 29
+title = "Virtuoso gap: Library Manager and lib/cell/view model"
+status = "valid"
+evidence = "CLI/MCP CRUD/link/tech-attach, GUI Stored Designs browser (#12/#64), and b55be11 commit.lock.owner sidecar exist; scored 20% (1.60/8)."
+code_reference = "rust/icstudio-project/src/store.rs, rust/icstudio-cli/src/lib.rs, rust/icstudio-ui/src/workbench.rs"
+remaining = "OpenAccess database, DM check-in/out locks, and full GUI CRUD/category dialogs."
+
+[[issue]]
+number = 30
+title = "Virtuoso gap: Schematic Editor"
+status = "valid"
+evidence = "Signal-flow placement, IEEE symbols, OP labels, Wire merge, multi-drag, CDL/Spectre I/O, and global ground 0 (7ecf9da) exist; scored 25% (3.00/12)."
+code_reference = "rust/icstudio-schematic/src/netlister.rs, rust/icstudio-ui/src/schematic_scene.rs"
+remaining = "Freeform orthogonal wire/bus capture, b<0:2> buses, netSet, and GUI Check & Save ERC loop."
+
+[[issue]]
+number = 31
+title = "Virtuoso gap: symbols, symbol generation and CDF"
+status = "valid"
+evidence = "SymbolIR/SymbolStore with shared FileLock (b55be11), symbol.generate, and GUI .icsym/IEEE rendering exist; scored 12% (0.60/5)."
+code_reference = "rust/icstudio-schematic/src/symbol/store.rs, rust/icstudio-ui/src/schematic_scene.rs"
+remaining = "GUI Symbol Editor canvas, pPar()/iPar()/NLPLabel expressions, CDF callbacks, and PDK symbols."
+
+[[issue]]
+number = 32
+title = "Virtuoso gap: ADE environment"
+status = "valid"
+evidence = "CLI/MCP/GUI ADE Explorer tabs (4b23f83), saved setups, history, and red FAILED diagnostics (#48) exist; scored 20% (2.00/10)."
+code_reference = "rust/icstudio-experiment/src/lib.rs, rust/icstudio-ui/src/workbench.rs"
+remaining = "Multi-analysis tests (corners/MC/optimize/yield run OP only), waveform family persistence, output expressions, and ADE Assembler."
+
+[[issue]]
+number = 33
+title = "Virtuoso gap: simulator vs Spectre"
+status = "valid"
+evidence = "SparseLU + LTE adaptive transient + step cutting + .lib sections + BSIM4 VERSION=4.0..=4.8 (7ecf9da), RF PSS/HB/PAC/PXF/PNoise (b55be11), FastSPICE/AMS exist; scored 30% (4.50/15)."
+code_reference = "rust/icstudio-spice/src/simulate.rs, rust/icstudio-spice/src/netlist.rs, rust/icstudio-spice/src/adaptive.rs"
+remaining = "Conformant BSIM4/BSIM-CMG evaluation (Sky130 cards reject selectors/binning), full Verilog-A/OSDI, and large-circuit scaling."
+
+[[issue]]
+number = 34
+title = "Virtuoso gap: waveform viewer and calculator (ViVA-class)"
+status = "valid"
+evidence = "Dynamic plot, left-gutter Y ticks, horizontal X ticks, A/B cursors (3352ce4, 0a5807d), calculator, and CSV/SVG/PNG/VCD/bounded-FST exist; scored 30% (1.80/6)."
+code_reference = "rust/icstudio-ui/src/waveform_view.rs, rust/icstudio-waveform/src/lib.rs, rust/icstudio-results/src/lib.rs"
+remaining = "Box zoom/pan, ADE family overlays, Bode dual-pane, and real GTKWave/LZ4/string/sparse FST support."
+
+[[issue]]
+number = 35
+title = "Virtuoso gap: Layout Editor (L/XL)"
+status = "valid"
+evidence = "Centered layout canvas, Fit padding, DRC zoom, Split view, rect draw, multi-drag, LSW, 4 PCells, A* router, GDS/OASIS/DEF exist (#49, 0a5807d); scored 20% (3.00/15)."
+code_reference = "rust/icstudio-ui/src/layout_scene.rs, rust/icstudio-ui/src/workbench.rs, rust/icstudio-project/src/layout.rs"
+remaining = "Virtuoso XL connectivity-driven generation, stretch/chop/merge/yank/align, vertex edit, ruler, and edit-in-place."
+
+[[issue]]
+number = 36
+title = "Virtuoso gap: technology files, display resources, real open PDKs and PCells"
+status = "valid"
+evidence = "Scaffold packs, TechnologyStore (.icstudio/technology/*.lef), LSW palette, and 4 built-in PCells exist; scored 15% (1.05/7)."
+code_reference = "rust/icstudio-pdk/src/pack.rs, rust/icstudio-models/src/device_pcell.rs, rust/icstudio-project/src/tech_store.rs"
+remaining = "Real open-PDK data (sky130/open_pdks), foundry PCell execution, and Virtuoso techfile.tf/display.drf/OA tech DB."
+
+[[issue]]
+number = 37
+title = "Virtuoso gap: physical verification (Pegasus/PVS/Calibre-class DRC and LVS)"
+status = "valid"
+evidence = "26c3e40 added orthogonal polygon DRC, Euclidean corner spacing, polygon LVS extraction, and JSON report round-trip; scored 22% (2.20/10)."
+code_reference = "rust/icstudio-drc/src/engine.rs, rust/icstudio-lvs/src/extract.rs, rust/icstudio-lvs/src/report.rs"
+remaining = "SVRF/TVF rule compiler, arbitrary angles, density/antenna/ERC signoff rules, and real foundry decks."
+
+[[issue]]
+number = 38
+title = "Virtuoso gap: parasitic extraction and post-layout loop"
+status = "valid"
+evidence = "Rule RC PEX, 2.5D/3D field prototypes, JSON round-trip (26c3e40), CLI/MCP --netlist sim (#20), and GUI PEX inspector (#55) exist; scored 20% (1.00/5)."
+code_reference = "rust/icstudio-pex/src/extract.rs, rust/icstudio-pex/src/report.rs, rust/icstudio-pex/tests/post_layout.rs"
+remaining = "Quantus techfiles, 3D conformal/inductance signoff, av_extracted + config-view hierarchy switching, and GUI post-layout flow."
+
+[[issue]]
+number = 39
+title = "Virtuoso gap: interoperability (GDS/OASIS, CDL, SPICE/Spectre, Verilog, LEF/DEF, OA)"
+status = "valid"
+evidence = "GDSII, bounded OASIS, CDL/Spectre I/O, LEF/DEF I/O, .lib/.include (7ecf9da), and VCD/bounded FST exist; scored 25% (1.00/4)."
+code_reference = "rust/icstudio-project/src/oasis.rs, rust/icstudio-project/src/lefdef.rs, rust/icstudio-spice/src/netlist.rs"
+remaining = "OpenAccess (OA), Verilog/SystemVerilog/Liberty/SPEF interchange, and KLayout/gdstk/ngspice external CI cross-checks."
+
+[[issue]]
+number = 40
+title = "Virtuoso gap: mixed-signal and HDL (Verilog-A/AMS, Verilog views, co-simulation)"
+status = "valid"
+evidence = "Inline four-state event digital (digital.rs), AmsBridge (ams.rs), and bounded Verilog-A ddt/idt subset (veriloga.rs) exist; folded into Simulator/ADE."
+code_reference = "rust/icstudio-spice/src/digital.rs, rust/icstudio-spice/src/ams.rs, rust/icstudio-spice/src/veriloga.rs"
+remaining = "Verilog/SystemVerilog/VHDL-AMS parsers, Icarus/Verilator co-sim, SDF/VCD RTL testbenches, and OSDI/OpenVAF Verilog-A."
+
+[[issue]]
+number = 41
+title = "Virtuoso gap: CIW / SKILL-equivalent scripting and session log"
+status = "valid"
+evidence = "82-tool MCP stdio gateway (44/44 mcp-audit.toml), full CLI, and bottom GUI command console exist; scored 25% (0.75/3)."
+code_reference = "rust/icstudio-mcp/src/tools.rs, rust/icstudio-cli/src/lib.rs, rust/icstudio-ui/src/workbench.rs"
+remaining = "SKILL/SKILL++ or Python REPL bound to live UI/design objects, custom menus, and bindkey scripting."
+
+[[issue]]
+number = 42
+title = "Scorecard vs Cadence Virtuoso: weighted rubric and gap index"
+status = "valid"
+evidence = "Re-scored at 0a5807d strictly against #42 rubric anchors in virtuoso-scorecard.toml: 22.50/100 (up from 4.02 at 0777cd4)."
+code_reference = ".project/validation/virtuoso-scorecard.toml"
+remaining = "Moves toward 50+ only as real open PDKs, conformant BSIM4, full schematic/layout entry, and signoff decks ship."
+
+[[issue]]
+number = 44
+title = "Netlister scopes node 0 per subcircuit: ground inside cells floats"
+status = "fixed"
+evidence = "7ecf9da preserved SPICE 0 and global ! nets (gnd! -> 0) in netlister.rs. Verified by schematic.rs::two_level_hierarchy_preserves_global_ground_and_global_nets_without_prefixing and robustness.rs FA/DFF tests."
+code_reference = "rust/icstudio-schematic/src/netlister.rs, rust/icstudio-schematic/tests/schematic.rs"
+
+[[issue]]
+number = 45
+title = "Default fixed-step transient returns wrong logic states; finer steps abort"
+status = "fixed"
+evidence = "7ecf9da made LTE adaptive stepping and SparseLU the default with step-cutting recovery and time/node SimErrors. Verified by robustness.rs::clocked_nand_subcircuit_dff_captures_and_holds and #53."
+code_reference = "rust/icstudio-spice/src/simulate.rs, rust/icstudio-spice/src/adaptive.rs, rust/icstudio-spice/src/lib.rs"
+
+[[issue]]
+number = 46
+title = "CI red on Linux and Windows: spice tests assert macOS f64 bit patterns"
+status = "fixed"
+evidence = "b55be11 replaced cross-platform .to_bits() constants in hb.rs (single_tone_fixtures_bit_identical_after_commensurate_generalization) and pnoise.rs (kf0_regression_switching_detector_density_bit_identical, ir_legacy_referral_none_bit_identical_and_fields_none) with tolerances + same-process determinism checks. Pending post-merge CI."
+code_reference = "rust/icstudio-spice/tests/hb.rs, rust/icstudio-spice/tests/pnoise.rs"
+
+[[issue]]
+number = 47
+title = "Windows: 7 icstudio-command project-lock tests fail (os error 33)"
+status = "fixed"
+evidence = "b55be11 added unlocked commit.lock.owner sidecar and ProjectCommitLock::owner_path keeping commit.lock as mandatory OS lock; verified by commit_lock.rs and child_holder_death_releases_lock_immediately. Pending Windows CI."
+code_reference = "rust/icstudio-command/src/lib.rs, rust/icstudio-command/tests/commit_lock.rs"
+
+[[issue]]
+number = 48
+title = "GUI reports solver: dense done for singular MNA simulation"
+status = "fixed"
+evidence = "4b23f83 and 3352ce4 surface red solver: ... FAILED status, wrapped error banner, and zero fake OP labels; verified live on bad_singular (#55 Screen 4)."
+code_reference = "rust/icstudio-ui/src/workbench.rs"
+
+[[issue]]
+number = 49
+title = "Layout view draws white pane over schematic, ~10 px tall, Fit broken"
+status = "fixed"
+evidence = "4b23f83, 4a1bb1c, and 0a5807d fixed tab switching, centered full-height layout, Fit padding, W1 marker zoom-to-400%, and 1024x700 Split; verified live in #55/#64 (verify2_1024x700.png)."
+code_reference = "rust/icstudio-ui/src/workbench.rs, rust/icstudio-ui/src/layout_scene.rs"
+
+[[issue]]
+number = 50
+title = "Symbol store keeps duplicate FileLock without Windows delete-pending retry"
+status = "fixed"
+evidence = "b55be11 extracted shared file_lock.rs retrying AlreadyExists and PermissionDenied across schematic store and symbol store, with concurrent_symbol_saves_have_exactly_one_winner."
+code_reference = "rust/icstudio-schematic/src/file_lock.rs, rust/icstudio-schematic/src/symbol/store.rs"
+
+[[issue]]
+number = 51
+title = "README narrows production acceptance to single OS (macOS) contradicting CONSTITUTION 7.3"
+status = "fixed"
+evidence = "Reverted README.md to Windows 11, macOS, and Linux matching docs/CONSTITUTION.md section 7.3; removed single-OS scope qualifiers from all .project/validation/*.toml files and exercise-harness/README.md."
+code_reference = "README.md, .project/validation/acceptance-review.toml, .project/validation/virtuoso-scorecard.toml, .project/validation/issue-triage.toml"
+
+[[issue]]
+number = 52
+title = "Scorecard self-scores 58.46/100 by +1 ledger; triage evidence is boilerplate"
+status = "fixed"
+evidence = "Replaced 2.1 MB scorecard and 9.5 MB triage files with compact (< 20 KB) TOML records: rubric-anchored 22.50/100 scorecard at 0a5807d and non-boilerplate triage for #10-#52."
+code_reference = ".project/validation/virtuoso-scorecard.toml, .project/validation/issue-triage.toml"

@@ -1,0 +1,23 @@
+[package]
+name = "icstudio-spice"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "ICStudio native circuit simulator: MNA, Newton iteration, operating point, DC, AC, and transient analyses"
+publish = false
+
+[dependencies]
+icstudio-models = { path = "../icstudio-models" }
+icstudio-netlist = { path = "../icstudio-netlist" }
+icstudio-pdk = { path = "../icstudio-pdk" }
+icstudio-platform = { path = "../icstudio-platform" }
+icstudio-project = { path = "../icstudio-project" }
+icstudio-results = { path = "../icstudio-results" }
+icstudio-schematic = { path = "../icstudio-schematic" }
+
+[dev-dependencies]
+icstudio-experiment = { path = "../icstudio-experiment" }
+
+[lints.rust]
+unsafe_code = "forbid"

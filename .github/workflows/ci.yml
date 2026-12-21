@@ -17,9 +17,12 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  java-reactor:
-    name: Java reactor (${{ matrix.os }})
+  rust-workspace:
+    name: Rust workspace (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -36,47 +39,61 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Temurin JDK 25
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-        with:
-          distribution: temurin
-          java-version: '25.0.4+7.0.LTS'
-          cache: maven
-
-      - name: Install Skia runtime libraries (Linux)
+      - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libegl1 libgl1
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers pkg-config libfontconfig1-dev libxkbcommon-x11-dev
 
-      - name: Verify reactor, conformance oracle, and CycloneDX SBOM (Unix)
-        if: runner.os != 'Windows'
-        run: ./mvnw -B -ntp verify
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          # Must match `channel` in rust/rust-toolchain.toml (1.100.1).
+          # dtolnay/rust-toolchain has no toolchain-file input for that
+          # path, so this value is kept in sync with the pin file by hand.
+          toolchain: 1.100.1
+          components: rustfmt, clippy
 
-      - name: Verify reactor, conformance oracle, and CycloneDX SBOM (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: .\mvnw.cmd -B -ntp verify
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          # The installers job reuses this cache for its debug build.
+          shared-key: rust-workspace
 
-      - name: Enforce dependency licence policy (Unix)
-        if: runner.os != 'Windows'
-        run: ./mvnw -B -ntp -pl java/icstudio-conformance -am test -Dtest=SbomLicencePolicyTest -Dsurefire.failIfNoSpecifiedTests=false
+      - name: Check formatting
+        working-directory: rust
+        run: cargo fmt --all -- --check
 
-      - name: Enforce dependency licence policy (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: .\mvnw.cmd -B -ntp -pl java/icstudio-conformance -am test '-Dtest=SbomLicencePolicyTest' '-Dsurefire.failIfNoSpecifiedTests=false'
+      - name: Lint
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Upload CycloneDX SBOM
+      - name: Test
+        working-directory: rust
+        run: cargo test --workspace --locked
+
+      # M7 evidence gates: the capability report and the parity audit are
+      # generated from this run (not hand-written), and the recorded benchmark
+      # baseline must still match the harness within tolerance.
+      - name: Capability evidence
+        run: |
+          cargo run -q --manifest-path rust/Cargo.toml -p icstudio-cli -- capabilities --output artifacts/capability-report.md
+          cargo run -q --manifest-path rust/Cargo.toml -p icstudio-parity -- --audit artifacts/parity-audit.json
+          cargo run -q --manifest-path rust/Cargo.toml -p icstudio-parity -- --verify-baseline .project/benchmarks/baseline.toml
+
+      - name: Upload capability evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: icstudio-sbom-${{ matrix.os }}
-          path: target/icstudio.cdx.json
+          name: icstudio-evidence-${{ matrix.os }}
+          path: |
+            artifacts/capability-report.md
+            artifacts/parity-audit.json
           if-no-files-found: error
           retention-days: 30
 
-  reproducible-factory:
-    name: Reproducible Linux image
+  linux-container:
+    name: Linux container image
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -91,3 +108,308 @@ jobs:
 
       - name: Verify image truth command
         run: docker run --rm icstudio-implementation:ci truth
+
+  # Verifies the desktop installer packaging on every OS on every CI run, not
+  # only on release tags (release-builds.yml `desktop-package`). The packaging
+  # shell below mirrors that job and is kept in sync by hand; the difference is
+  # that CI stages debug binaries built here, verifies SHA256SUMS and the
+  # archive contents, and uploads the installer as an artifact.
+  installers:
+    name: Installer verification (${{ matrix.os }})
+    needs: rust-workspace
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+
+    env:
+      # Development version used in installer names; the tag workflow uses the
+      # release tag instead.
+      ICSTUDIO_VERSION: "0.0.0-ci"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers pkg-config libfontconfig1-dev libxkbcommon-x11-dev
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          # Must match `channel` in rust/rust-toolchain.toml (1.100.1).
+          # dtolnay/rust-toolchain has no toolchain-file input for that
+          # path, so this value is kept in sync with the pin file by hand.
+          toolchain: 1.100.1
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          # Same key as rust-workspace: this job runs after it (needs), so the
+          # debug build below is mostly a cache hit.
+          shared-key: rust-workspace
+
+      - name: Build workspace binaries
+        working-directory: rust
+        run: cargo build --workspace --locked
+
+      # SHA256SUMS: sha256sum-compatible "<sha256>  <file>" lines.
+      # manifest.tsv: a header plus "name<TAB>target<TAB>sha256" rows.
+      - name: Stage binaries, checksums and manifest (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          binaries=(icstudio-cli icstudio-mcp icstudio-worker icstudio-ui)
+          for binary in "${binaries[@]}"; do
+            cp "rust/target/debug/$binary" dist/
+          done
+          target=$(rustc -vV | sed -n 's/^host: //p')
+          : > dist/SHA256SUMS
+          printf 'name\ttarget\tsha256\n' > dist/manifest.tsv
+          for binary in "${binaries[@]}"; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              digest=$(sha256sum "dist/$binary" | awk '{ print $1 }')
+            else
+              digest=$(shasum -a 256 "dist/$binary" | awk '{ print $1 }')
+            fi
+            printf '%s  %s\n' "$digest" "$binary" >> dist/SHA256SUMS
+            printf '%s\t%s\t%s\n' "$binary" "$target" "$digest" >> dist/manifest.tsv
+          done
+          cat dist/SHA256SUMS dist/manifest.tsv
+
+      - name: Stage binaries, checksums and manifest (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $binaries = 'icstudio-cli', 'icstudio-mcp', 'icstudio-worker', 'icstudio-ui'
+          foreach ($binary in $binaries) {
+            Copy-Item "rust/target/debug/$binary.exe" dist/
+          }
+          $target = (rustc -vV | Select-String '^host:').Line -replace '^host: ', ''
+          $sums = @()
+          $manifest = @()
+          foreach ($binary in $binaries) {
+            $digest = (Get-FileHash -Algorithm SHA256 -Path "dist/$binary.exe").Hash.ToLowerInvariant()
+            $sums += "$digest  $binary.exe"
+            $manifest += "$binary.exe`t$target`t$digest"
+          }
+          [System.IO.File]::WriteAllText("$PWD/dist/SHA256SUMS", ($sums -join "`n") + "`n")
+          [System.IO.File]::WriteAllText("$PWD/dist/manifest.tsv", "name`ttarget`tsha256`n" + ($manifest -join "`n") + "`n")
+          Get-Content dist/SHA256SUMS, dist/manifest.tsv
+
+      - name: Bundle the macOS installer (.app)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${ICSTUDIO_VERSION//\//-}"
+          bundle_version="${version#v}"
+          target=$(awk -F'\t' 'NR == 2 { print $2; exit }' dist/manifest.tsv)
+          staging="dist/icstudio-${version}-${target}"
+          app="$staging/ICStudio.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp dist/icstudio-cli dist/icstudio-mcp \
+             dist/icstudio-worker dist/icstudio-ui \
+             "$app/Contents/MacOS/"
+          cp README.md LICENSE "$app/Contents/Resources/"
+          cp assets/brand/icon.icns "$app/Contents/Resources/icon.icns"
+          cp dist/SHA256SUMS dist/manifest.tsv "$staging/"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDisplayName</key><string>ICStudio</string>
+            <key>CFBundleExecutable</key><string>icstudio-ui</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>CFBundleIdentifier</key><string>org.icstudio.ICStudio</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>ICStudio</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${bundle_version}</string>
+            <key>CFBundleVersion</key><string>${bundle_version}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          tar -czf "${staging}.tar.gz" -C dist "$(basename "$staging")"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$(basename "${staging}.tar.gz")" > SHA256SUMS
+          else
+            shasum -a 256 "$(basename "${staging}.tar.gz")" > SHA256SUMS
+          fi
+
+      - name: Bundle the Linux installer (tar.gz, .desktop, install.sh)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${ICSTUDIO_VERSION//\//-}"
+          target=$(awk -F'\t' 'NR == 2 { print $2; exit }' dist/manifest.tsv)
+          staging="dist/icstudio-${version}-${target}"
+          mkdir -p "$staging"
+          cp dist/icstudio-cli dist/icstudio-mcp dist/icstudio-worker dist/icstudio-ui \
+             dist/SHA256SUMS dist/manifest.tsv "$staging/"
+          cp README.md LICENSE assets/brand/icon-256.png "$staging/"
+          cat > "$staging/icstudio.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=ICStudio
+          Comment=Local-first custom IC design and signoff environment
+          Exec=icstudio-ui
+          Icon=icstudio
+          Terminal=false
+          Categories=Development;Electronics;
+          DESKTOP
+          cat > "$staging/install.sh" <<'INSTALL'
+          #!/bin/sh
+          # Install ICStudio for the current user into ${PREFIX:-$HOME/.local}.
+          set -eu
+          here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          prefix="${PREFIX:-$HOME/.local}"
+          install -d "$prefix/bin" "$prefix/share/applications" \
+                     "$prefix/share/icons/hicolor/256x256/apps"
+          for binary in icstudio-cli icstudio-mcp icstudio-worker icstudio-ui; do
+            install -m 0755 "$here/$binary" "$prefix/bin/$binary"
+          done
+          install -m 0644 "$here/icstudio.desktop" "$prefix/share/applications/icstudio.desktop"
+          install -m 0644 "$here/icon-256.png" "$prefix/share/icons/hicolor/256x256/apps/icstudio.png"
+          echo "installed ICStudio into $prefix"
+          INSTALL
+          chmod +x "$staging/install.sh"
+          tar -czf "${staging}.tar.gz" -C dist "$(basename "$staging")"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$(basename "${staging}.tar.gz")" > SHA256SUMS
+          else
+            shasum -a 256 "$(basename "${staging}.tar.gz")" > SHA256SUMS
+          fi
+
+      - name: Bundle the Windows installer (zip + icstudio.cmd)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:ICSTUDIO_VERSION -replace '/', '-'
+          $target = (Get-Content dist/manifest.tsv | Select-Object -Skip 1 -First 1).Split("`t")[1]
+          $staging = "dist/icstudio-$version-$target"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          foreach ($binary in 'icstudio-cli', 'icstudio-mcp', 'icstudio-worker', 'icstudio-ui') {
+            Copy-Item "dist/$binary.exe" $staging
+          }
+          Copy-Item dist/SHA256SUMS, dist/manifest.tsv $staging
+          Copy-Item README.md, LICENSE, assets/brand/icon.ico $staging
+          $launcher = @(
+            '@echo off',
+            'rem ICStudio launcher: arguments run the CLI, no arguments start the workbench.',
+            'if "%~1"=="" (',
+            '  start "" "%~dp0icstudio-ui.exe"',
+            ') else (',
+            '  "%~dp0icstudio-cli.exe" %*',
+            ')'
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText("$PWD/$staging/icstudio.cmd", $launcher + "`r`n", [System.Text.Encoding]::ASCII)
+          $archive = "$staging.zip"
+          Compress-Archive -Path $staging -DestinationPath $archive
+          $digest = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD/dist/SHA256SUMS", "$digest  $(Split-Path $archive -Leaf)`n")
+
+      - name: Verify macOS installer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          shasum -a 256 --check SHA256SUMS
+          version="${ICSTUDIO_VERSION//\//-}"
+          target=$(awk -F'\t' 'NR == 2 { print $2; exit }' manifest.tsv)
+          archive="icstudio-${version}-${target}.tar.gz"
+          test -f "$archive"
+          tmp=$(mktemp -d)
+          tar -xzf "$archive" -C "$tmp"
+          app="$tmp/icstudio-${version}-${target}/ICStudio.app"
+          test -f "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          for binary in icstudio-cli icstudio-mcp icstudio-worker icstudio-ui; do
+            test -x "$app/Contents/MacOS/$binary"
+          done
+          echo "verified $archive: ICStudio.app with Info.plist and 4 binaries"
+
+      - name: Verify Linux installer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check SHA256SUMS
+          version="${ICSTUDIO_VERSION//\//-}"
+          target=$(awk -F'\t' 'NR == 2 { print $2; exit }' manifest.tsv)
+          archive="icstudio-${version}-${target}.tar.gz"
+          test -f "$archive"
+          tmp=$(mktemp -d)
+          tar -xzf "$archive" -C "$tmp"
+          staging="$tmp/icstudio-${version}-${target}"
+          for binary in icstudio-cli icstudio-mcp icstudio-worker icstudio-ui; do
+            test -x "$staging/$binary"
+          done
+          test -x "$staging/install.sh"
+          grep -q '^Exec=icstudio-ui$' "$staging/icstudio.desktop"
+          PREFIX="$tmp/prefix" "$staging/install.sh"
+          test -x "$tmp/prefix/bin/icstudio-cli"
+          test -f "$tmp/prefix/share/applications/icstudio.desktop"
+          echo "verified $archive: 4 binaries, icstudio.desktop, executable install.sh"
+
+      - name: Verify Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Get-ChildItem dist -Filter 'icstudio-*.zip' | Select-Object -First 1
+          if (-not $archive) { throw 'installer zip not found' }
+          $expected = (Get-Content dist/SHA256SUMS | Select-Object -First 1).Trim()
+          $digest = (Get-FileHash -Algorithm SHA256 -Path $archive.FullName).Hash.ToLowerInvariant()
+          $actual = "$digest  $($archive.Name)"
+          if ($actual -ne $expected) { throw "SHA256SUMS mismatch: expected '$expected', got '$actual'" }
+          $extracted = 'dist/extracted'
+          Expand-Archive -Path $archive.FullName -DestinationPath $extracted -Force
+          $launcher = Get-ChildItem $extracted -Recurse -Filter 'icstudio.cmd' | Select-Object -First 1
+          if (-not $launcher) { throw 'icstudio.cmd missing from zip' }
+          $staging = $launcher.Directory
+          $missing = @()
+          foreach ($file in 'icstudio.cmd', 'icstudio-cli.exe', 'icstudio-mcp.exe', 'icstudio-worker.exe', 'icstudio-ui.exe') {
+            if (-not (Test-Path (Join-Path $staging.FullName $file))) { $missing += $file }
+          }
+          if ($missing.Count -gt 0) { throw "zip is missing: $($missing -join ', ')" }
+          $cmd = Get-Content $launcher.FullName -Raw
+          if ($cmd -notmatch 'icstudio-ui\.exe' -or $cmd -notmatch 'icstudio-cli\.exe') {
+            throw 'icstudio.cmd does not reference the UI and CLI executables'
+          }
+          Write-Host "verified $($archive.Name): icstudio.cmd and 4 executables"
+
+      - name: Upload installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: icstudio-installer-${{ matrix.os }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

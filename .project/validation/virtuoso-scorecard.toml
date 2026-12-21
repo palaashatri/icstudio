@@ -1,0 +1,249 @@
+# ICStudio scorecard vs Cadence Virtuoso custom-IC flow (issue #42 / #52).
+# Rubric anchors:
+#   0   = absent
+#   25  = usable subset
+#   50  = most everyday tasks, with major gaps
+#   75  = professional parity minus edges
+#   100 = parity
+#
+# Assessment combines exercised CLI, 82-tool MCP stdio gateway, 4097 workspace
+# tests (#53), 6/6 exercise-harness runs, and interactive macOS GUI QA at 0a5807d
+# (#55/#60/#64). Constitutional desktop targets are Windows 11, macOS, and Linux
+# (docs/CONSTITUTION.md section 7.3); Linux/Windows live GUI QA and post-0a5807d
+# CI remain pending.
+
+schema_version = 1
+record = "virtuoso-scorecard"
+repository = "palaashatri/icstudio"
+baseline_commit = "0777cd4"
+baseline_total_points = 4.02
+at_head = "0a5807d"
+scope = "Windows 11, macOS, and Linux targets (docs/CONSTITUTION.md section 7.3); GUI exercised on macOS at 0a5807d; CLI, MCP, and cargo test --workspace exercised"
+total_weight = 100
+total_points = 22.50
+method = "Anchor-based scoring against #42 (0 absent, 25 usable subset, 50 most everyday tasks with major gaps, 75 professional parity minus edges, 100 parity). Replaces the prior 2.1 MB +1-ledger scorecard (58.46/100) flagged in #52."
+
+[anchors]
+absent = 0
+usable_subset = 25
+most_everyday_tasks_major_gaps = 50
+professional_parity_minus_edges = 75
+parity = 100
+
+[mixed_signal_note]
+issue = "#40"
+detail = "Folded into Simulator and ADE weights. Verilog/SystemVerilog/VHDL-AMS RTL co-simulation and standard Verilog-A/OSDI remain absent; only an inline four-state gate event simulator (digital.rs), AmsBridge, and a small experimental Verilog-A subset (veriloga.rs) exist."
+
+[honest_absence]
+summary = "Core commercial Virtuoso capabilities remain absent at 0a5807d; score reflects a usable clean-room pre-alpha subset on demo models and generic decks."
+missing_commercial_features = [
+  "OpenAccess (OA) database and multi-user DM check-in/out",
+  "SKILL / SKILL++ interpreter and interactive CIW scripting REPL",
+  "Real open-PDK data (sky130/open_pdks layers, devices, calibrated models, rule decks)",
+  "Foundry PCell execution and Virtuoso XL connectivity-driven schematic-to-layout generation",
+  "Full BSIM4 / BSIM-CMG conformance (real Sky130 BSIM4 cards still refuse unsupported selectors/binning)",
+  "Full Verilog-A / OSDI compiler and Verilog / SystemVerilog / AMS Designer co-simulation",
+  "SVRF / Calibre / Pegasus rule-deck compilation and Quantus av_extracted / config-view ADE loops",
+  "Interactive graphical Symbol Editor canvas in icstudio-ui",
+  "Signed / notarized cross-platform releases (release_ready = false)",
+]
+
+[[area]]
+id = "library-manager"
+name = "Library Manager (lib/cell/view, OA)"
+weight = 8
+percent = 20
+points = 1.60
+gap_issue = "#29"
+shipped = [
+  "Revision-checked project/library/cell/view CRUD, copy/rename/delete, view linking, and LEF technology attachment on CLI and MCP",
+  "icstudio-ui Left Dock Stored Designs browser with SCH/LAY/SYM/RES/DRC/LVS/PEX badges and collapsed disclosures (#12, #64)",
+  "Unlocked commit.lock.owner sidecar and shared FileLock fixes for Windows/macOS/Linux (b55be11, #47/#50)",
+]
+missing = [
+  "OpenAccess (OA) database and library DM check-in/out",
+  "Full interactive copy/rename/delete/category forms in the GUI Library Manager",
+]
+
+[[area]]
+id = "schematic-editor"
+name = "Schematic Editor"
+weight = 12
+percent = 25
+points = 3.00
+gap_issue = "#30 (#22, #23)"
+shipped = [
+  "Topological signal-flow placement, IEEE MOSFET/R/C/V/I symbols, and .icsym subcircuit block rendering (9801534, 4a1bb1c)",
+  "Single-line horizontal OP pin annotations (0a5807d), multi-instance drag, and interactive Wire net-merge with short guard (#23)",
+  "Hierarchical netlister preserving global ground 0/gnd!/vdd! (7ecf9da), plus CDL/Spectre import/export",
+]
+missing = [
+  "Freeform orthogonal wire router with rubber-banding, solder dots, copy/array/stretch",
+  "Bus vector expansion (b<0:2>), inherited connections (netSet), and full GUI property/CDF editing",
+  "Interactive graphical Check & Save integration with ERC markers",
+]
+
+[[area]]
+id = "symbols-and-cdf"
+name = "Symbols and CDF"
+weight = 5
+percent = 12
+points = 0.60
+gap_issue = "#31"
+shipped = [
+  "SymbolIR/SymbolStore with shared FileLock (b55be11), CLI/MCP symbol.generate and pdk.importSymbols",
+  "icstudio-ui renders IEEE primitive shapes and .icsym hierarchical boxes",
+]
+missing = [
+  "Graphical Symbol Editor canvas in icstudio-ui",
+  "pPar()/iPar()/NLPLabel expressions, CDF parameter forms and callbacks, and foundry symbol libraries",
+]
+
+[[area]]
+id = "simulator"
+name = "Simulator (Spectre/APS)"
+weight = 15
+percent = 30
+points = 4.50
+gap_issue = "#33 (#15, #16, #21, #40)"
+shipped = [
+  "Native MNA/Newton SPICE: OP, DC transfer curve, AC, LTE adaptive transient + step cutting (7ecf9da), noise, PSS/HB/PAC/PXF/PNoise",
+  "SparseLU default solver (7ecf9da), pulse/pwl/sine sources (#15), global ground 0 fixing 9-NAND FA & clocked DFF (#16/#44/#45)",
+  "BSIM4 VERSION=4.0..=4.8 validation and .lib <file> <section> (tt/ff/ss/fs/sf) in 7ecf9da; cross-platform tolerances in b55be11 (#46)",
+  "Reference FastSPICE, inline gate digital, AMS bridge, and experimental bounded Verilog-A subset",
+]
+missing = [
+  "Conformant BSIM4/BSIM-CMG evaluation (real Sky130 cards still reject unsupported selectors/nonzero binning)",
+  "Full Verilog-A/OSDI compiler and Verilog/SystemVerilog/AMS co-simulation",
+  "Large-circuit Spectre/APS performance and convergence validation on production PDKs",
+]
+
+[[area]]
+id = "ade"
+name = "ADE (L/Explorer/Assembler)"
+weight = 10
+percent = 20
+points = 2.00
+gap_issue = "#32 (#14, #40)"
+shipped = [
+  "CLI/MCP/GUI ADE Explorer tabs (Setup, Corners, MC/Yield, Optimize, History in 4b23f83) without label clutter (#24)",
+  "Saved setups, run history, temperature/supply arguments, and honest red FAILED reporting on singular MNA (#48, 0a5807d)",
+  "Shared SimulationRequest run manifest across CLI, MCP, SDK, and GUI",
+]
+missing = [
+  "Multi-analysis ADE tests (corners/MC/optimize/sensitivity/yield run Analysis::Op only, not tran/ac/dc expressions)",
+  "ADE runs do not persist waveform families or feed calculator/output expression tables",
+  "ADE Assembler multi-testbench/maestro state and PDK corner-section wiring",
+]
+
+[[area]]
+id = "waveform-viewer"
+name = "Waveform viewer and calculator (ViVA)"
+weight = 6
+percent = 30
+points = 1.80
+gap_issue = "#34"
+shipped = [
+  "Dynamic-width waveform plot with clean left-gutter Y ticks, horizontal X ticks, and linked A/B cursors (3352ce4, 0a5807d)",
+  "Strips/log/eye/histogram/Smith modes, icstudio-waveform calculator (stats, crossings, delay), CSV/SVG/PNG/VCD/bounded-FST I/O",
+]
+missing = [
+  "Interactive rubber-band zoom/pan, multi-run ADE family overlay, and dual-pane Bode magnitude+phase",
+  "Live calculator expression builder linked to schematic probes; real GTKWave validation and LZ4/string/sparse FST support",
+]
+
+[[area]]
+id = "layout-editor"
+name = "Layout Editor (L/XL)"
+weight = 15
+percent = 20
+points = 3.00
+gap_issue = "#35"
+shipped = [
+  "Full-viewport centered layout canvas, document tabs, side-by-side Split with schematic, and Fit padding (4b23f83..0a5807d, #49)",
+  "Mouse rect draw, multi-instance drag, LSW layer palette, flight lines, built-in device PCell insert, DRC zoom-to-marker (#49)",
+  "Bounded undo/redo + journal recovery, basic A* router, GDS/OASIS/DEF I/O",
+]
+missing = [
+  "Virtuoso XL connectivity-driven auto-generation and synchronous schematic-layout cross-editing",
+  "Interactive stretch, chop, merge, yank, align, ruler, path/polygon vertex editing, and edit-in-place hierarchy",
+]
+
+[[area]]
+id = "technology-pdk-pcells"
+name = "Technology, PDK, PCells"
+weight = 7
+percent = 15
+points = 1.05
+gap_issue = "#36"
+shipped = [
+  "icstudio-pdk pack format with sky130_style/gf180_style structural scaffolds and TechnologyStore (.icstudio/technology/<name>.lef)",
+  "Display resource LSW palette and deterministic PcellKey cache with 4 built-in devices (nmos, pmos, resistor, capacitor)",
+]
+missing = [
+  "Real open-PDK packages (sky130/open_pdks layers, calibrated models, foundry rule decks)",
+  "Foundry PCell execution (SKILL/Python/KLayout) and Virtuoso techfile.tf / display.drf / OA tech DB",
+]
+
+[[area]]
+id = "drc-lvs"
+name = "DRC/LVS (Pegasus/PVS-class)"
+weight = 10
+percent = 22
+points = 2.20
+gap_issue = "#37 (#17, #18, #19)"
+shipped = [
+  "Orthogonal polygon union/decomposition DRC and Euclidean corner spacing (26c3e40, #17/#18)",
+  "Exact orthogonal polygon LVS extraction with SI suffixes (#19), mutation diagnosis, and JSON report round-trip (26c3e40)",
+  "GUI DRC/LVS runner, marker browser zoom (#49), and parsed LVS inspector (#55/#64); 6/6 exercise-harness DRC/LVS pass",
+]
+missing = [
+  "SVRF / TVF rule-deck compilation, arbitrary-angle geometry, and density/antenna/ERC signoff rules",
+  "Real foundry decks and hierarchical/blackbox LVS validation against KLayout/Netgen",
+]
+
+[[area]]
+id = "pex-post-layout"
+name = "PEX and post-layout loop (Quantus)"
+weight = 5
+percent = 20
+points = 1.00
+gap_issue = "#38 (#20)"
+shipped = [
+  "Rule-based RC PEX extraction, JSON report round-trip (26c3e40), and 2.5D/3D electrostatic field prototypes",
+  "Post-layout --netlist simulation on CLI and MCP (#20, composition_pex_simulate), plus GUI PEX net breakdown (#55)",
+]
+missing = [
+  "Quantus/Calibre-xRC techfiles, 3D conformal dielectric/inductance signoff, and av_extracted / config-view ADE flow",
+  "One-click GUI post-layout re-simulation of extracted netlists from a testbench",
+]
+
+[[area]]
+id = "interoperability"
+name = "Interoperability (Stream, CDL, SPICE, LEF/DEF, OA)"
+weight = 4
+percent = 25
+points = 1.00
+gap_issue = "#39"
+shipped = [
+  "GDSII, bounded OASIS, CDL/Spectre schematic import/export, LEF/DEF import/export, .lib/.include expansion, VCD/bounded FST",
+]
+missing = [
+  "OpenAccess (OA) database interoperability",
+  "Verilog/SystemVerilog/Liberty/SPEF/SPF/SVRF interchange and external KLayout/gdstk/ngspice/Xschem round-trip checks",
+]
+
+[[area]]
+id = "automation"
+name = "Automation (CIW/SKILL)"
+weight = 3
+percent = 25
+points = 0.75
+gap_issue = "#41"
+shipped = [
+  "82-tool MCP stdio gateway (35 read-only, 47 mutating; 44/44 mcp-audit.toml), full CLI, and revision-checked dry-run patches",
+  "Bottom command console in icstudio-ui (truth, etc.) and durable job registry",
+]
+missing = [
+  "SKILL / SKILL++ or Python scripting REPL bound to live UI/database objects, custom menus, and bindkey scripting",
+]

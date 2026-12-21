@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "CP-RUST-M3",
+  "created_unix": 1796658845,
+  "git_commit": "266119e2a6eb29f949e57a1791d888205b38484f",
+  "capabilities_hash": "01f17cc93b19fce3",
+  "truth_hash": "dfa56e516f0475e9",
+  "truth_score": 39.00
+}

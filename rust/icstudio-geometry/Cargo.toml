@@ -1,0 +1,14 @@
+[package]
+name = "icstudio-geometry"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "ICStudio exact signed-64-bit rectangle geometry + reference spatial index (Rust port of icstudio-geometry, ADR-0002)"
+publish = false
+
+[dependencies]
+icstudio-project = { path = "../icstudio-project" }
+
+[lints.rust]
+unsafe_code = "forbid"

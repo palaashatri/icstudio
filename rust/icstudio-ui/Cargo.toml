@@ -1,0 +1,65 @@
+[package]
+name = "icstudio-ui"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "ICStudio workbench shell on Rust + gpui + gpui-kit"
+publish = false
+
+[dependencies]
+# GPUI Kit: one dependency bringing GPUI + GPUI Base + GPUI Component + default assets.
+# Apache-2.0 (GPUI Kit, Longbridge; GPUI, Zed Industries). Pinned; see ADR-0002.
+gpui-kit = { version = "=0.12.0" }
+# Authoritative Rust project kernel (ADR-0002 R2).
+icstudio-project = { path = "../icstudio-project" }
+# Revision-checked transactional commits for the Hierarchy library/cell
+# manager controls (cycle-free: icstudio-command depends only on
+# icstudio-project).
+icstudio-command = { path = "../icstudio-command" }
+# Persisted DRC reports rendered by the marker browser (M3).
+icstudio-drc = { path = "../icstudio-drc" }
+# Summary statistics behind the waveform statistics readout (same
+# computation as CLI `results stats` / MCP `waveform.stats`).
+icstudio-experiment = { path = "../icstudio-experiment" }
+# Authoritative schematic IR rendered by the canvas (M2).
+icstudio-schematic = { path = "../icstudio-schematic" }
+# CDL/Spectre netlist subsets parsed by the schematic file import (M2).
+icstudio-netlist = { path = "../icstudio-netlist" }
+# Exact waveform storage rendered by the results panel (M2).
+icstudio-results = { path = "../icstudio-results" }
+# Waveform calculator behind the cursor readouts and measurement templates (M2).
+icstudio-waveform = { path = "../icstudio-waveform" }
+# Shared simulation workflow (same run manifest as the CLI and MCP gateway).
+icstudio-spice = { path = "../icstudio-spice" }
+# Strict JSON reader for the persisted workspace layout.
+icstudio-platform = { path = "../icstudio-platform" }
+# ERC reports imported into the unified marker database.
+icstudio-connectivity = { path = "../icstudio-connectivity" }
+# LVS mismatch reports imported into the unified marker database, and the
+# LVS engine run by the inspector Signoff section.
+icstudio-lvs = { path = "../icstudio-lvs" }
+# PEX engine run by the inspector Signoff section (extract + back-annotate).
+icstudio-pex = { path = "../icstudio-pex" }
+# Parametric cells placed on the layout canvas (PcellCache/PcellRegistry).
+icstudio-models = { path = "../icstudio-models" }
+# Structural device package the built-in PCells are generated over.
+icstudio-pdk = { path = "../icstudio-pdk" }
+# In-process CLI dispatch for Session log replay (console phase 2):
+# `icstudio_cli::run` replays a recorded `argv` through the same
+# headless surface the binary uses. Cycle-free: icstudio-cli depends
+# only on the shared services, never on icstudio-ui.
+icstudio-cli = { path = "../icstudio-cli" }
+
+[dev-dependencies]
+# Headless UI integration testing; feature unifies with the normal dependency in tests.
+gpui-kit = { version = "=0.12.0", features = ["test-support"] }
+# M1 surface-equivalence proof: the MCP gateway is exercised beside the UI
+# (icstudio-cli is a normal dependency now, for replay dispatch).
+icstudio-mcp = { path = "../icstudio-mcp" }
+# The launch smoke test writes real stored designs the binary then opens.
+icstudio-schematic = { path = "../icstudio-schematic" }
+icstudio-results = { path = "../icstudio-results" }
+
+[lints.rust]
+unsafe_code = "forbid"

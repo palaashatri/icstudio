@@ -1,0 +1,14 @@
+[package]
+name = "icstudio-command"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+description = "ICStudio revision-checked transactions + write-ahead journal (Rust port of icstudio-command, ADR-0002)"
+publish = false
+
+[dependencies]
+icstudio-project = { path = "../icstudio-project" }
+
+[lints.rust]
+unsafe_code = "forbid"

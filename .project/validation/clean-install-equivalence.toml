@@ -1,0 +1,194 @@
+# M8 release gate: a clean installation can reproduce the qualified end-to-end
+# design through desktop, CLI, SDK, and MCP entry points with equivalent
+# manifests.
+#
+# Recorded from one run on macOS (aarch64-apple-darwin). The package is the
+# ICStudio.app installer tar.gz produced by the macOS branch of the installers
+# job in .github/workflows/ci.yml (debug workspace binaries, the same shell
+# steps as the justfile installers recipe). The archive is checksum-verified,
+# extracted into a fresh prefix, and every CLI/MCP/UI command below is executed
+# from that prefix only -- no cargo-built binary in rust/target is invoked for
+# those entry points. The SDK entry point is the shared run_simulation function
+# called in process by the parity test, exactly as the workbench calls it.
+#
+# The project is the demo project of the end-to-end flow
+# (rust/icstudio-parity/src/checks/e2e.rs): project 'm8-end-to-end', inverter
+# schematic and layout 'inv', simulated and signed off to a verified tapeout
+# package. Temporary paths are normalized to <work>, <prefix>, and <project>;
+# every other byte of the observed outputs is verbatim.
+
+schema_version = 1
+milestone = "M8"
+gate = "a clean installation can reproduce the qualified end-to-end design through desktop, CLI, SDK, and MCP entry points with equivalent manifests"
+source = "docs/CONSTITUTION.md section 17, M8 release gates"
+platform = "macOS aarch64-apple-darwin"
+package = "ICStudio.app inside icstudio-0.0.0-ci-aarch64-apple-darwin.tar.gz"
+archive_sha256 = "8a43f5e2dfded2ada82072eecde40f557ccec566bec2c635743336def957226d"
+build_profile = "debug (the CI installers job builds workspace debug binaries)"
+rust_test = "clean_install::installed_entry_points_reproduce_the_end_to_end_design"
+test_file = "rust/icstudio-parity/tests/clean_install.rs"
+project = "m8-end-to-end (end-to-end flow demo project, inverter 'inv')"
+environment_variables = [
+  "ICSTUDIO_INSTALL_PREFIX=<prefix>",
+  "ICSTUDIO_PROJECT_ROOT=<repository root> (MCP programme resources)",
+  "ICSTUDIO_ACTIVE_PROJECT=<project> (MCP project tools)",
+]
+
+[install]
+# The macOS installers path from .github/workflows/ci.yml, run from the
+# repository root, then installed into a fresh prefix.
+commands = [
+  "cargo build --manifest-path rust/Cargo.toml --workspace --locked",
+  "cp rust/target/debug/{icstudio-cli,icstudio-mcp,icstudio-worker,icstudio-ui} dist/",
+  "shasum -a 256 dist/<binary> > dist/SHA256SUMS   # one '<sha256>  <file>' line per binary",
+  "printf 'name\\ttarget\\tsha256\\n' > dist/manifest.tsv   # one row per binary",
+  "mkdir -p dist/icstudio-0.0.0-ci-<target>/ICStudio.app/Contents/{MacOS,Resources}",
+  "cp dist/{icstudio-cli,icstudio-mcp,icstudio-worker,icstudio-ui} dist/icstudio-0.0.0-ci-<target>/ICStudio.app/Contents/MacOS/",
+  "cp README.md LICENSE dist/icstudio-0.0.0-ci-<target>/ICStudio.app/Contents/Resources/",
+  "cp assets/brand/icon.icns dist/icstudio-0.0.0-ci-<target>/ICStudio.app/Contents/Resources/icon.icns",
+  "tar -czf dist/icstudio-0.0.0-ci-<target>.tar.gz -C dist icstudio-0.0.0-ci-<target>",
+  "shasum -a 256 icstudio-0.0.0-ci-<target>.tar.gz > dist/SHA256SUMS",
+  "shasum -a 256 --check SHA256SUMS",
+  "plutil -lint ICStudio.app/Contents/Info.plist",
+  "tar -xzf icstudio-0.0.0-ci-<target>.tar.gz -C <prefix>",
+  "mv <prefix>/icstudio-0.0.0-ci-<target>/ICStudio.app <prefix>/ICStudio.app",
+]
+verification = [
+  "icstudio-0.0.0-ci-aarch64-apple-darwin.tar.gz: OK (shasum -a 256 --check)",
+  "ICStudio.app/Contents/Info.plist: OK (plutil -lint)",
+  "verified icstudio-0.0.0-ci-aarch64-apple-darwin.tar.gz: ICStudio.app with Info.plist and 4 binaries",
+]
+
+[install.prefix]
+# The fresh prefix: only the extracted app, nothing from rust/target.
+files = [
+  "ICStudio.app/Contents/Info.plist",
+  "ICStudio.app/Contents/MacOS/icstudio-cli",
+  "ICStudio.app/Contents/MacOS/icstudio-mcp",
+  "ICStudio.app/Contents/MacOS/icstudio-ui",
+  "ICStudio.app/Contents/MacOS/icstudio-worker",
+  "ICStudio.app/Contents/Resources/LICENSE",
+  "ICStudio.app/Contents/Resources/README.md",
+  "ICStudio.app/Contents/Resources/icon.icns",
+]
+
+[[binary]]
+name = "icstudio-cli"
+sha256 = "a3299d6961eab9745b5cabb7cc513d564a692d3617ec53b887816ab4cc88b9bc"
+
+[[binary]]
+name = "icstudio-mcp"
+sha256 = "490fead5d4486ec17534cca07f62a05fd6ae4a5ea2ffc2f8a57ce6ecab7c6a23"
+
+[[binary]]
+name = "icstudio-worker"
+sha256 = "6026fbf5ab5dcebfdf24e7d80adf9194bad591cda848ede18d25d210e5b488b0"
+
+[[binary]]
+name = "icstudio-ui"
+sha256 = "f2d0e7edfba4743264eae4763bb4352ad8306ea638a06b2b8d51ebfd71fdd1cb"
+
+[[entry_point]]
+name = "cli-project-show"
+surface = "CLI"
+command = "<prefix>/ICStudio.app/Contents/MacOS/icstudio-cli project show --path <project>"
+observed = '{"schemaVersion":1,"projectId":"0123456789abcdeffedcba9876543210","name":"m8-end-to-end","revision":0,"libraries":0,"cells":0,"views":0}'
+result = "pass"
+
+[[entry_point]]
+name = "cli-truth"
+surface = "CLI"
+command = "<prefix>/ICStudio.app/Contents/MacOS/icstudio-cli truth   (cwd: repository root)"
+observed = '''ICStudio truth score: 82.00/100
+reported score: 82.00/100
+assessment: score counts only accepted checkpoints'''
+result = "pass"
+
+[[entry_point]]
+name = "mcp-initialize"
+surface = "MCP (stdio JSON-RPC)"
+command = '''printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"clean-install-test","version":"0"}}}' | <prefix>/ICStudio.app/Contents/MacOS/icstudio-mcp'''
+observed = '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"resources":{"subscribe":false,"listChanged":false},"tools":{"listChanged":false},"prompts":{"listChanged":false},"logging":{}},"serverInfo":{"name":"icstudio-mcp","version":"0.1.0"},"instructions":"M1 read-only project gateway. Project mutations and solver execution are not exposed."}}'
+result = "pass"
+
+[[entry_point]]
+name = "mcp-project-inspect"
+surface = "MCP (stdio JSON-RPC)"
+command = '''tools/call project.inspect (id 2), served by <prefix>/ICStudio.app/Contents/MacOS/icstudio-mcp with ICSTUDIO_ACTIVE_PROJECT=<project>'''
+observed = '{"schemaVersion":1,"projectId":"0123456789abcdeffedcba9876543210","name":"m8-end-to-end","revision":0,"libraries":0,"cells":0,"views":0}'
+result = "pass"
+
+[[entry_point]]
+name = "ui-headless"
+surface = "desktop workbench (headless)"
+command = "<prefix>/ICStudio.app/Contents/MacOS/icstudio-ui --headless --project <project>"
+observed = '{"schemaVersion":1,"projectId":"0123456789abcdeffedcba9876543210","name":"m8-end-to-end","revision":0,"libraries":0,"cells":0,"views":0}'
+result = "pass"
+
+[[entry_point]]
+name = "sdk-run-simulation"
+surface = "SDK"
+command = 'icstudio_spice::run_simulation(&project, &SimulationRequest::op("inv"))'
+observed = '{"analysis":"op","runId":"inv-op-5145ef22","accuracy":{"mode":"moderate","reltol":1.00000e-6,"abstol":1.00000e-9,"vntol":1.00000e-9,"maxIterations":200},"iterations":34,"converged":true,"nodeVoltages":[{"node":"0","voltage":0},{"node":"out","voltage":1.8},{"node":"in","voltage":0.9},{"node":"vss","voltage":0.499968},{"node":"vdd","voltage":1.8}]}'
+result = "pass"
+
+[[entry_point]]
+name = "cli-simulate"
+surface = "CLI"
+command = "<prefix>/ICStudio.app/Contents/MacOS/icstudio-cli simulate --path <project> --schematic inv --analysis op"
+observed = '{"analysis":"op","runId":"inv-op-5145ef22","accuracy":{"mode":"moderate","reltol":1.00000e-6,"abstol":1.00000e-9,"vntol":1.00000e-9,"maxIterations":200},"iterations":34,"converged":true,"nodeVoltages":[{"node":"0","voltage":0},{"node":"out","voltage":1.8},{"node":"in","voltage":0.9},{"node":"vss","voltage":0.499968},{"node":"vdd","voltage":1.8}]}'
+result = "pass"
+
+[[entry_point]]
+name = "mcp-simulate"
+surface = "MCP (stdio JSON-RPC)"
+command = '''tools/call simulate {"name":"inv","analysis":"op"} (id 3), served by <prefix>/ICStudio.app/Contents/MacOS/icstudio-mcp with ICSTUDIO_ACTIVE_PROJECT=<project>'''
+observed = '{"analysis":"op","runId":"inv-op-5145ef22","accuracy":{"mode":"moderate","reltol":1.00000e-6,"abstol":1.00000e-9,"vntol":1.00000e-9,"maxIterations":200},"iterations":34,"converged":true,"nodeVoltages":[{"node":"0","voltage":0},{"node":"out","voltage":1.8},{"node":"in","voltage":0.9},{"node":"vss","voltage":0.499968},{"node":"vdd","voltage":1.8}]}'
+result = "pass"
+
+[[assertion]]
+id = "project-summary-equivalence"
+statement = "CLI project show, MCP project.inspect (content text and structuredContent), and the UI headless summary are the same JSON text."
+result = "pass"
+value = '{"schemaVersion":1,"projectId":"0123456789abcdeffedcba9876543210","name":"m8-end-to-end","revision":0,"libraries":0,"cells":0,"views":0}'
+
+[[assertion]]
+id = "project-revision-equivalence"
+statement = "CLI, MCP, and UI report the same project revision."
+result = "pass"
+value = 0
+
+[[assertion]]
+id = "simulation-manifest-equivalence"
+statement = "The SDK run and the CLI and MCP simulate calls for the same request produce the same run id and the same summary JSON."
+result = "pass"
+run_id = "inv-op-5145ef22"
+
+[[assertion]]
+id = "end-to-end-run-equivalence"
+statement = "The installed entry points reproduce the run id recorded by the end-to-end flow's persisted simulation (inv-op-5145ef22)."
+result = "pass"
+run_id = "inv-op-5145ef22"
+
+[verification]
+# Run from rust/ after the install steps above (the clean-install test is
+# skipped by the workspace run unless ICSTUDIO_INSTALL_PREFIX is set).
+commands = [
+  "cargo test -p icstudio-parity",
+  "cargo test --workspace",
+  "cargo clippy --workspace --all-targets",
+  "cargo fmt --all -- --check",
+]
+results = [
+  "cargo test -p icstudio-parity: pass (every test binary ok)",
+  "cargo test --workspace: pass (121 test-result blocks ok, 781 tests, 0 failed)",
+  "cargo clippy --workspace --all-targets: pass (0 warnings, 0 errors)",
+  "cargo fmt --all -- --check: pass (no diff)",
+]
+
+[summary]
+entry_points = 8
+assertions = 4
+passed = 12
+failed = 0
+not_exercised = 0

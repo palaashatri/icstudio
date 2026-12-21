@@ -1,0 +1,81 @@
+# M8 release gate: full schematic-to-GDS flow reproducible from a clean
+# environment.
+#
+# Recorded from one run of the end-to-end flow in rust/icstudio-parity: an
+# empty temporary directory is turned into a verified tapeout package and the
+# whole flow is repeated in a second empty directory. The manifest SHA-256 is
+# the reproducibility witness: the integration test fails when this record no
+# longer matches a fresh run.
+
+schema_version = 1
+flow = "schematic-to-GDS"
+milestone = "M8"
+gate = "full schematic-to-GDS flow reproducible from a clean environment"
+source = "docs/CONSTITUTION.md section 17, M8 release gates"
+design = "inv"
+project_id = "0123456789abcdeffedcba9876543210"
+runs = 2
+reproducibility = "two clean runs produced byte-identical manifests"
+manifest_sha256 = "01f9c1fb7eeeec372ff05965e1c4cf1bb3f61b1a71d01cd5cd82ef8c90140015"
+rust_test = "end_to_end::schematic_to_gds_flow_is_reproducible"
+parity_module = "rust/icstudio-parity/src/checks/e2e.rs"
+
+[[step]]
+name = "create_project"
+surface = "TransactionalProjectService::create"
+result = "project 'm8-end-to-end' created with the fixed ObjectId 0123456789abcdeffedcba9876543210"
+
+[[step]]
+name = "store_schematic"
+surface = "SchematicStore::save"
+result = "inverter 'inv' (VDD/VIN sources, PMOS/NMOS pair, ports in/out/vdd/vss) stored at revision 1"
+
+[[step]]
+name = "simulate"
+surface = "MCP simulate (analysis op, persist)"
+result = "operating point solved and persisted as inv-op-5145ef22 (result manifest.icres)"
+
+[[step]]
+name = "store_layout"
+surface = "LayoutStore::save"
+result = "matching inverter layout 'inv' stored (16 shapes, 1 um database unit)"
+
+[[step]]
+name = "drc"
+surface = "MCP drc.run (persist)"
+result = "0 violations, report persisted as inv-drc-bb2ea6dc"
+
+[[step]]
+name = "lvs"
+surface = "MCP lvs.run (persist)"
+result = "matched with 2/2 devices and 0 mismatches, report persisted as inv-inv-lvs-77707f13"
+
+[[step]]
+name = "pex"
+surface = "MCP pex.run (persist)"
+result = "4 nets extracted, report persisted as f2c66c29b6c6fdf2"
+
+[[step]]
+name = "thermal"
+surface = "MCP thermal.solve (persist)"
+result = "steady conduction solved on a 1 um silicon stack, result persisted as inv-thermal-ef5dbdac"
+
+[[step]]
+name = "reliability"
+surface = "MCP reliability.solve (persist)"
+result = "HCI/BTI aging solved at 350 K, result persisted as inv-reliability-1a0e285a"
+
+[[step]]
+name = "em"
+surface = "MCP em3d.solve (persist)"
+result = "3D FDTD reference solved on a 4x4x4 grid, result persisted as em3d-c00aaa24"
+
+[[step]]
+name = "tapeout_package"
+surface = "MCP tapeout.package"
+result = "9 signoff files packaged (layout, netlist, drc, lvs, pex, em, thermal, reliability, models)"
+
+[[step]]
+name = "tapeout_verify"
+surface = "MCP tapeout.verify"
+result = "ready=true with allHashesMatch=true, drcClean=true, lvsMatched=true, gdsRoundTrip=true, 0 reasons"
