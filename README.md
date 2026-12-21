@@ -21,7 +21,7 @@ The gpui workbench running on Windows with the recorded oracle demo project open
 
 ![ICStudio workbench window](assets/preview/icstudio-workbench.png)
 
-*Real screenshot, not a rendering: window capture of the `icstudio-ui` window started with `--project <oracle demo copy>` (3482x2090 px). The workbench is early: the toolbar, tabbed sidebar, grid canvas, inspector and status bar are real, but with no schematic, layout or result set open the canvas shows its empty state.*
+*Real screenshot, not a rendering: window capture of the `icstudio-ui` window started with `--project <oracle demo copy>` (3440x1392 px). The workbench is early: the toolbar, tabbed sidebar, grid canvas, inspector and status bar are real, but with no schematic, layout or result set open the canvas shows its empty state.*
 
 The schematic and layout canvases, painted from the deterministic draw-list goldens:
 
