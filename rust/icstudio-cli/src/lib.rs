@@ -83,6 +83,7 @@ Commands:\n\
 \x20 --help|-h\n\
 \x20 schematic list --path PATH\n\
 \x20 schematic show --path PATH --name NAME\n\
+\x20 schematic check --path PATH --name NAME\n\
 \x20 schematic create --path PATH --name NAME [--port P ...]\n\
 \x20 schematic import --path PATH --input FILE --format cdl|spectre\n\
 \x20 schematic export --path PATH --name NAME --output FILE --format cdl|spectre\n\
@@ -16081,6 +16082,48 @@ fn schematic_command(
             }
             let schematic = icstudio_schematic::SchematicStore::open(&path, &name)?;
             writeln!(out, "{}", schematic_summary_json(&schematic))?;
+            Ok(())
+        }
+        "check" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("schematic check requires --name"))?;
+            require_empty(args)?;
+            let schematic = open_stored_schematic(&path, &name)?;
+            let report = icstudio_schematic::erc::check(&schematic);
+            let mut errors = 0;
+            let violations = report
+                .violations
+                .iter()
+                .map(|violation| {
+                    if violation.severity.as_str() == "error" {
+                        errors += 1;
+                    }
+                    let instances = violation
+                        .instances
+                        .iter()
+                        .map(|instance| json_string(instance))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(
+                        "{{\"rule\":\"{}\",\"severity\":\"{}\",\"net\":{},\
+                         \"instances\":[{instances}],\"message\":{}}}",
+                        violation.rule.as_str(),
+                        violation.severity.as_str(),
+                        json_string(&violation.net),
+                        json_string(&violation.message)
+                    )
+                })
+                .collect::<Vec<_>>();
+            writeln!(
+                out,
+                "{{\"schematic\":{},\"errors\":{errors},\"warnings\":{},\"violations\":[{}]}}",
+                json_string(&name),
+                violations.len() - errors,
+                violations.join(",")
+            )?;
+            if errors > 0 {
+                return Err(CliError::Status(1));
+            }
             Ok(())
         }
         "create" => {

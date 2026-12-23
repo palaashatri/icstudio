@@ -27,10 +27,7 @@ use gpui_kit::{
 use icstudio_command::{
     AddCell, ManagerOperation, TransactionalProjectService, project_commit_lock,
 };
-use icstudio_connectivity::{
-    DevicePin, ErcNetlist, ErcReport, ErcRules, Net as ErcNet, PinDirection as ErcPinDirection,
-    PinMap, Port, Terminal, check as erc_check,
-};
+use icstudio_connectivity::ErcReport;
 use icstudio_drc::DrcReport;
 use icstudio_experiment::{
     Corner, Distribution, MONTE_CARLO_ALGORITHM_VERSION, MonteCarlo, OptimizeOptions, Parameters,
@@ -19156,7 +19153,7 @@ impl Workbench {
             self.last_error = Some("no editable schematic is open".to_string());
             return 0;
         };
-        let report = erc_check(&erc_netlist(&schematic), &ErcRules::default());
+        let report = icstudio_schematic::erc::check(&schematic);
         let revision = self
             .snapshot
             .as_ref()
@@ -40514,97 +40511,6 @@ fn merge_warning(schematic: &Schematic, keep: &str, rename: &str) -> Option<Stri
         }
         _ => None,
     }
-}
-
-/// Pin name of one terminal of an instance, by device convention.
-fn terminal_pin_name(master: &Master, index: usize) -> String {
-    let names: &[&str] = match master {
-        Master::Primitive(DeviceKind::Mosfet) => &["d", "g", "s", "b"],
-        Master::Primitive(DeviceKind::Diode) => &["a", "k"],
-        Master::Primitive(DeviceKind::Resistor)
-        | Master::Primitive(DeviceKind::Capacitor)
-        | Master::Primitive(DeviceKind::VoltageSource)
-        | Master::Primitive(DeviceKind::CurrentSource) => &["p", "n"],
-        _ => &[],
-    };
-    names
-        .get(index)
-        .map(|name| name.to_string())
-        .unwrap_or_else(|| format!("t{index}"))
-}
-
-/// Electrical direction ERC assumes for one terminal.
-///
-/// The schematic IR has no per-pin directions for primitives, so this is the
-/// device-class convention: a voltage or current source drives, a MOSFET
-/// gate receives, drain/source are bidirectional, and everything else is
-/// passive. A current source's pin 0 (`p`) is `Output`, mirroring the
-/// voltage source: ERC treats the source as driving its terminal net, and
-/// (again mirroring the voltage source, whose every pin is `Output`) the
-/// non-zero pin is `Output` too rather than inventing a per-pin split the
-/// IR does not carry.
-fn erc_pin_direction(master: &Master, index: usize) -> ErcPinDirection {
-    match master {
-        Master::Primitive(DeviceKind::VoltageSource)
-        | Master::Primitive(DeviceKind::CurrentSource) => ErcPinDirection::Output,
-        Master::Primitive(DeviceKind::Mosfet) => match index {
-            1 => ErcPinDirection::Input,
-            0 | 2 => ErcPinDirection::Bidirectional,
-            _ => ErcPinDirection::Passive,
-        },
-        _ => ErcPinDirection::Passive,
-    }
-}
-
-/// Maps a stored schematic port direction (the symbol
-/// [`PinDirection`]) to the connectivity ERC direction: input,
-/// output, bidirectional, passive, and power carry over one-to-one.
-fn erc_port_direction(direction: PinDirection) -> ErcPinDirection {
-    match direction {
-        PinDirection::Input => ErcPinDirection::Input,
-        PinDirection::Output => ErcPinDirection::Output,
-        PinDirection::Bidirectional => ErcPinDirection::Bidirectional,
-        PinDirection::Passive => ErcPinDirection::Passive,
-        PinDirection::Power => ErcPinDirection::Power,
-    }
-}
-
-/// ERC input built from a schematic: one net per terminal name, a pin
-/// registry with device directions, and the schematic ports.
-fn erc_netlist(schematic: &Schematic) -> ErcNetlist {
-    let mut nets: BTreeMap<String, Vec<Terminal>> = BTreeMap::new();
-    let mut pins = PinMap::new();
-    for instance in schematic.instances().values() {
-        for (index, net) in instance.terminals().iter().enumerate() {
-            let pin = terminal_pin_name(instance.master(), index);
-            nets.entry(net.clone()).or_default().push(Terminal {
-                instance: instance.name().to_string(),
-                pin: pin.clone(),
-            });
-            if let Ok(device_pin) = DevicePin::new(
-                instance.name(),
-                pin,
-                erc_pin_direction(instance.master(), index),
-            ) {
-                pins.insert(device_pin);
-            }
-        }
-    }
-    let nets = nets
-        .into_iter()
-        .filter_map(|(name, terminals)| ErcNet::new(name, terminals).ok())
-        .collect();
-    let mut netlist = ErcNetlist::new(nets, pins);
-    for port in schematic.ports() {
-        if let Ok(port) = Port::new(
-            port.clone(),
-            port.clone(),
-            erc_port_direction(schematic.port_direction(port)),
-        ) {
-            netlist = netlist.with_port(port);
-        }
-    }
-    netlist
 }
 
 /// Parses an export threshold field: blank is the per-signal midpoint
@@ -66674,6 +66580,10 @@ fn metric(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use icstudio_connectivity::PinDirection as ErcPinDirection;
+    use icstudio_schematic::erc::{
+        erc_netlist, erc_pin_direction, erc_port_direction, terminal_pin_name,
+    };
     use std::collections::BTreeMap;
 
     use super::*;
