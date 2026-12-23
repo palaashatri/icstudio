@@ -10,6 +10,13 @@
 //! - `rule<TAB>NAME<TAB>spacing_table<TAB>LAYER_A<TAB>LAYER_B<TAB>RUN_DBU<TAB>WIDTH_DBU<TAB>SPACING_DBU`
 //!   (one rule per spacing-table cell; see [`Rule::params`])
 //! - `rule<TAB>NAME<TAB>min_area<TAB>LAYER<TAB>DBU2`
+//! - `rule<TAB>NAME<TAB>empty<TAB>LAYER` (any geometry on the layer violates)
+//! - `derive<TAB>NAME<TAB>and|or|not|xor<TAB>LAYER_A<TAB>LAYER_B`
+//! - `derive<TAB>NAME<TAB>size<TAB>LAYER<TAB>DBU` (positive grows, negative
+//!   shrinks, square corners)
+//!
+//! A derived layer can be used wherever a drawn layer can, including by later
+//! `derive` directives. Its inputs must be orthogonal geometry.
 //!
 //! Blank lines are ignored. Layer and rule names must be unique, every layer
 //! reference must name a declared layer, and DBU values are non-negative.
@@ -39,6 +46,7 @@ pub enum RuleKind {
     Enclosure,
     SpacingTable,
     MinArea,
+    Empty,
 }
 
 impl RuleKind {
@@ -50,6 +58,7 @@ impl RuleKind {
             RuleKind::Enclosure => "enclosure",
             RuleKind::SpacingTable => "spacing_table",
             RuleKind::MinArea => "min_area",
+            RuleKind::Empty => "empty",
         }
     }
 }
@@ -74,11 +83,35 @@ pub struct Rule {
     pub params: [i64; 2],
 }
 
+/// Operation producing a derived layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeriveOp {
+    And,
+    Or,
+    Not,
+    Xor,
+    /// Square sizing by a signed DBU amount.
+    Size(i64),
+}
+
+/// One `derive` directive, in source order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Derivation {
+    /// Synthetic layer the result lives on: layer 65535, one datatype each.
+    pub layer: LayerSpec,
+    pub op: DeriveOp,
+    pub inputs: Vec<LayerSpec>,
+}
+
+/// Layer number reserved for derived layers.
+pub const DERIVED_LAYER: u16 = u16::MAX;
+
 /// Compiled deck: named layers plus rules in source order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuleDeck {
     pub layers: BTreeMap<String, LayerSpec>,
     pub rules: Vec<Rule>,
+    pub derived: Vec<Derivation>,
 }
 
 impl RuleDeck {
@@ -124,10 +157,13 @@ impl RuleDeck {
             match fields[0] {
                 "layer" => deck.compile_layer(&fields, line_number)?,
                 "rule" => deck.compile_rule(&fields, line_number)?,
+                "derive" => deck.compile_derive(&fields, line_number)?,
                 other => {
                     return Err(DrcError::line(
                         line_number,
-                        format!("unknown directive '{other}'; expected 'layer' or 'rule'"),
+                        format!(
+                            "unknown directive '{other}'; expected 'layer', 'derive' or 'rule'"
+                        ),
                     ));
                 }
             }
@@ -166,6 +202,63 @@ impl RuleDeck {
         Ok(())
     }
 
+    fn compile_derive(&mut self, fields: &[&str], line: usize) -> Result<(), DrcError> {
+        if fields.len() != 5 {
+            return Err(DrcError::line(
+                line,
+                format!(
+                    "derive directive must have 5 fields, found {}",
+                    fields.len()
+                ),
+            ));
+        }
+        let name = fields[1];
+        validate_name(name, "layer", line)?;
+        if self.layers.contains_key(name) {
+            return Err(DrcError::line(
+                line,
+                format!("duplicate layer name '{name}'"),
+            ));
+        }
+        let first = self.reference(fields[3], line)?;
+        let (op, inputs) = match fields[2] {
+            "size" => {
+                let by: i64 = fields[4].parse().map_err(|_| {
+                    DrcError::line(line, format!("invalid DBU value '{}'", fields[4]))
+                })?;
+                (DeriveOp::Size(by), vec![first])
+            }
+            other => {
+                let op = match other {
+                    "and" => DeriveOp::And,
+                    "or" => DeriveOp::Or,
+                    "not" => DeriveOp::Not,
+                    "xor" => DeriveOp::Xor,
+                    _ => {
+                        return Err(DrcError::line(
+                            line,
+                            format!(
+                                "unknown derive operation '{other}'; expected and, or, not, \
+                                 xor, or size"
+                            ),
+                        ));
+                    }
+                };
+                (op, vec![first, self.reference(fields[4], line)?])
+            }
+        };
+        let datatype = u16::try_from(self.derived.len())
+            .map_err(|_| DrcError::line(line, "too many derived layers"))?;
+        let layer = LayerSpec {
+            name: name.to_string(),
+            layer: DERIVED_LAYER,
+            datatype,
+        };
+        self.layers.insert(name.to_string(), layer.clone());
+        self.derived.push(Derivation { layer, op, inputs });
+        Ok(())
+    }
+
     fn compile_rule(&mut self, fields: &[&str], line: usize) -> Result<(), DrcError> {
         if fields.len() < 3 {
             return Err(DrcError::line(
@@ -187,17 +280,19 @@ impl RuleDeck {
             "enclosure" => RuleKind::Enclosure,
             "spacing_table" => RuleKind::SpacingTable,
             "min_area" => RuleKind::MinArea,
+            "empty" => RuleKind::Empty,
             other => {
                 return Err(DrcError::line(
                     line,
                     format!(
                         "unknown rule kind '{other}'; expected min_width, min_spacing, \
-                         enclosure, spacing_table, or min_area"
+                         enclosure, spacing_table, min_area, or empty"
                     ),
                 ));
             }
         };
         let expected = match kind {
+            RuleKind::Empty => 4,
             RuleKind::MinWidth | RuleKind::MinArea => 5,
             RuleKind::MinSpacing | RuleKind::Enclosure => 6,
             RuleKind::SpacingTable => 8,
@@ -213,7 +308,9 @@ impl RuleDeck {
             ));
         }
         let layers = match kind {
-            RuleKind::MinWidth | RuleKind::MinArea => vec![self.reference(fields[3], line)?],
+            RuleKind::MinWidth | RuleKind::MinArea | RuleKind::Empty => {
+                vec![self.reference(fields[3], line)?]
+            }
             RuleKind::MinSpacing | RuleKind::Enclosure | RuleKind::SpacingTable => {
                 vec![
                     self.reference(fields[3], line)?,
@@ -221,7 +318,10 @@ impl RuleDeck {
                 ]
             }
         };
-        let value = parse_dbu(fields[expected - 1], line)?;
+        let value = match kind {
+            RuleKind::Empty => 0,
+            _ => parse_dbu(fields[expected - 1], line)?,
+        };
         let params = match kind {
             RuleKind::SpacingTable => [parse_dbu(fields[5], line)?, parse_dbu(fields[6], line)?],
             _ => [0, 0],

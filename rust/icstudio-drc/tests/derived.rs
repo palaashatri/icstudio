@@ -1,0 +1,128 @@
+//! Derived layers (boolean and sizing), the `empty` rule, and notch spacing
+//! inside one merged region.
+
+use std::collections::BTreeMap;
+
+use icstudio_drc::{DrcReport, RuleDeck, run};
+use icstudio_project::{Geometry, Layout, LayoutCell, LayoutShape, Rect};
+
+/// Runs `body` (deck directives) over rectangles `(layer, [x0, y0, x1, y1])`.
+fn check(shapes: &[(u16, [i64; 4])], body: &str) -> DrcReport {
+    let shapes = shapes
+        .iter()
+        .map(|&(layer, [x0, y0, x1, y1])| LayoutShape {
+            layer,
+            datatype: 0,
+            geometry: Geometry::Rectangle(Rect::new(x0, y0, x1, y1).unwrap()),
+        })
+        .collect();
+    let cell = LayoutCell {
+        name: "TOP".to_string(),
+        shapes,
+        instances: Vec::new(),
+    };
+    let layout = Layout {
+        name: "L".to_string(),
+        dbu_in_meters: 1e-9,
+        top: "TOP".to_string(),
+        cells: BTreeMap::from([("TOP".to_string(), cell)]),
+    };
+    let text =
+        format!("ICSTUDIO_DRC\t1\nlayer\tA\t1\t0\nlayer\tB\t2\t0\n{body}").replace(' ', "\t");
+    run(&layout, &RuleDeck::compile(&text).unwrap()).unwrap()
+}
+
+fn markers(report: &DrcReport) -> Vec<[i64; 4]> {
+    report
+        .violations
+        .iter()
+        .map(|v| {
+            [
+                v.marker.min_x,
+                v.marker.min_y,
+                v.marker.max_x,
+                v.marker.max_y,
+            ]
+        })
+        .collect()
+}
+
+/// Two crossing bars: A is horizontal, B is vertical.
+const CROSS: [(u16, [i64; 4]); 2] = [(1, [0, 40, 100, 60]), (2, [40, 0, 60, 100])];
+
+#[test]
+fn booleans_produce_exact_regions() {
+    let and = check(&CROSS, "derive X and A B\nrule R empty X\n");
+    assert_eq!(markers(&and), [[40, 40, 60, 60]]);
+    assert_eq!(and.checked_shapes, 2);
+    // A NOT B leaves the two arms left and right of B.
+    let not = check(&CROSS, "derive X not A B\nrule R empty X\n");
+    assert_eq!(markers(&not), [[0, 40, 40, 60], [60, 40, 100, 60]]);
+    // XOR is four arms meeting only at corners of the removed overlap.
+    let xor = check(&CROSS, "derive X xor A B\nrule R empty X\n");
+    assert_eq!(xor.violations.len(), 4);
+    let or = check(&CROSS, "derive X or A B\nrule R empty X\n");
+    assert_eq!(markers(&or), [[0, 0, 100, 100]]);
+}
+
+#[test]
+fn sizing_grows_and_shrinks() {
+    let shapes = [(1, [0, 0, 100, 100])];
+    let grown = check(&shapes, "derive X size A 5\nrule R empty X\n");
+    assert_eq!(markers(&grown), [[-5, -5, 105, 105]]);
+    let shrunk = check(&shapes, "derive X size A -30\nrule R empty X\n");
+    assert_eq!(markers(&shrunk), [[30, 30, 70, 70]]);
+    let gone = check(&shapes, "derive X size A -50\nrule R empty X\n");
+    assert!(gone.violations.is_empty());
+    // Shrink then grow removes a 10-wide tail but keeps the body: the
+    // classic way to select wide metal.
+    let with_tail = [(1, [0, 0, 100, 100]), (1, [100, 40, 200, 50])];
+    let wide = check(
+        &with_tail,
+        "derive T size A -20\nderive WIDE size T 20\nrule R empty WIDE\n",
+    );
+    assert_eq!(markers(&wide), [[0, 0, 100, 100]]);
+}
+
+#[test]
+fn rules_apply_to_derived_layers() {
+    let report = check(&CROSS, "derive X and A B\nrule W min_width X 30\n");
+    assert_eq!(markers(&report), [[40, 40, 60, 60]]);
+}
+
+#[test]
+fn abutting_pieces_are_not_a_notch_but_a_real_slot_is() {
+    let row = [
+        (1, [0, 0, 10, 50]),
+        (1, [10, 0, 20, 50]),
+        (1, [20, 0, 30, 50]),
+    ];
+    assert!(
+        check(&row, "rule S min_spacing A A 15\n")
+            .violations
+            .is_empty()
+    );
+    // A U shape: two arms 10 apart, joined at the bottom.
+    let u = [
+        (1, [0, 0, 50, 20]),
+        (1, [0, 20, 20, 80]),
+        (1, [30, 20, 50, 80]),
+    ];
+    assert_eq!(check(&u, "rule S min_spacing A A 15\n").violations.len(), 1);
+}
+
+#[test]
+fn derive_errors_name_the_line() {
+    for (text, expected) in [
+        (
+            "derive\tX\tnand\tA\tA",
+            "line 3: unknown derive operation 'nand'; expected and, or, not, xor, or size",
+        ),
+        ("derive\tX\tand\tA\tZ", "line 3: unknown layer 'Z'"),
+        ("derive\tA\tand\tA\tA", "line 3: duplicate layer name 'A'"),
+        ("derive\tX\tsize\tA\tbig", "line 3: invalid DBU value 'big'"),
+    ] {
+        let deck = format!("ICSTUDIO_DRC\t1\nlayer\tA\t1\t0\n{text}\n");
+        assert_eq!(RuleDeck::compile(&deck).unwrap_err().0, expected);
+    }
+}
