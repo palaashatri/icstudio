@@ -98,10 +98,11 @@
     {
       "id": "CAP-MCP-MUTATE",
       "name": "Transactional semantic design patches",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "icstudio-mcp schematic.patch and layout.patch plus schematic.create/layout.create: all-or-nothing semantic operations with dry-run preview and revision-checked commit",
         "icstudio-mcp/tests/mcp_m2.rs, mcp_layout.rs, and mcp_inverter_flow.rs pass locally at 0a5807d"
       ],
@@ -112,10 +113,11 @@
     {
       "id": "CAP-MCP-JOBS",
       "name": "Cancellable solver jobs",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "icstudio-mcp/src/jobs.rs: durable bounded job registry with job.status, job.cancel, and icstudio://jobs resource",
         "icstudio-mcp/tests/mcp_m5.rs passes locally at 0a5807d; M6 per-solver cancel/lifecycle corpus remains incomplete per acceptance-review.toml"
       ],
@@ -154,10 +156,11 @@
     {
       "id": "CAP-SCH-EDIT",
       "name": "Schematic and symbol editing",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "rust/icstudio-schematic: Schematic IR, SchematicStore with shared FileLock (b55be11), symbol IR/store, and global ground 0 preservation in netlister.rs (7ecf9da)",
         "icstudio-ui (9801534..0a5807d): IEEE symbol rendering, .icsym subcircuit instances, OP pin annotations, multi-instance drag, and interactive Wire net-merge (#23); CLI/MCP parity",
         "icstudio-schematic/tests/schematic.rs, durable.rs, diff.rs, concurrency.rs, symbol.rs; icstudio-ui tests pass locally at 0a5807d"
@@ -169,10 +172,11 @@
     {
       "id": "CAP-CONNECT",
       "name": "Connectivity and ERC foundation",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "rust/icstudio-connectivity: Net/Terminal contract types and ERC/antenna rules",
         "icstudio-schematic connectivity: union-find NetMerge, interactive Wire net merge in GUI (#23), and icstudio-lvs net extraction"
       ],
@@ -253,10 +257,11 @@
     {
       "id": "CAP-WAVE",
       "name": "Waveform and result platform",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "rust/icstudio-results: IEEE-754 exact result store, VCD and bounded FST import/export; rust/icstudio-waveform calculator (stats, crossings, delay, eye, FFT/Smith)",
         "icstudio-ui dynamic waveform viewer with clean left-gutter Y ticks, horizontal X ticks, and linked A/B cursors (3352ce4, 0a5807d)"
       ],
@@ -267,10 +272,11 @@
     {
       "id": "CAP-SIM-OP",
       "name": "Operating point analysis",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "icstudio-spice native MNA/Newton engine (Analysis::Op) with SparseLU default (7ecf9da) and hierarchical global ground 0 preservation",
         "icstudio-spice/tests/analog.rs, canonical.rs, robustness.rs; CLI/MCP/GUI honest FAILED reporting on non-convergence (#48, 0a5807d)"
       ],
@@ -281,10 +287,11 @@
     {
       "id": "CAP-SIM-DC",
       "name": "DC analysis",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "icstudio-spice Analysis::Dc source sweep with bare instance --source resolution (7ecf9da) and explicit transfer curve output (#14)",
         "icstudio-spice/tests/analog.rs, canonical.rs, and exercise-harness inverter/current_mirror DC checks pass at 0a5807d"
       ],
@@ -295,10 +302,11 @@
     {
       "id": "CAP-SIM-AC",
       "name": "AC analysis",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "icstudio-spice Analysis::Ac logarithmic small-signal sweep with complex LU",
         "icstudio-spice/tests/analog.rs and canonical.rs pass locally at 0a5807d"
       ],
