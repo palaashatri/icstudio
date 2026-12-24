@@ -66,6 +66,7 @@
 //! never wrapped.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use icstudio_geometry::{
     Fraction, PathGeometry, Polygon, Rect as ExactRect, SquaredDistance,
@@ -209,6 +210,16 @@ fn derive_layers(
         for spec in &derivation.inputs {
             let mut rects = Vec::new();
             for shape in shapes.iter().filter(|shape| on(shape, spec)) {
+                // Set operations would silently drop it, hiding the shape
+                // from every rule on the derived layer.
+                let bounds = shape.geometry.bounds()?;
+                if bounds.min_x == bounds.max_x || bounds.min_y == bounds.max_y {
+                    return Err(DrcError(format!(
+                        "derived layer '{}' needs geometry with area; cell '{}' has a \
+                         zero-area shape on layer '{}'",
+                        derivation.layer.name, shape.cell, spec.name
+                    )));
+                }
                 let pieces = decompose_shape_scaled(&shape.geometry, 1)?.ok_or_else(|| {
                     DrcError(format!(
                         "derived layer '{}' needs orthogonal geometry with even path widths; \
@@ -220,7 +231,12 @@ fn derive_layers(
             }
             inputs.push(rects);
         }
-        let a = &inputs[0];
+        let a = inputs.first().ok_or_else(|| {
+            DrcError(format!(
+                "derived layer '{}' has no input layer",
+                derivation.layer.name
+            ))
+        })?;
         let b = inputs.get(1).map(Vec::as_slice).unwrap_or(&[]);
         let result = match derivation.op {
             DeriveOp::And => derived::combine(a, b, |a, b| a && b),
@@ -1408,6 +1424,8 @@ fn check_min_spacing(
             component_of.insert(index, id);
         }
     }
+    // Merged cover of each component, built once when a notch first needs it.
+    let mut covers: BTreeMap<usize, Option<(Vec<Rect>, i64)>> = BTreeMap::new();
     for (index, a) in shapes.iter().enumerate() {
         for (offset, b) in shapes[index + 1..].iter().enumerate() {
             let other = index + 1 + offset;
@@ -1428,8 +1446,18 @@ fn check_min_spacing(
             }
             // Two pieces of one region are only a notch when something
             // between them is actually empty.
-            if merged && gap_is_filled(shapes, &components[component_of[&index]], a, b)? {
-                continue;
+            if merged {
+                let id = component_of[&index];
+                let cover = match covers.entry(id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(
+                        decompose_orthogonal_component(shapes, &components[id])?
+                            .map(|(rects, scale)| (derived::combine(&rects, &[], |a, _| a), scale)),
+                    ),
+                };
+                if gap_is_filled(cover.as_ref(), a, b) {
+                    continue;
+                }
             }
             let marker = spacing_marker(a.geometry.bounds()?, b.geometry.bounds()?, rule.value);
             out.push(Violation {
@@ -1457,17 +1485,12 @@ fn check_min_spacing(
 
 /// Whether the box spanning the closest approach of two rectangles of one
 /// merged orthogonal region is entirely covered by that region.
-fn gap_is_filled(
-    shapes: &[FlatShape],
-    component: &[usize],
-    a: &FlatShape,
-    b: &FlatShape,
-) -> Result<bool, DrcError> {
+fn gap_is_filled(cover: Option<&(Vec<Rect>, i64)>, a: &FlatShape, b: &FlatShape) -> bool {
     let (ShapeGeometry::Rect(a), ShapeGeometry::Rect(b)) = (&a.geometry, &b.geometry) else {
-        return Ok(false);
+        return false;
     };
-    let Some((rects, scale)) = decompose_orthogonal_component(shapes, component)? else {
-        return Ok(false);
+    let Some((rects, scale)) = cover else {
+        return false;
     };
     // The gap between two intervals, or their overlap when they have one.
     let between = |a: (i64, i64), b: (i64, i64)| {
@@ -1482,7 +1505,7 @@ fn gap_is_filled(
         max_x,
         max_y,
     };
-    Ok(scale_rect(gap, scale).is_some_and(|gap| rect_union_covers(&rects, gap)))
+    scale_rect(gap, *scale).is_some_and(|gap| rect_union_covers(rects, gap))
 }
 
 /// Unordered layer-pair key of a `spacing_table` cell, for grouping the

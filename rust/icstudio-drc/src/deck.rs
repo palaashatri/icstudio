@@ -171,6 +171,18 @@ impl RuleDeck {
         if !header_seen {
             return Err(DrcError::line(1, format!("missing {HEADER} header")));
         }
+        // A rule on a drawn layer with this number would see derived shapes.
+        if !deck.derived.is_empty()
+            && let Some(alias) = deck.layers.values().find(|layer| {
+                layer.layer == DERIVED_LAYER
+                    && !deck.derived.iter().any(|d| d.layer.name == layer.name)
+            })
+        {
+            return Err(DrcError(format!(
+                "layer '{}' uses number {DERIVED_LAYER}, which is reserved for derived layers",
+                alias.name
+            )));
+        }
         Ok(deck)
     }
 

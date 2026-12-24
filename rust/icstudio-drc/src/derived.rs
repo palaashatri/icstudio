@@ -92,11 +92,44 @@ pub(crate) fn size(rects: &[Rect], by: i64) -> Result<Vec<Rect>, DrcError> {
         max_x: acc.max_x.max(r.max_x),
         max_y: acc.max_y.max(r.max_y),
     });
-    // Shrinking a region is growing its complement and removing that.
     let margin = by.checked_neg().ok_or_else(overflow)?;
-    let frame = grow(&[bounds], margin.checked_mul(2).ok_or_else(overflow)?)?;
-    let outside = combine(&frame, &proper, |a, b| a && !b);
-    Ok(combine(&proper, &grow(&outside, margin)?, |a, b| a && !b))
+    let span = |low: i64, high: i64| i128::from(high) - i128::from(low);
+    let narrowest = span(bounds.min_x, bounds.max_x).min(span(bounds.min_y, bounds.max_y));
+    if 2 * i128::from(margin) >= narrowest {
+        return Ok(Vec::new());
+    }
+    // Work about the origin so the temporary frame cannot overflow for a
+    // region that sits near the edge of the coordinate range.
+    let middle = |low: i64, high: i64| ((i128::from(low) + i128::from(high)) / 2) as i64;
+    let (x, y) = (
+        middle(bounds.min_x, bounds.max_x),
+        middle(bounds.min_y, bounds.max_y),
+    );
+    let local = proper
+        .iter()
+        .map(|r| shift(r, -i128::from(x), -i128::from(y)))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Shrinking a region is growing its complement and removing that.
+    let frame = grow(
+        &[shift(&bounds, -i128::from(x), -i128::from(y))?],
+        margin.checked_mul(2).ok_or_else(overflow)?,
+    )?;
+    let outside = combine(&frame, &local, |a, b| a && !b);
+    combine(&local, &grow(&outside, margin)?, |a, b| a && !b)
+        .iter()
+        .map(|r| shift(r, i128::from(x), i128::from(y)))
+        .collect()
+}
+
+fn shift(rect: &Rect, x: i128, y: i128) -> Result<Rect, DrcError> {
+    let moved =
+        |value: i64, by: i128| i64::try_from(i128::from(value) + by).map_err(|_| overflow());
+    Ok(Rect {
+        min_x: moved(rect.min_x, x)?,
+        min_y: moved(rect.min_y, y)?,
+        max_x: moved(rect.max_x, x)?,
+        max_y: moved(rect.max_y, y)?,
+    })
 }
 
 fn grow(rects: &[Rect], by: i64) -> Result<Vec<Rect>, DrcError> {

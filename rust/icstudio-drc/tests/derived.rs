@@ -126,3 +126,48 @@ fn derive_errors_name_the_line() {
         assert_eq!(RuleDeck::compile(&deck).unwrap_err().0, expected);
     }
 }
+
+#[test]
+fn a_drawn_layer_cannot_alias_derived_layers() {
+    let deck = "ICSTUDIO_DRC\t1\nlayer\tA\t1\t0\nlayer\tP\t65535\t0\n";
+    RuleDeck::compile(deck).expect("the number is free without derivations");
+    let error = RuleDeck::compile(&format!("{deck}derive\tX\tor\tA\tA\n")).unwrap_err();
+    assert!(error.0.contains("layer 'P'"), "{error:?}");
+}
+
+#[test]
+fn eroding_at_the_edge_of_the_coordinate_range_does_not_overflow() {
+    let report = check(
+        &[(1, [i64::MAX - 100, 0, i64::MAX - 10, 100])],
+        "derive\tX\tsize\tA\t-6\nrule\tE\tempty\tX\n",
+    );
+    assert_eq!(markers(&report), [[i64::MAX - 94, 6, i64::MAX - 16, 94]]);
+}
+
+#[test]
+fn zero_area_geometry_is_refused_rather_than_dropped() {
+    let line = LayoutShape {
+        layer: 1,
+        datatype: 0,
+        geometry: Geometry::Rectangle(Rect {
+            min_x: 10,
+            min_y: 0,
+            max_x: 10,
+            max_y: 100,
+        }),
+    };
+    let cell = LayoutCell {
+        name: "TOP".to_string(),
+        shapes: vec![line],
+        instances: Vec::new(),
+    };
+    let layout = Layout {
+        name: "L".to_string(),
+        dbu_in_meters: 1e-9,
+        top: "TOP".to_string(),
+        cells: BTreeMap::from([("TOP".to_string(), cell)]),
+    };
+    let deck = "ICSTUDIO_DRC\t1\nlayer\tA\t1\t0\nderive\tX\tsize\tA\t0\n";
+    let error = run(&layout, &RuleDeck::compile(deck).unwrap()).unwrap_err();
+    assert!(error.0.contains("zero-area"), "{error:?}");
+}
