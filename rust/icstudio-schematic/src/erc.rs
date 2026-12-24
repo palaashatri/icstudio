@@ -8,6 +8,7 @@ use icstudio_connectivity::{
     Terminal, check as erc_check,
 };
 
+use crate::netlister::is_global_ground;
 use crate::{DeviceKind, Master, PinDirection, Schematic};
 
 /// Runs the default electrical rules over one schematic.
@@ -35,17 +36,18 @@ pub fn terminal_pin_name(master: &Master, index: usize) -> String {
 /// Electrical direction ERC assumes for one terminal.
 ///
 /// The schematic IR has no per-pin directions for primitives, so this is the
-/// device-class convention: a voltage or current source drives, a MOSFET
-/// gate receives, drain/source are bidirectional, and everything else is
-/// passive. A current source's pin 0 (`p`) is `Output`, mirroring the
-/// voltage source: ERC treats the source as driving its terminal net, and
-/// (again mirroring the voltage source, whose every pin is `Output`) the
-/// non-zero pin is `Output` too rather than inventing a per-pin split the
-/// IR does not carry.
+/// device-class convention: a voltage source drives its `p` terminal, a
+/// MOSFET gate receives, drain/source are bidirectional, and everything else
+/// is passive. A voltage source's `n` terminal and both current-source
+/// terminals are `Power`: they supply a level, so inputs there count as
+/// driven, but they do not contend with an output (series sources and a
+/// current bias on a rail are legal). [`erc_netlist`] makes every source
+/// terminal on global ground `Ground`.
 pub fn erc_pin_direction(master: &Master, index: usize) -> ErcDirection {
     match master {
+        Master::Primitive(DeviceKind::VoltageSource) if index == 0 => ErcDirection::Output,
         Master::Primitive(DeviceKind::VoltageSource)
-        | Master::Primitive(DeviceKind::CurrentSource) => ErcDirection::Output,
+        | Master::Primitive(DeviceKind::CurrentSource) => ErcDirection::Power,
         Master::Primitive(DeviceKind::Mosfet) => match index {
             1 => ErcDirection::Input,
             0 | 2 => ErcDirection::Bidirectional,
@@ -80,11 +82,16 @@ pub fn erc_netlist(schematic: &Schematic) -> ErcNetlist {
                 instance: instance.name().to_string(),
                 pin: pin.clone(),
             });
-            if let Ok(device_pin) = DevicePin::new(
-                instance.name(),
-                pin,
-                erc_pin_direction(instance.master(), index),
-            ) {
+            let mut direction = erc_pin_direction(instance.master(), index);
+            let is_source = matches!(
+                instance.master(),
+                Master::Primitive(DeviceKind::VoltageSource | DeviceKind::CurrentSource)
+            );
+            // Sources share ground as their reference; none of them drives it.
+            if is_source && is_global_ground(net) {
+                direction = ErcDirection::Ground;
+            }
+            if let Ok(device_pin) = DevicePin::new(instance.name(), pin, direction) {
                 pins.insert(device_pin);
             }
         }

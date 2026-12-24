@@ -141140,8 +141140,8 @@ END LIBRARY
         let current = Master::Primitive(DeviceKind::CurrentSource);
         assert_eq!(terminal_pin_name(&current, 0), "p");
         assert_eq!(terminal_pin_name(&current, 1), "n");
-        assert_eq!(erc_pin_direction(&current, 0), ErcPinDirection::Output);
-        assert_eq!(erc_pin_direction(&current, 1), ErcPinDirection::Output);
+        assert_eq!(erc_pin_direction(&current, 0), ErcPinDirection::Power);
+        assert_eq!(erc_pin_direction(&current, 1), ErcPinDirection::Power);
         let subcircuit = Master::Subcircuit("inv".to_string());
         assert_eq!(terminal_pin_name(&subcircuit, 3), "t3");
         assert_eq!(erc_pin_direction(&subcircuit, 0), ErcPinDirection::Passive);

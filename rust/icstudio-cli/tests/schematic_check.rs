@@ -43,3 +43,31 @@ fn check_reports_floating_pins_and_fails_on_errors() {
     let _ = std::fs::remove_dir_all(&project);
     let _ = std::fs::remove_file(&netlist);
 }
+
+/// Shared ground, series sources and a current bias on a rail are all legal.
+#[test]
+fn check_accepts_ordinary_source_hookups() {
+    let project = std::env::temp_dir().join(format!("icstudio-erc-ok-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&project);
+    let netlist = project.with_extension("cdl");
+    std::fs::write(
+        &netlist,
+        "*.SUBCKT top\nVDD vdd 0 1.8\nVIN in 0 0.9\nVSHIFT up in 0.1\nIB vdd bias 1u\n\
+         M1 bias up 0 0 nmos W=1u L=1u\nM2 vdd bias 0 0 nmos W=1u L=1u\n*.ENDS top\n",
+    )
+    .unwrap();
+
+    let (code, text) = icstudio(&project, &["project", "create", "--name", "p"]);
+    assert_eq!(code, 0, "{text}");
+    let input = netlist.to_str().unwrap();
+    let import = ["schematic", "import", "--input", input, "--format", "cdl"];
+    let (code, text) = icstudio(&project, &import);
+    assert_eq!(code, 0, "{text}");
+
+    let (code, text) = icstudio(&project, &["schematic", "check", "--name", "top"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("\"errors\":0"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_file(&netlist);
+}
