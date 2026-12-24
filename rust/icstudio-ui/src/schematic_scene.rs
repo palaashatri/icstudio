@@ -3093,9 +3093,13 @@ fn route_nets(
         // obstacles for this net.
         let endpoint_instances: BTreeSet<usize> = pins.iter().map(|(index, _)| *index).collect();
         let obstacles = inflated_obstacles(instances, &endpoint_instances);
-        let obstructed = net_segments
-            .iter()
-            .any(|segment| polyline_crosses_obstacles(&[segment.from, segment.to], &obstacles));
+        // Running along another net's wire reads as a short, so it is as
+        // much an obstruction as crossing a box.
+        let occupied: Vec<(Point, Point)> = wires.iter().map(|w| (w.from, w.to)).collect();
+        let obstructed = net_segments.iter().any(|segment| {
+            polyline_crosses_obstacles(&[segment.from, segment.to], &obstacles)
+                || segment_overlaps_occupied(segment.from, segment.to, &occupied)
+        });
         if !obstructed {
             if min_y != max_y {
                 used_trunks.push((trunk_x, min_y, max_y));
@@ -3106,7 +3110,6 @@ fn route_nets(
 
         // Reroute as a pin-to-pin chain; keep the bus-lane route (and its
         // warnings) when any link falls back.
-        let occupied: Vec<(Point, Point)> = wires.iter().map(|w| (w.from, w.to)).collect();
         let mut chain = Vec::new();
         let mut chain_warnings = Vec::new();
         for pair in pins.windows(2) {
@@ -3117,15 +3120,13 @@ fn route_nets(
                 "net '{net}' pin '{}' {} to '{}' {}",
                 instances[from_index].name, from_pin.index, instances[to_index].name, to_pin.index
             );
-            let mut local_occupied = occupied.clone();
-            local_occupied.extend(chain.iter().map(|w: &WireSegment| (w.from, w.to)));
             let (points, warning) = route_between_with_congestion(
                 instances,
                 from_pin.position,
                 to_pin.position,
                 &pair_endpoints,
                 orthogonal_wire_points(from_pin.position, to_pin.position),
-                &local_occupied,
+                &occupied,
                 &context,
             );
             if let Some(warning) = warning {
@@ -3289,7 +3290,10 @@ fn route_between_with_congestion(
         return (fallback, None);
     }
     let obstacles = inflated_obstacles(instances, excluded);
-    if !polyline_crosses_obstacles(&fallback, &obstacles) {
+    let shares_a_wire = fallback
+        .windows(2)
+        .any(|pair| segment_overlaps_occupied(pair[0], pair[1], occupied));
+    if !shares_a_wire && !polyline_crosses_obstacles(&fallback, &obstacles) {
         return (fallback, None);
     }
     match astar_route_with_congestion(from, to, &obstacles, occupied, ROUTE_EXPANSION_CAP) {
@@ -3541,7 +3545,8 @@ fn astar_route_with_congestion(
             let congestion = if !occupied.is_empty()
                 && segment_overlaps_occupied(current_point, next_point, occupied)
             {
-                24.0
+                // Dearer than any sensible detour; a crossing costs nothing.
+                20.0 * ROUTE_GRID_STEP
             } else {
                 0.0
             };
@@ -4067,6 +4072,41 @@ mod tests {
             }
             assert_eq!(at("d").y > at("s").y, drain_below_source, "{model}");
             assert_eq!(at("b").y, at("g").y);
+        }
+    }
+
+    #[test]
+    fn wires_of_different_nets_never_share_a_segment() {
+        let parts = [
+            ("VDD", DeviceKind::VoltageSource, "vdd 0", "1.8", (0, 0)),
+            ("VIN", DeviceKind::VoltageSource, "in 0", "0.9", (0, 200)),
+            ("MP", DeviceKind::Mosfet, "out in vdd vdd", "pmos", (350, 0)),
+            ("MN", DeviceKind::Mosfet, "out in 0 0", "nmos", (350, 200)),
+            ("CL", DeviceKind::Capacitor, "out 0", "10f", (650, 200)),
+        ];
+        let mut schematic = Schematic::new("inverter").expect("schematic");
+        for (name, kind, nets, value, at) in parts {
+            let nets = nets.split(' ').map(String::from).collect();
+            let instance = Instance::primitive(name, kind, nets, value).expect(name);
+            schematic = schematic
+                .with_instance(instance)
+                .expect("add")
+                .with_position(name, at)
+                .expect("position");
+        }
+        let scene = SchematicScene::layout(&schematic);
+        let wires = scene.wires();
+        for (index, a) in wires.iter().enumerate() {
+            for b in &wires[index + 1..] {
+                assert!(
+                    a.net == b.net || !segment_overlaps_occupied(a.from, a.to, &[(b.from, b.to)]),
+                    "nets '{}' and '{}' share {:?}-{:?}",
+                    a.net,
+                    b.net,
+                    a.from,
+                    a.to
+                );
+            }
         }
     }
 
