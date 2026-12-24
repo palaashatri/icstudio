@@ -2515,15 +2515,17 @@ fn layout_instances(
             };
             let master = instance.master().text();
             let orientation = schematic.orientation(instance.name());
-            // A stored symbol draws itself; the built-in transistor glyph
-            // needs its pins where it draws the leads.
-            let pmos = (SymbolKind::of(&master) == SymbolKind::Mosfet
-                && !bound.contains_key(instance.name()))
-            .then(|| is_pmos_model(instance.model_or_value()));
-            let pins = layout_pins(instance.terminals(), rect, orientation, pmos);
+            // A stored symbol draws itself; the built-in transistor glyph,
+            // also the fallback for an undrawable symbol, needs its pins
+            // where it draws the leads.
+            let mut pins = layout_pins(instance.terminals(), rect, orientation, None);
             let stored_shapes = bound
                 .get(instance.name())
                 .and_then(|symbol| stored_symbol_shapes(symbol, &pins, rect, orientation));
+            if stored_shapes.is_none() && SymbolKind::of(&master) == SymbolKind::Mosfet {
+                let pmos = Some(is_pmos_model(instance.model_or_value()));
+                pins = layout_pins(instance.terminals(), rect, orientation, pmos);
+            }
             SceneInstance {
                 name: instance.name().to_string(),
                 symbol: SymbolKind::of(&master),
@@ -2894,6 +2896,10 @@ fn qualifying_bus_runs(terminals: &[String]) -> Vec<BusRun> {
 /// vertical bar for Left/Right runs, a horizontal bar for the
 /// Top/Bottom runs a quarter turn produces.
 fn bus_glyphs_for_instance(instance: &SceneInstance) -> Vec<SceneBusGlyph> {
+    // The built-in transistor spreads adjacent terminals over its sides.
+    if instance.symbol == SymbolKind::Mosfet && instance.stored_shapes.is_none() {
+        return Vec::new();
+    }
     let terminals: Vec<String> = instance
         .pins
         .iter()
@@ -3092,7 +3098,11 @@ fn route_nets(
         // boxes (which contain the anchors and the nearby lane) are not
         // obstacles for this net.
         let endpoint_instances: BTreeSet<usize> = pins.iter().map(|(index, _)| *index).collect();
-        let obstacles = inflated_obstacles(instances, &endpoint_instances);
+        let mut obstacles = inflated_obstacles(instances, &endpoint_instances);
+        // Touching another net's pin reads as a connection to it, on the
+        // net's own instances too.
+        let foreign = foreign_pins(instances, net);
+        obstacles.extend_from_slice(&foreign);
         // Running along another net's wire reads as a short, so it is as
         // much an obstruction as crossing a box.
         let occupied: Vec<(Point, Point)> = wires.iter().map(|w| (w.from, w.to)).collect();
@@ -3120,11 +3130,12 @@ fn route_nets(
                 "net '{net}' pin '{}' {} to '{}' {}",
                 instances[from_index].name, from_pin.index, instances[to_index].name, to_pin.index
             );
+            let mut obstacles = inflated_obstacles(instances, &pair_endpoints);
+            obstacles.extend_from_slice(&foreign);
             let (points, warning) = route_between_with_congestion(
-                instances,
+                &obstacles,
                 from_pin.position,
                 to_pin.position,
-                &pair_endpoints,
                 orthogonal_wire_points(from_pin.position, to_pin.position),
                 &occupied,
                 &context,
@@ -3151,6 +3162,14 @@ fn route_nets(
             }
         }
         if chain_warnings.is_empty() {
+            if chain
+                .iter()
+                .any(|segment| segment_overlaps_occupied(segment.from, segment.to, &occupied))
+            {
+                warnings.push(format!(
+                    "net '{net}' runs along another net's wire; they are not connected"
+                ));
+            }
             extend_unsuppressed(&mut wires, chain);
         } else {
             warnings.extend(chain_warnings);
@@ -3181,6 +3200,23 @@ fn inflated_obstacles(instances: &[SceneInstance], excluded: &BTreeSet<usize>) -
         .enumerate()
         .filter(|(index, _)| !excluded.contains(index))
         .map(|(_, instance)| inflated_rect(instance.rect))
+        .collect()
+}
+
+/// A small blocked square on every pin that is not on `net`.
+fn foreign_pins(instances: &[SceneInstance], net: &str) -> Vec<Rect> {
+    instances
+        .iter()
+        .flat_map(|instance| &instance.pins)
+        .filter(|pin| pin.terminal != net)
+        .map(|pin| {
+            Rect::new(
+                pin.position.x - PIN_RADIUS,
+                pin.position.y - PIN_RADIUS,
+                2.0 * PIN_RADIUS,
+                2.0 * PIN_RADIUS,
+            )
+        })
         .collect()
 }
 
@@ -3274,14 +3310,14 @@ fn route_between(
     fallback: Vec<Point>,
     context: &str,
 ) -> (Vec<Point>, Option<String>) {
-    route_between_with_congestion(instances, from, to, excluded, fallback, &[], context)
+    let obstacles = inflated_obstacles(instances, excluded);
+    route_between_with_congestion(&obstacles, from, to, fallback, &[], context)
 }
 
 fn route_between_with_congestion(
-    instances: &[SceneInstance],
+    obstacles: &[Rect],
     from: Point,
     to: Point,
-    excluded: &BTreeSet<usize>,
     fallback: Vec<Point>,
     occupied: &[(Point, Point)],
     context: &str,
@@ -3289,14 +3325,13 @@ fn route_between_with_congestion(
     if from == to {
         return (fallback, None);
     }
-    let obstacles = inflated_obstacles(instances, excluded);
     let shares_a_wire = fallback
         .windows(2)
         .any(|pair| segment_overlaps_occupied(pair[0], pair[1], occupied));
-    if !shares_a_wire && !polyline_crosses_obstacles(&fallback, &obstacles) {
+    if !shares_a_wire && !polyline_crosses_obstacles(&fallback, obstacles) {
         return (fallback, None);
     }
-    match astar_route_with_congestion(from, to, &obstacles, occupied, ROUTE_EXPANSION_CAP) {
+    match astar_route_with_congestion(from, to, obstacles, occupied, ROUTE_EXPANSION_CAP) {
         Ok(points) => (points, None),
         Err(failure) => (
             fallback,
@@ -4072,6 +4107,47 @@ mod tests {
             }
             assert_eq!(at("d").y > at("s").y, drain_below_source, "{model}");
             assert_eq!(at("b").y, at("g").y);
+        }
+    }
+
+    #[test]
+    fn no_wire_touches_a_pin_of_another_net() {
+        let inverter = [
+            ("VDD", DeviceKind::VoltageSource, "vdd 0", "1.8"),
+            ("VIN", DeviceKind::VoltageSource, "in 0", "0.9"),
+            ("MP", DeviceKind::Mosfet, "out in vdd vdd", "pmos"),
+            ("MN", DeviceKind::Mosfet, "out in 0 0", "nmos"),
+            ("CL", DeviceKind::Capacitor, "out 0", "10f"),
+        ];
+        let cross_coupled = [
+            ("M0", DeviceKind::Mosfet, "c a vdd vdd", "pmos"),
+            ("M1", DeviceKind::Mosfet, "a c vdd vdd", "pmos"),
+        ];
+        for parts in [&inverter[..], &cross_coupled[..]] {
+            let mut schematic = Schematic::new("auto").expect("schematic");
+            for (name, kind, nets, value) in parts {
+                let nets = nets.split(' ').map(String::from).collect();
+                let instance = Instance::primitive(*name, *kind, nets, *value).expect("part");
+                schematic = schematic.with_instance(instance).expect("add");
+            }
+            let scene = SchematicScene::layout(&schematic);
+            for pin in scene.instances().iter().flat_map(|i| &i.pins) {
+                let Point { x, y } = pin.position;
+                for wire in scene.wires().iter().filter(|w| w.net != pin.terminal) {
+                    let (a, b) = (wire.from, wire.to);
+                    let touches = x >= a.x.min(b.x) - 1.0
+                        && x <= a.x.max(b.x) + 1.0
+                        && y >= a.y.min(b.y) - 1.0
+                        && y <= a.y.max(b.y) + 1.0;
+                    assert!(
+                        !touches,
+                        "net '{}' touches a '{}' pin at {x},{y}: {a:?}-{b:?}; {:?}",
+                        wire.net,
+                        pin.terminal,
+                        scene.warnings()
+                    );
+                }
+            }
         }
     }
 
@@ -4979,9 +5055,9 @@ mod tests {
             .expect("add R3")
             .with_position("R1", (0, 0))
             .expect("position R1")
-            .with_position("R2", (400, 100))
+            .with_position("R2", (0, 200))
             .expect("position R2")
-            .with_position("R3", (800, 200))
+            .with_position("R3", (0, 400))
             .expect("position R3");
         let scene = SchematicScene::layout(&bus);
         let n_segments: Vec<&WireSegment> = scene
@@ -5158,12 +5234,11 @@ mod tests {
         );
 
         // Unobstructed two-pin bus lane: both trunk junctions, in
-        // anchor order (the first pin's junction first). Lane x is
-        // the pins' midpoint 224 canvas minus the lane-0 spread of
-        // 5, snapped to IR (200, 50) / (200, 150).
+        // anchor order (the first pin's junction first). The two pins
+        // face each other, so the lane between them passes no pin.
         let plain = Schematic::new("ordered-buslane")
             .expect("schematic")
-            .with_instance(resistor("R1", &["n", "a"]))
+            .with_instance(resistor("R1", &["a", "n"]))
             .expect("add R1")
             .with_instance(resistor("R2", &["n", "b"]))
             .expect("add R2")
@@ -5173,8 +5248,8 @@ mod tests {
             .expect("position R2");
         let scene = SchematicScene::layout(&plain);
         assert_eq!(
-            scene.routed_bends_for_pair(&(pin_ref("R1", 0), pin_ref("R2", 0))),
-            [(200, 50), (200, 150)]
+            scene.routed_bends_for_pair(&(pin_ref("R1", 1), pin_ref("R2", 0))),
+            [(300, 50), (300, 150)]
         );
     }
 
