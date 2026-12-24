@@ -289,6 +289,13 @@ impl MarkerDb {
         self.markers.iter().find(|marker| marker.id == id)
     }
 
+    /// Drops every marker of one source, before a fresh run replaces them.
+    /// Tags and waivers are keyed by content, so an identical marker that
+    /// comes back keeps its review state.
+    pub fn remove_source(&mut self, source: MarkerSource) {
+        self.markers.retain(|marker| marker.source != source);
+    }
+
     /// Imports one DRC report; violations become error markers.
     pub fn import_drc(&mut self, report: &DrcReport, run: RunProvenance) {
         for violation in &report.violations {

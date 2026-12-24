@@ -3307,6 +3307,15 @@ struct SignoffReadout {
     summary: String,
     /// Deterministic run id of the persisted report, when Persist was on.
     persisted_run: Option<String>,
+    /// A DRC run's violations, on their way to the marker browser.
+    drc_markers: Option<DrcMarkers>,
+}
+
+/// One DRC run's report, keyed like its persisted form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DrcMarkers {
+    run_id: String,
+    report_json: String,
 }
 
 /// Parses the Simulation section's run-only parameter overrides field.
@@ -25263,7 +25272,10 @@ impl Workbench {
             None => console_params,
         };
         match self.execute_signoff(rules_path, deck_text) {
-            Ok(readout) => {
+            Ok(mut readout) => {
+                if let Some(run) = readout.drc_markers.take() {
+                    self.show_drc_markers(&run);
+                }
                 let console_kind = format!("signoff.{}", readout.tool.cli_name());
                 let console_summary = readout.summary.clone();
                 let persisted = readout.persisted_run.is_some();
@@ -25288,6 +25300,31 @@ impl Workbench {
                     &message,
                 );
             }
+        }
+    }
+
+    /// Replaces the DRC markers with a run's violations, and brings the
+    /// marker browser forward when there are any.
+    fn show_drc_markers(&mut self, run: &DrcMarkers) {
+        let report = match icstudio_drc::DrcReport::from_json(&run.report_json) {
+            Ok(report) => report,
+            Err(error) => {
+                self.last_error = Some(error.0);
+                return;
+            }
+        };
+        self.markers.remove_source(MarkerSource::Drc);
+        self.marker_selected = None;
+        self.markers.import_drc(
+            &report,
+            RunProvenance {
+                run_id: run.run_id.clone(),
+                revision: self.marker_revision(),
+            },
+        );
+        self.marker_layout = Some(report.layout.clone());
+        if !report.violations.is_empty() {
+            self.workspace.activate(PanelKind::Markers);
         }
     }
 
@@ -25430,6 +25467,7 @@ impl Workbench {
             }
         };
 
+        let mut drc_markers = None;
         let (summary, persisted_run) = match tool {
             SignoffTool::Drc => {
                 let deck = icstudio_drc::RuleDeck::compile(&deck_text)
@@ -25442,15 +25480,19 @@ impl Workbench {
                     report.checked_shapes
                 );
                 let report_text = report.to_json();
+                // `layout_bytes` are the exact bytes the engine ran on
+                // (see `signoff_stored_layout` above).
+                let run_id = drc_signoff_run_id(&layout_name, &deck_text, &layout_bytes);
                 let persisted_run = if persist {
-                    // `layout_bytes` are the exact bytes the engine
-                    // ran on (see `signoff_stored_layout` above).
-                    let run_id = drc_signoff_run_id(&layout_name, &deck_text, &layout_bytes);
                     persist_signoff_report(&root, "drc", &run_id, &report_text)?;
-                    Some(run_id)
+                    Some(run_id.clone())
                 } else {
                     None
                 };
+                drc_markers = Some(DrcMarkers {
+                    run_id,
+                    report_json: report_text,
+                });
                 (summary, persisted_run)
             }
             SignoffTool::Lvs => {
@@ -25517,6 +25559,7 @@ impl Workbench {
             tool,
             summary,
             persisted_run,
+            drc_markers,
         })
     }
 
@@ -141881,6 +141924,39 @@ END LIBRARY
         })
         .unwrap();
         // Persist defaults off: nothing is written under .icstudio/drc.
+        assert!(!root.path().join(".icstudio/drc").exists());
+    }
+
+    #[gpui_kit::test]
+    fn signoff_drc_run_lists_its_violations_as_markers(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, deck) = signoff_drc_project();
+        let clean = signoff_write_file(&root, "clean.deck", &SIGNOFF_DRC_DECK.replace("10", "5"));
+        let workbench = Workbench::open_layout(root.path(), "drcchip").expect("open layout");
+        let (window, content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            type_into(window, cx, "inspector-signoff-rules-input", &deck);
+            window.click("inspector-signoff-run-button", cx);
+            // Running twice must not double the list.
+            window.click("inspector-signoff-run-button", cx);
+        })
+        .unwrap();
+        content.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.markers.len(), 1);
+            assert_eq!(workbench.marker_layout.as_deref(), Some("drcchip"));
+        });
+
+        // A clean run clears what the earlier one listed.
+        cx.update_window(window, |_, window, cx| {
+            window.click("inspector-signoff-rules-input", cx);
+            window.press("ctrl-a", cx);
+            window.input(&clean, cx);
+            window.click("inspector-signoff-run-button", cx);
+        })
+        .unwrap();
+        content.read_with(cx, |workbench, _| assert!(workbench.markers.is_empty()));
         assert!(!root.path().join(".icstudio/drc").exists());
     }
 
