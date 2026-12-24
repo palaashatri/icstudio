@@ -98,7 +98,7 @@ Commands:\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
 \x20 results stats --path PATH --run ID\n\
-\x20 results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst] [--analog]\n\
+\x20 results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst|csv] [--analog]\n\
 \x20 results import --path PATH --input FILE [--format vcd|fst]\n\
 \x20 lef inspect --input FILE\n\
 \x20 lef emit --input FILE --output FILE\n\
@@ -22657,6 +22657,7 @@ impl ResultsImportFormat {
 enum ResultsExportFormat {
     Vcd,
     Fst,
+    Csv,
 }
 
 impl ResultsExportFormat {
@@ -22664,6 +22665,7 @@ impl ResultsExportFormat {
         match self {
             ResultsExportFormat::Vcd => "vcd",
             ResultsExportFormat::Fst => "fst",
+            ResultsExportFormat::Csv => "csv",
         }
     }
 
@@ -22671,8 +22673,9 @@ impl ResultsExportFormat {
         match text {
             "vcd" => Ok(ResultsExportFormat::Vcd),
             "fst" => Ok(ResultsExportFormat::Fst),
+            "csv" => Ok(ResultsExportFormat::Csv),
             other => Err(usage(format!(
-                "unknown results export format '{other}'; expected 'vcd|fst'"
+                "unknown results export format '{other}'; expected 'vcd|fst|csv'"
             ))),
         }
     }
@@ -22744,7 +22747,7 @@ fn results_export_fst_analog_bytes(
 /// percentiles, sample standard deviation; see
 /// [`bounded_result_stats_json`] for the failure and bounding rules).
 ///
-/// `export [--threshold N] [--format vcd|fst] [--analog]` (default
+/// `export [--threshold N] [--format vcd|fst|csv] [--analog]` (default
 /// `vcd`) writes the stored run digitized by
 /// `float_signals_to_vcd_trace` at the caller's threshold or each
 /// signal's midpoint, so without `--analog` both formats are
@@ -22768,7 +22771,9 @@ fn results_export_fst_analog_bytes(
 /// `{"output":<as given>,"signals":N,"samples":N,"bytes":N}` unchanged
 /// whether `--format` is omitted or `vcd`, and the same shape with a
 /// `"format":"fst"` member after `output` for a threshold-digital FST
-/// export or `"format":"fst-analog"` for an analog FST export.
+/// export or `"format":"fst-analog"` for an analog FST export. `csv` writes
+/// the stored values with `write_csv` and reports `"format":"csv"`; it
+/// takes no `--threshold`.
 ///
 /// `import [--format vcd|fst]` (default `vcd`) reads a VCD file through
 /// `icstudio_results::read_vcd` or an FST file through
@@ -22844,6 +22849,11 @@ fn results_command(
                      analog export writes stored values directly with no threshold digitization",
                 ));
             }
+            if export_format == ResultsExportFormat::Csv && threshold.is_some() {
+                return Err(usage(
+                    "results export --threshold applies to vcd and fst; csv writes stored values",
+                ));
+            }
             if analog && export_format != ResultsExportFormat::Fst {
                 return Err(usage("results export --analog requires --format fst"));
             }
@@ -22864,6 +22874,7 @@ fn results_command(
                     results_export_fst_analog_bytes(&results, &run)?
                 }
                 ResultsExportFormat::Fst => results_export_fst_bytes(&results, threshold, &run)?,
+                ResultsExportFormat::Csv => icstudio_results::write_csv(&results).into_bytes(),
             };
             let destination = resolve(root, &output);
             if let Some(parent) = destination.parent()
@@ -22895,7 +22906,7 @@ fn results_command(
                     samples,
                     bytes.len()
                 )?,
-                ResultsExportFormat::Fst => writeln!(
+                ResultsExportFormat::Fst | ResultsExportFormat::Csv => writeln!(
                     out,
                     "{{\"output\":{},\"format\":{},\"signals\":{},\"samples\":{},\"bytes\":{}}}",
                     json_string(&output),
@@ -24477,7 +24488,7 @@ mod tests {
             "results list --path PATH",
             "results show --path PATH --run ID",
             "results stats --path PATH --run ID",
-            "results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst] [--analog]",
+            "results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst|csv] [--analog]",
             "results import --path PATH --input FILE [--format vcd|fst]",
             "drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]",
             "lvs run --path PATH --layout NAME --schematic NAME (--rules FILE | --rules-from-cifintech FILE) [--persist]",
@@ -61941,6 +61952,29 @@ END DESIGN
         assert_eq!(value_at(&thresholded_fst, "top.v(out)", 30.0), 1.0);
         assert_eq!(value_at(&thresholded_fst, "top.v(out)", 40.0), 0.0);
 
+        // CSV writes the stored values, and takes no threshold.
+        let csv = [
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "sine-run",
+            "--output",
+            "waves/sine.csv",
+            "--format",
+            "csv",
+        ];
+        let csv = [&["--project-root", path.as_str()][..], &csv].concat();
+        let (status, out, err) = run_capture(&csv);
+        assert_eq!(status, 0, "{err}");
+        assert!(out.contains("\"format\":\"csv\""), "{out}");
+        let text = std::fs::read_to_string(root.join("waves").join("sine.csv")).expect("csv");
+        assert!(text.starts_with("axis,"), "{text}");
+        let (status, _, err) = run_capture(&[&csv[..], &["--threshold", "1"]].concat());
+        assert_eq!(status, 1);
+        assert!(err.contains("--threshold applies to vcd and fst"), "{err}");
+
         // An unknown format is a usage error listing `vcd|fst`, and
         // writes nothing.
         let (status, out, err) = run_capture(&[
@@ -61961,7 +61995,7 @@ END DESIGN
         assert!(out.is_empty());
         assert!(
             err.starts_with(
-                "icstudio: unknown results export format 'elf'; expected 'vcd|fst'\n\n"
+                "icstudio: unknown results export format 'elf'; expected 'vcd|fst|csv'\n\n"
             ),
             "{err}"
         );
