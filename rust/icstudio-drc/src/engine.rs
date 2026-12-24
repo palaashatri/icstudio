@@ -1455,7 +1455,7 @@ fn check_min_spacing(
                             .map(|(rects, scale)| (derived::combine(&rects, &[], |a, _| a), scale)),
                     ),
                 };
-                if gap_is_filled(cover.as_ref(), a, b) {
+                if gap_is_filled(cover.as_ref(), a, b, rule.value)? {
                     continue;
                 }
             }
@@ -1483,29 +1483,47 @@ fn check_min_spacing(
     Ok(())
 }
 
-/// Whether the box spanning the closest approach of two rectangles of one
-/// merged orthogonal region is entirely covered by that region.
-fn gap_is_filled(cover: Option<&(Vec<Rect>, i64)>, a: &FlatShape, b: &FlatShape) -> bool {
-    let (ShapeGeometry::Rect(a), ShapeGeometry::Rect(b)) = (&a.geometry, &b.geometry) else {
-        return false;
-    };
+/// Whether two shapes of one merged orthogonal region have only that region
+/// between them wherever they come within `value` of each other.
+fn gap_is_filled(
+    cover: Option<&(Vec<Rect>, i64)>,
+    a: &FlatShape,
+    b: &FlatShape,
+    value: i64,
+) -> Result<bool, DrcError> {
     let Some((rects, scale)) = cover else {
-        return false;
+        return Ok(false);
+    };
+    let (Some(a), Some(b)) = (
+        decompose_shape_scaled(&a.geometry, *scale)?,
+        decompose_shape_scaled(&b.geometry, *scale)?,
+    ) else {
+        return Ok(false);
     };
     // The gap between two intervals, or their overlap when they have one.
     let between = |a: (i64, i64), b: (i64, i64)| {
         let (x, y) = (a.0.max(b.0), a.1.min(b.1));
-        (x.min(y), x.max(y))
+        (x.min(y), x.max(y), (i128::from(x) - i128::from(y)).max(0))
     };
-    let (min_x, max_x) = between((a.min_x, a.max_x), (b.min_x, b.max_x));
-    let (min_y, max_y) = between((a.min_y, a.max_y), (b.min_y, b.max_y));
-    let gap = Rect {
-        min_x,
-        min_y,
-        max_x,
-        max_y,
-    };
-    scale_rect(gap, *scale).is_some_and(|gap| rect_union_covers(rects, gap))
+    let limit = i128::from(value).saturating_mul(i128::from(*scale));
+    let limit = limit.saturating_mul(limit);
+    Ok(a.iter().all(|a| {
+        b.iter().all(|b| {
+            let (min_x, max_x, dx) = between((a.min_x, a.max_x), (b.min_x, b.max_x));
+            let (min_y, max_y, dy) = between((a.min_y, a.max_y), (b.min_y, b.max_y));
+            let apart = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+            apart >= limit
+                || rect_union_covers(
+                    rects,
+                    Rect {
+                        min_x,
+                        min_y,
+                        max_x,
+                        max_y,
+                    },
+                )
+        })
+    }))
 }
 
 /// Unordered layer-pair key of a `spacing_table` cell, for grouping the

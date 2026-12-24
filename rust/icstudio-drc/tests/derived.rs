@@ -171,3 +171,38 @@ fn zero_area_geometry_is_refused_rather_than_dropped() {
     let error = run(&layout, &RuleDeck::compile(deck).unwrap()).unwrap_err();
     assert!(error.0.contains("zero-area"), "{error:?}");
 }
+
+#[test]
+fn abutting_polygons_and_paths_are_not_a_notch_either() {
+    let deck = "ICSTUDIO_DRC\t1\nlayer\tA\t1\t0\nrule\tS\tmin_spacing\tA\tA\t15\n";
+    let polygon = |x: i64| Geometry::Polygon(vec![(x, 0), (x + 10, 0), (x + 10, 50), (x, 50)]);
+    let path = |x: i64| Geometry::Path {
+        points: vec![(x + 5, 0), (x + 5, 50)],
+        width: 10,
+    };
+    for geometries in [
+        [polygon(0), polygon(10), polygon(20)],
+        [path(0), path(10), path(20)],
+    ] {
+        let cell = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: geometries
+                .into_iter()
+                .map(|geometry| LayoutShape {
+                    layer: 1,
+                    datatype: 0,
+                    geometry,
+                })
+                .collect(),
+            instances: Vec::new(),
+        };
+        let layout = Layout {
+            name: "L".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells: BTreeMap::from([("TOP".to_string(), cell)]),
+        };
+        let report = run(&layout, &RuleDeck::compile(deck).unwrap()).unwrap();
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+    }
+}
