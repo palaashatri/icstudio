@@ -41,7 +41,8 @@
       "status": "in-progress",
       "evidence": [
         "Implemented locally at 0a5807d: schematic IR, hierarchical netlister with global ground 0/gnd!/vdd! preservation (7ecf9da), native SPICE OP/DC/AC with SparseLU default, shared run manifest (manifest_equivalence), CLI/MCP/GUI schematic open, IEEE symbols, OP annotations, and interactive Wire net-merge (#23, verified in GUI at 0a5807d)",
-        "Remaining for acceptance: cross-platform GitHub Actions CI run on b55be11..0a5807d (including #46 SPICE tolerances), graphical symbol-editor UX beyond schematic rendering, and a new accepted checkpoint"
+        "Cross-platform CI (Windows, macOS, Linux, plus installer verification) passed on ba8c895, which contains 0a5807d (run 50838088303). The workbench symbol editor (f9435d1) edits pins and rectangles through inspector fields, and a single GUI run now persists a manifest byte-identical to CLI simulate --persist (e31ae10)",
+        "Remaining for acceptance: the Windows debug desktop build overflows its stack at launch (PR #57), the Level-1 PMOS body effect has the wrong sign for cards with GAMMA (PR #60), green cross-platform CI with both fixes, and a new accepted checkpoint"
       ]
     },
     {

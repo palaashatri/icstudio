@@ -163,7 +163,7 @@
         "icstudio-schematic/tests/schematic.rs, durable.rs, diff.rs, concurrency.rs, symbol.rs; icstudio-ui tests pass locally at 0a5807d"
       ],
       "limitations": [
-        "No interactive graphical Symbol Editor canvas in icstudio-ui; no bus vector expansion (b<0:2>) or inherited netSet expressions"
+        "The symbol editor edits pins and rectangles through inspector fields, with no drag or draw tools; no bus vector expansion (b<0:2>) or inherited netSet expressions"
       ]
     },
     {
