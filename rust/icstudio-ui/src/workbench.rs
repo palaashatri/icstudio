@@ -10820,7 +10820,7 @@ fn run_simulation_with_parameter_overrides(
         &models,
         &request.analysis,
         icstudio_spice::AccuracyMode::Moderate,
-        false,
+        request.persist,
         request.solver,
         request.adaptive,
         request.temperature_k,
@@ -13011,6 +13011,9 @@ struct SchematicCanvas {
     /// value sets this toggle from it on load application (see
     /// [`Workbench::show_experiment`]).
     simulation_corners_persist: bool,
+    /// Whether the next single Simulate writes its run manifest under the
+    /// shared results root, as CLI `simulate --persist` does. Session-only.
+    simulation_persist: bool,
     /// Last Monte Carlo readout of the Simulation section; `None` until
     /// a run completes. Kept (not cleared) by a later whole-action input
     /// failure, and replaced only by the next completed run -- see
@@ -18730,6 +18733,7 @@ impl Workbench {
             simulation_controls: SimulationControls::default(),
             simulation_corners: None,
             simulation_corners_persist: false,
+            simulation_persist: false,
             simulation_monte_carlo: None,
             simulation_monte_carlo_persist: false,
             simulation_yield: None,
@@ -18844,6 +18848,7 @@ impl Workbench {
                 simulation_controls: SimulationControls::default(),
                 simulation_corners: None,
                 simulation_corners_persist: false,
+                simulation_persist: false,
                 simulation_monte_carlo: None,
                 simulation_monte_carlo_persist: false,
                 simulation_yield: None,
@@ -24404,6 +24409,13 @@ impl Workbench {
         }
     }
 
+    /// Toggles whether the next single Simulate persists its run.
+    fn toggle_simulation_persist(&mut self) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_persist = !canvas.simulation_persist;
+        }
+    }
+
     /// Toggles whether the next corners sweep persists each successfully
     /// measured corner (the Persist chip on its micro-row below the
     /// corners row, `inspector-simulate-corners-persist-toggle`, in the adaptive
@@ -27093,7 +27105,12 @@ impl Workbench {
                 _ => controls.request(&name),
             }
         }
-        .with_temperature_k(temperature_k);
+        .with_temperature_k(temperature_k)
+        .with_persist(
+            self.schematic
+                .as_ref()
+                .is_some_and(|canvas| canvas.simulation_persist),
+        );
         let result = if overrides.is_empty() && !run_session_for_resolved_source {
             // The package-aware stored-schematic entry: the
             // request's named scaffold (the controls chip) still
@@ -61178,6 +61195,7 @@ fn session_log_section(
 #[inline(never)]
 fn adaptive_and_structural_row(
     controls: SimulationControls,
+    persist: bool,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut row = div()
@@ -61192,6 +61210,15 @@ fn adaptive_and_structural_row(
             true,
             cx,
             |workbench| workbench.toggle_simulation_adaptive(),
+        ))
+        .child(simulation_chip(
+            "inspector-simulate-persist-toggle",
+            "Persist",
+            persist,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_simulation_persist(),
         ));
     for package in SimulationStructuralPackageChoice::ALL {
         row = row.child(simulation_chip(
@@ -62294,6 +62321,7 @@ fn ade_tab_bar(active: AdeTab, cx: &mut Context<Workbench>) -> impl IntoElement 
 #[inline(never)]
 fn ade_setup_tab(
     controls: SimulationControls,
+    persist: bool,
     form: Option<&SchematicForm>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
@@ -62329,7 +62357,7 @@ fn ade_setup_tab(
     }
     tab = tab
         .child(solver_row)
-        .child(adaptive_and_structural_row(controls, cx));
+        .child(adaptive_and_structural_row(controls, persist, cx));
     if controls.analysis.is_tran() {
         tab = tab.child(info_row(
             "inspector-simulate-tran-defaults",
@@ -63301,7 +63329,9 @@ fn simulation_section(
             .and_then(|session| session.form.as_ref());
         simulation = simulation.child(ade_tab_bar(ade_tab, cx));
         simulation = match ade_tab {
-            AdeTab::Setup => simulation.child(ade_setup_tab(controls, form, cx)),
+            AdeTab::Setup => {
+                simulation.child(ade_setup_tab(controls, canvas.simulation_persist, form, cx))
+            }
             AdeTab::Corners => simulation.child(ade_corners_tab(canvas, cx)),
             AdeTab::McYield => simulation.child(ade_mc_yield_tab(canvas, cx)),
             AdeTab::Optimize => simulation.child(ade_optimize_tab(canvas, cx)),
@@ -71750,6 +71780,97 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Every file of one persisted run, keyed by file name.
+    fn run_files(root: &Path, run_id: &str) -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(icstudio_spice::results_root(root).join(run_id))
+            .expect("persisted run directory")
+            .map(|entry| {
+                let entry = entry.expect("run entry");
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(entry.path()).expect("run file"))
+            })
+            .collect()
+    }
+
+    /// Simulates `divider` in the GUI with Persist on, then asserts the CLI
+    /// run of the same request writes the same run id and the same bytes.
+    fn assert_gui_persists_the_cli_manifest(
+        cx: &mut TestAppContext,
+        schematic: Schematic,
+        params: &str,
+        cli_params: &[&str],
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "persist-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &schematic).expect("save schematic");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        let mut run_id = String::new();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            if !params.is_empty() {
+                type_into(window, cx, "inspector-simulate-params-input", params);
+            }
+            window.click("inspector-simulate-persist-toggle", cx);
+            window.click("simulate-schematic", cx);
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("run label")
+                .to_string();
+            run_id = run.trim_start_matches("run: ").to_string();
+        })
+        .unwrap();
+
+        let gui = run_files(root.path(), &run_id);
+        std::fs::remove_dir_all(icstudio_spice::results_root(root.path()).join(&run_id))
+            .expect("remove the GUI run");
+
+        let mut arguments: Vec<String> = [
+            "simulate",
+            "--path",
+            &root.path().to_string_lossy(),
+            "--schematic",
+            "divider",
+            "--analysis",
+            "op",
+            "--persist",
+        ]
+        .iter()
+        .map(|argument| argument.to_string())
+        .collect();
+        arguments.extend(cli_params.iter().map(|argument| argument.to_string()));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = icstudio_cli::run(&arguments, &mut out, &mut err);
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&err));
+        let out = String::from_utf8(out).expect("CLI output");
+        assert!(out.contains(&format!("\"runId\":\"{run_id}\"")), "{out}");
+        assert_eq!(gui, run_files(root.path(), &run_id));
+    }
+
+    #[gpui_kit::test]
+    fn persisted_simulate_writes_the_same_manifest_as_the_cli(cx: &mut TestAppContext) {
+        assert_gui_persists_the_cli_manifest(cx, divider_fixture(), "", &[]);
+    }
+
+    #[gpui_kit::test]
+    fn persisted_override_simulate_writes_the_same_manifest_as_the_cli(cx: &mut TestAppContext) {
+        assert_gui_persists_the_cli_manifest(
+            cx,
+            parameterized_divider_fixture(),
+            "r2val=3k",
+            &["--param", "r2val=3k"],
+        );
     }
 
     #[gpui_kit::test]
