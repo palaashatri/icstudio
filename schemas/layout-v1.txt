@@ -61,8 +61,8 @@ Element records written:
   closed corners (min,min) (max,min) (max,max) (min,max) (min,min), ENDEL.
 - Polygon: BOUNDARY, LAYER, DATATYPE, XY with the first point appended as the
   closing point, ENDEL.
-- Path: PATH/nodata, LAYER, DATATYPE, PATHTYPE/int2 = 4, WIDTH/int4,
-  BGNEXTN/int4 = 0, ENDEXTN/int4 = 0, XY (open points), ENDEL.
+- Path: PATH/nodata, LAYER, DATATYPE, PATHTYPE/int2 = 2 (square ends, half
+  the width past each end), WIDTH/int4, XY (open points), ENDEL.
 - Instance: SREF/nodata, SNAME/ascii (cell), STRANS/bitarray (16 bits, 0x8000
   set iff mirrored), MAG/real8 = 1.0, ANGLE/real8, XY with one origin point,
   PROPATTR/int2 = 1, PROPVALUE/ascii (instance name), ENDEL.
@@ -82,7 +82,11 @@ Reader acceptance
   dropped: they only affect how the label is drawn.
 - ENDLIB must be empty NODATA and must be the last record.
 - LAYER/DATATYPE are non-negative INT2 (0..=32767). WIDTH, PATHTYPE, BGNEXTN,
-  and ENDEXTN are type-checked; PATHTYPE and the extensions are ignored.
+  and ENDEXTN are type-checked. PATHTYPE 2, 1 (round, read as square), and 4
+  with half-width extensions read as a path. PATHTYPE 0 (the default when
+  absent) and other type 4 paths read as one rectangle per segment with their
+  exact extent; a slanted, odd-width, or zero-width one stays a square-ended
+  path.
   Coordinates are INT4 (i32) widened to i64.
 - BOUNDARY requires LAYER, DATATYPE, and XY once each; XY has at least 4
   points and must close on its first point. Four open points that are exactly

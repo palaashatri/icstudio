@@ -436,10 +436,11 @@
       "milestone": "M3",
       "evidence": [
         "rust/icstudio-drc: orthogonal polygon union/decomposition, exact path/polygon Euclidean spacing, width/enclosure rules, and JSON report round-trip (26c3e40)",
-        "icstudio-drc/tests/drc.rs, exact.rs, paths.rs, spacing_table.rs; GUI marker zoom (#49) and MCP drc.run (6/6 exercise harness)"
+        "icstudio-drc/tests/drc.rs, exact.rs, paths.rs, spacing_table.rs; GUI marker zoom (#49) and MCP drc.run (6/6 exercise harness)",
+        ".project/validation/sky130-drc/run.sh: a 21-rule subset from the public sky130 rules over all 437 sky130_fd_sc_hd cells; 435 clean, the two tap cells below met1 minimum area when checked alone (results.txt); run locally, not in CI"
       ],
       "limitations": [
-        "Orthogonal geometry only (no 45-degree/arbitrary angles); no SVRF rule-deck compiler or real foundry PDK decks"
+        "Union width, notch, and area checks are for orthogonal geometry only; no layer Boolean operations, so rules on derived layers cannot be written; no SVRF rule-deck compiler or full foundry deck"
       ]
     },
     {

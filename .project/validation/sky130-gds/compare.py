@@ -2,9 +2,31 @@
 """Compare two GDSII streams element by element, without ICStudio code.
 
 Boundaries are compared up to start point and winding; an omitted SREF ANGLE
-means 0. Prints the element count, or the differences and exits 1.
+means 0. A flush-ended path (PATHTYPE 0) counts as the rectangles it covers,
+one per segment with square joins, which is how ICStudio stores it. Prints the element count, or the differences and exits 1.
 """
 import sys,struct,collections
+def ring_key(ring):
+    n = len(ring)
+    return min(tuple(r[j:] + r[:j]) for r in (ring, ring[::-1]) for j in range(n))
+
+
+def flush_rings(points, width):
+    half = width // 2
+    for i, ((x0, y0), (x1, y1)) in enumerate(zip(points, points[1:])):
+        assert x0 == x1 or y0 == y1, "slanted flush path"
+        before = 0 if i == 0 else half
+        after = 0 if i == len(points) - 2 else half
+        if y0 == y1:
+            low, high = (x0 - before, x1 + after) if x0 < x1 else (x1 - after, x0 + before)
+            box = (low, y0 - half, high, y0 + half)
+        else:
+            low, high = (y0 - before, y1 + after) if y0 < y1 else (y1 - after, y0 + before)
+            box = (x0 - half, low, x0 + half, high)
+        a, b, c, d = box
+        yield [(a, b), (c, b), (c, d), (a, d)]
+
+
 def elems(path):
     b=open(path,"rb").read(); i=0; out=collections.Counter(); cur=None; strname=None
     while i+4<=len(b):
@@ -14,8 +36,12 @@ def elems(path):
         elif t==0x11:
             k=cur["kind"]; xy=cur[0x10]
             if k==8:
-                ring=xy[:-1]; n=len(ring)
-                xy=min(tuple(r[j:]+r[:j]) for r in (ring,ring[::-1]) for j in range(n))
+                xy=ring_key(xy[:-1])
+            if k==9 and struct.unpack(">h",cur.get(0x21,b"\0\0"))[0]==0:
+                for ring in flush_rings(xy,struct.unpack(">i",cur[0x0f])[0]):
+                    out[(strname,8,cur.get(0x0d),cur.get(0x0e),ring_key(ring),None,None,None,None,0)]+=1
+                cur=None; i+=L
+                continue
             out[(strname,k,cur.get(0x0d),cur.get(0x0e,cur.get(0x16)),tuple(xy),cur.get(0x0f),cur.get(0x19),cur.get(0x12),cur.get(0x1c,bytes(8)) if k==10 else None,(cur.get(0x1a,b"\0\0")[0]&0x80) if k==10 else 0)]+=1
             cur=None
         elif cur is not None:

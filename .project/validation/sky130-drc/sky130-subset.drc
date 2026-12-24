@@ -1,0 +1,30 @@
+ICSTUDIO_DRC	1
+layer	nwell	64	20
+layer	diff	65	20
+layer	poly	66	20
+layer	licon	66	44
+layer	li1	67	20
+layer	mcon	67	44
+layer	met1	68	20
+layer	hvtp	78	44
+rule	nwell.1	min_width	nwell	840
+rule	nwell.2a	min_spacing	nwell	nwell	1270
+rule	difftap.1	min_width	diff	150
+rule	difftap.3	min_spacing	diff	diff	270
+rule	poly.1a	min_width	poly	150
+rule	poly.2	min_spacing	poly	poly	210
+rule	licon.1	min_width	licon	170
+rule	licon.2	min_spacing	licon	licon	170
+rule	li.1	min_width	li1	170
+rule	li.3	min_spacing	li1	li1	170
+rule	li.6	min_area	li1	56100
+rule	ct.1	min_width	mcon	170
+rule	ct.2	min_spacing	mcon	mcon	190
+rule	ct.4	enclosure	li1	mcon	0
+rule	m1.1	min_width	met1	140
+rule	m1.2	min_spacing	met1	met1	140
+rule	m1.4	enclosure	met1	mcon	30
+rule	m1.6	min_area	met1	83000
+rule	hvtp.1	min_width	hvtp	380
+rule	hvtp.2	min_spacing	hvtp	hvtp	380
+rule	hvtp.5	min_area	hvtp	265000

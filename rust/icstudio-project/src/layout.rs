@@ -21,8 +21,10 @@
 //! - `BOUNDARY` elements: `LAYER`, `DATATYPE`, `XY` terminated by `ENDEL`.
 //!   A rectangle becomes its 4 corners; a polygon gets its first point
 //!   repeated at the end, per spec (`XY` first point == last point).
-//! - `PATH` elements: `LAYER`, `DATATYPE`, `PATHTYPE` 4, `WIDTH` (int32 DBU),
-//!   `BGNEXTN`/`ENDEXTN` 0 (flush ends), `XY`, `ENDEL`.
+//! - `PATH` elements: `LAYER`, `DATATYPE`, `PATHTYPE` 2 (square ends, half
+//!   the width past each end), `WIDTH` (int32 DBU), `XY`, `ENDEL`. Flush
+//!   (type 0) and custom-ended (type 4) paths read as rectangles with their
+//!   exact extent; see `path_geometry` for what stays a path.
 //! - `TEXT` elements: `LAYER`, `TEXTTYPE`, `XY`, `STRING` (at most 512
 //!   bytes). `PRESENTATION`, `STRANS`, `MAG`, `ANGLE`, `PATHTYPE`, and
 //!   `WIDTH` are accepted on read and dropped: they only affect drawing.
@@ -573,15 +575,14 @@ fn write_shape(out: &mut Vec<u8>, shape: &LayoutShape) -> Result<(), LayoutError
             push_empty(out, record::PATH);
             push_int2(out, record::LAYER, layer);
             push_int2(out, record::DATATYPE, datatype);
-            push_int2(out, record::PATHTYPE, 4);
+            // Square ends: the model path overshoots by half its width.
+            push_int2(out, record::PATHTYPE, 2);
             let width = i32::try_from(*width).map_err(|_| {
                 LayoutError::new(format!(
                     "GDSII path width {width} does not fit signed 32-bit"
                 ))
             })?;
             push_int4(out, record::WIDTH, width);
-            push_int4(out, record::BGNEXTN, 0);
-            push_int4(out, record::ENDEXTN, 0);
             push_xy(out, points)?;
             push_empty(out, record::ENDEL);
         }
@@ -913,6 +914,8 @@ fn read_path(
     let mut layer: Option<u16> = None;
     let mut datatype: Option<u16> = None;
     let mut width: Option<i64> = None;
+    let mut path_type = None;
+    let (mut begin_extension, mut end_extension) = (0i64, 0i64);
     let mut points: Option<Vec<(i64, i64)>> = None;
     loop {
         let record = take(records, index, "ENDEL")?;
@@ -929,9 +932,12 @@ fn read_path(
                 "DATATYPE",
                 "PATH",
             )?,
-            record::PATHTYPE => {
-                int2_field(record, "PATHTYPE")?;
-            }
+            record::PATHTYPE => set_once(
+                &mut path_type,
+                int2_field(record, "PATHTYPE")?,
+                "PATHTYPE",
+                "PATH",
+            )?,
             record::WIDTH => {
                 let value = i64::from(int4_field(record, "WIDTH")?);
                 if value < 0 {
@@ -941,8 +947,11 @@ fn read_path(
                 }
                 set_once(&mut width, value, "WIDTH", "PATH")?;
             }
-            record::BGNEXTN | record::ENDEXTN => {
-                int4_field(record, "extension")?;
+            record::BGNEXTN => {
+                begin_extension = i64::from(int4_field(record, "extension")?);
+            }
+            record::ENDEXTN => {
+                end_extension = i64::from(int4_field(record, "extension")?);
             }
             record::XY => set_once(&mut points, xy(record)?, "XY", "PATH")?,
             record::ENDEL => break,
@@ -962,15 +971,77 @@ fn read_path(
             "GDSII PATH XY must contain at least 2 points",
         ));
     }
-    shapes.push(LayoutShape {
-        layer,
-        datatype,
-        geometry: Geometry::Path {
-            points,
-            width: width.unwrap_or(0),
-        },
-    });
+    let width = width.unwrap_or(0);
+    // Absent means type 0, flush. Round ends (1) are read as square.
+    let (begin, end) = match path_type.unwrap_or(0) {
+        0 => (0, 0),
+        4 => (begin_extension, end_extension),
+        _ => (width / 2, width / 2),
+    };
+    for geometry in path_geometry(points, width, begin, end) {
+        shapes.push(LayoutShape {
+            layer,
+            datatype,
+            geometry,
+        });
+    }
     Ok(())
+}
+
+/// The model geometry of a stream path whose ends overshoot by `begin` and
+/// `end`.
+///
+/// A model path overshoots both ends by half its width, so such a path stays a
+/// path. Any other end style becomes one rectangle per segment with exactly the
+/// drawn extent, joined squarely at the bends. A path with a slanted segment,
+/// an odd or zero width, or an end trimmed past its whole segment cannot be
+/// written that way and stays a path, with square ends.
+pub(crate) fn path_geometry(
+    points: Vec<(i64, i64)>,
+    width: i64,
+    begin: i64,
+    end: i64,
+) -> Vec<Geometry> {
+    let half = width / 2;
+    if (begin, end) != (half, half)
+        && width > 0
+        && width % 2 == 0
+        && let Some(rects) = segment_rects(&points, half, begin, end)
+    {
+        return rects.into_iter().map(Geometry::Rectangle).collect();
+    }
+    vec![Geometry::Path { points, width }]
+}
+
+fn segment_rects(points: &[(i64, i64)], half: i64, begin: i64, end: i64) -> Option<Vec<Rect>> {
+    let mut vertices = points.to_vec();
+    vertices.dedup();
+    let segments = vertices.len().checked_sub(1).filter(|count| *count > 0)?;
+    (0..segments)
+        .map(|index| {
+            let (from, to) = (vertices[index], vertices[index + 1]);
+            let before = if index == 0 { begin } else { half };
+            let after = if index + 1 == segments { end } else { half };
+            // Extent along the segment's axis, whichever way it runs.
+            let along = |a: i64, b: i64| {
+                let (low, high) = if a < b {
+                    (a.checked_sub(before)?, b.checked_add(after)?)
+                } else {
+                    (b.checked_sub(after)?, a.checked_add(before)?)
+                };
+                (low < high).then_some((low, high))
+            };
+            let across = |c: i64| Some((c.checked_sub(half)?, c.checked_add(half)?));
+            let (x, y) = if from.1 == to.1 {
+                (along(from.0, to.0)?, across(from.1)?)
+            } else if from.0 == to.0 {
+                (across(from.0)?, along(from.1, to.1)?)
+            } else {
+                return None;
+            };
+            Rect::new(x.0, y.0, x.1, y.1).ok()
+        })
+        .collect()
 }
 
 fn read_sref(

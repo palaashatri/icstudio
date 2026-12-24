@@ -56,7 +56,7 @@ accuracy_limits = [
 ]
 unsupported_constructs = [
   { construct = "foundry-grade rule decks and advanced layer-specific rules", source = "rust/icstudio-drc/src/lib.rs module docs" },
-  { construct = "non-rectilinear checking: paths and polygons are reduced to bounding rectangles", source = "rust/icstudio-drc/src/engine.rs module docs" },
+  { construct = "merged width, notch, and area checks for slanted geometry, which is checked one shape at a time", source = "rust/icstudio-drc/src/engine.rs module docs" },
 ]
 
 [[engine]]
