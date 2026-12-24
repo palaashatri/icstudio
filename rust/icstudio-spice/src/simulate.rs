@@ -28,9 +28,9 @@ use icstudio_schematic::{
 
 use crate::{
     AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, DiodeModel, Element, HbOptions,
-    MosfetKind, MosfetModel, NoiseParameters, NoiseResult, PacOptions, PacSolution, PacTrajectory,
-    PnoiseOptions, PnoiseSolution, PssOptions, PxfOptions, PxfSolution, SimError, SolverKind,
-    TransientSolution, VerilogAModule, from_netlist, from_netlist_with_model_package,
+    MosBias, MosfetKind, MosfetModel, NoiseParameters, NoiseResult, PacOptions, PacSolution,
+    PacTrajectory, PnoiseOptions, PnoiseSolution, PssOptions, PxfOptions, PxfSolution, SimError,
+    SolverKind, TransientSolution, VerilogAModule, from_netlist, from_netlist_with_model_package,
 };
 
 /// Structural primitive-device package used when a request does not name one.
@@ -2286,6 +2286,8 @@ pub struct SimulationSummary {
     converged: bool,
     warning: Option<String>,
     node_voltages: Vec<(String, f64)>,
+    /// MOSFET bias values of an operating point; empty otherwise.
+    devices: Vec<MosBias>,
     dc: Option<DcSummary>,
     sweep: Option<SweepSummary>,
     noise: Option<NoiseSummary>,
@@ -2620,8 +2622,15 @@ impl SimulationSummary {
                         )
                     })
                     .collect::<Vec<_>>();
+                // Emitted only with MOSFETs, so other summaries are unchanged.
+                let devices = if self.devices.is_empty() {
+                    String::new()
+                } else {
+                    let devices: Vec<String> = self.devices.iter().map(mos_bias_json).collect();
+                    format!(",\"devices\":[{}]", devices.join(","))
+                };
                 format!(
-                    "{{\"analysis\":\"op\",\"runId\":\"{}\",{accuracy},\"nodeVoltages\":[{}]{persisted}}}",
+                    "{{\"analysis\":\"op\",\"runId\":\"{}\",{accuracy},\"nodeVoltages\":[{}]{devices}{persisted}}}",
                     escape(&self.run_id),
                     entries.join(",")
                 )
@@ -3644,6 +3653,29 @@ fn source_noise_unit(circuit: &Circuit, source: &str) -> &'static str {
         }
     }
     "1/Hz"
+}
+
+fn mos_bias_json(bias: &MosBias) -> String {
+    let values: Vec<String> = [
+        ("id", bias.id),
+        ("vgs", bias.vgs),
+        ("vds", bias.vds),
+        ("vbs", bias.vbs),
+        ("vth", bias.vth),
+        ("vdsat", bias.vdsat),
+        ("gm", bias.gm),
+        ("gds", bias.gds),
+        ("gmb", bias.gmb),
+    ]
+    .iter()
+    .map(|(key, value)| format!("\"{key}\":{}", format_voltage(*value)))
+    .collect();
+    format!(
+        "{{\"name\":\"{}\",\"region\":\"{}\",{}}}",
+        escape(&bias.name),
+        bias.region.name(),
+        values.join(",")
+    )
 }
 
 fn format_voltage(value: f64) -> String {
@@ -4869,6 +4901,7 @@ fn run_bound_with_extra_identity(
         converged: true,
         warning: None,
         node_voltages: Vec::new(),
+        devices: Vec::new(),
         dc: None,
         sweep: None,
         noise: None,
@@ -4898,6 +4931,8 @@ fn run_bound_with_extra_identity(
                 voltages.push((node.clone(), voltage));
             }
             summary.node_voltages = voltages.iter().take(MAX_SUMMARY_NODES).cloned().collect();
+            summary.devices = circuit.mosfet_bias(&solution);
+            summary.devices.truncate(MAX_SUMMARY_NODES);
             if persist {
                 // One sample per node; the operating point has no sweep axis.
                 let signals: Vec<Signal> = voltages
@@ -7581,6 +7616,7 @@ mod tests {
         sweep: Option<SweepSummary>,
     ) -> SimulationSummary {
         SimulationSummary {
+            devices: Vec::new(),
             analysis: analysis.to_string(),
             run_id: "endpoint-test".to_string(),
             persisted_run: None,
