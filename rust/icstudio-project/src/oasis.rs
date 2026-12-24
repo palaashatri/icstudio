@@ -231,6 +231,12 @@ fn write_cell(
             ))
         })?,
     );
+    if !cell.labels.is_empty() {
+        return Err(invalid(format!(
+            "cell '{}' has text labels, which the OASIS writer does not support",
+            cell.name
+        )));
+    }
     for shape in &cell.shapes {
         write_shape(out, shape)?;
     }
@@ -559,6 +565,7 @@ pub fn read_oasis(bytes: &[u8]) -> Result<Layout, LayoutError> {
                 };
                 last_cell = Some(name.clone());
                 current = Some(LayoutCell {
+                    labels: Vec::new(),
                     name,
                     shapes: Vec::new(),
                     instances: Vec::new(),
@@ -1355,6 +1362,7 @@ mod tests {
         use Transform::*;
 
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 LayoutShape {
@@ -1386,6 +1394,7 @@ mod tests {
 
         let transforms = [R0, R90, R180, R270, MX, MY, MXR90, MYR90];
         let mid = LayoutCell {
+            labels: Vec::new(),
             name: "MID".to_string(),
             shapes: vec![LayoutShape {
                 layer: 10,
@@ -1405,6 +1414,7 @@ mod tests {
         };
 
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![LayoutShape {
                 layer: 20,

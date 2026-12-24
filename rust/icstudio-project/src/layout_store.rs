@@ -1298,6 +1298,7 @@ mod tests {
 
     fn sample(name: &str) -> Layout {
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![LayoutShape {
                 layer: 1,

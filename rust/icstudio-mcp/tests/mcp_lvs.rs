@@ -115,6 +115,7 @@ fn shape(layer: u16, datatype: u16, min_x: i64, min_y: i64, max_x: i64, max_y: i
 
 fn layout(name: &str, shapes: Vec<LayoutShape>) -> Layout {
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes,
         instances: Vec::new(),

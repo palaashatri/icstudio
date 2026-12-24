@@ -36913,6 +36913,7 @@ impl Workbench {
         cells.insert(
             name.clone(),
             LayoutCell {
+                labels: Vec::new(),
                 name: name.clone(),
                 shapes: Vec::new(),
                 instances: Vec::new(),
@@ -115507,11 +115508,13 @@ mod tests {
     /// cell holds a rectangle: four flattened shapes in draw order.
     fn fixture_layout() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![rectangle(10, 2, 0, 0, 60, 40)],
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, 100, 100, 300, 200),
@@ -125628,6 +125631,7 @@ END LIBRARY
     /// middle of the canvas empty for drawing gestures.
     fn draw_fixture_layout() -> Layout {
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, 0, 0, 100, 100),
@@ -127809,11 +127813,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// Layout whose LEAF instance is named after the net `out`.
     fn cross_probe_layout() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![rectangle(10, 0, 0, 0, 40, 40)],
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 100, 100, 140, 140)],
             instances: vec![LayoutInstance {
@@ -128068,6 +128074,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// after the net `out`, so probing `out` has three flight-line anchors.
     fn flight_layout() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(10, 0, 0, 0, 40, 40),
@@ -128077,6 +128084,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 0, 200, 40, 240)],
             instances: vec![LayoutInstance {
@@ -128145,6 +128153,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// a via hop to the second layer — can reach it.
     fn route_layout(enclosed: bool) -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(10, 0, 0, 0, 100, 100),
@@ -128168,6 +128177,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             ]);
         }
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: top_shapes,
             instances: vec![LayoutInstance {
@@ -128394,6 +128404,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: vec![
                     rectangle(68, 0, 0, 0, 10, 10),
@@ -128452,6 +128463,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         empty_cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: Vec::new(),
                 instances: Vec::new(),
@@ -128790,6 +128802,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// shapes in TOP, so a via hop crosses the box freely.
     fn route_layout_walled_active_layer() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(10, 0, 0, 0, 100, 100),
@@ -128798,6 +128811,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, 380, 120, 520, 140),
@@ -128929,6 +128943,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// [`route_layout`]'s, shifted with the pads.
     fn route_layout_off_default_grid() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(10, 0, 25, 0, 125, 100),
@@ -128937,6 +128952,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 225, -100, 325, 200)],
             instances: vec![LayoutInstance {
@@ -128961,6 +128977,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// derived stack has exactly one layer.
     fn route_layout_single_layer() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(1, 0, 0, 0, 100, 100),
@@ -128969,6 +128986,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 200, -100, 300, 200)],
             instances: vec![LayoutInstance {
@@ -129613,6 +129631,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// exact multiples of the 50-DBU routing grid.
     fn route_all_layout() -> Layout {
         let leaf_a = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF_A".to_string(),
             shapes: vec![
                 rectangle(1, 0, -250, -50, -150, 50),
@@ -129621,6 +129640,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let leaf_b = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF_B".to_string(),
             shapes: vec![
                 rectangle(1, 0, 200, -450, 300, -350),
@@ -129629,11 +129649,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let leaf_solo = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF_SOLO".to_string(),
             shapes: vec![rectangle(1, 0, 950, -450, 1050, -350)],
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, -300, -550, -250, 550),
@@ -130268,6 +130290,7 @@ END LIBRARY
     /// baseline alternation would swap the two runs' layers.
     fn route_layout_lef_diagonal() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(3, 2, 0, 0, 100, 100),
@@ -130276,6 +130299,7 @@ END LIBRARY
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 1000, 1000, 1100, 1100)],
             instances: vec![LayoutInstance {
@@ -130305,6 +130329,7 @@ END LIBRARY
     /// above the typed 20-DBU via spacing.
     fn route_layout_walled_on(active: (u16, u16), pad: (u16, u16)) -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(pad.0, pad.1, 0, 0, 100, 100),
@@ -130313,6 +130338,7 @@ END LIBRARY
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(active.0, active.1, 320, 180, 580, 200),
@@ -138640,6 +138666,7 @@ END LIBRARY
                 (
                     name.clone(),
                     LayoutCell {
+                        labels: Vec::new(),
                         name,
                         shapes: vec![rectangle(1, 0, 0, 0, 10, 10)],
                         instances,
@@ -138688,11 +138715,13 @@ END LIBRARY
     fn layout_descend_nests_and_ascends_one_level_at_a_time(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![rectangle(10, 2, 0, 0, 60, 40)],
             instances: Vec::new(),
         };
         let mid = LayoutCell {
+            labels: Vec::new(),
             name: "MID".to_string(),
             shapes: vec![rectangle(2, 0, 0, 0, 20, 20)],
             instances: vec![LayoutInstance {
@@ -138703,6 +138732,7 @@ END LIBRARY
             }],
         };
         let top_cell = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 0, 0, 10, 10)],
             instances: vec![LayoutInstance {
@@ -139135,6 +139165,7 @@ END LIBRARY
     /// Two exactly overlapping rectangles on different layers.
     fn overlapping_layout() -> Layout {
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, 0, 0, 100, 100),
@@ -139595,6 +139626,7 @@ END LIBRARY
     /// counterpart, for the attached-LEF LSW label tests.
     fn lef_lsw_layout() -> Layout {
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, 0, 0, 10, 10),
@@ -141699,6 +141731,7 @@ END LIBRARY
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes,
                 instances: Vec::new(),

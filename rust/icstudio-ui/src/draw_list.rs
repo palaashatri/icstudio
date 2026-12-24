@@ -824,6 +824,7 @@ mod tests {
 
     fn layout_fixture() -> LayoutScene {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![LayoutShape {
                 layer: 10,
@@ -833,6 +834,7 @@ mod tests {
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 LayoutShape {
@@ -958,6 +960,7 @@ mod tests {
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: vec![shape(1, 0), shape(1, 0), shape(3, 1)],
                 instances: Vec::new(),
@@ -966,6 +969,7 @@ mod tests {
         cells.insert(
             "LEAF".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "LEAF".to_string(),
                 shapes: vec![shape(10, 2)],
                 instances: Vec::new(),
@@ -1420,11 +1424,13 @@ mod tests {
             geometry: Geometry::Rectangle(LayoutRect::new(min_x, 0, min_x + 10, 10).unwrap()),
         };
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![rect(0), rect(20), rect(40)],
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: Vec::new(),
             instances: vec![LayoutInstance {

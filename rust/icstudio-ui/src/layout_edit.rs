@@ -1215,11 +1215,13 @@ mod tests {
 
     fn fixture() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![rectangle(0, 0, 10, 10)],
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(100, 100, 200, 200)],
             instances: vec![Instance {
@@ -1609,6 +1611,7 @@ mod tests {
 
     fn pcell_fragment(name: &str) -> Layout {
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: name.to_string(),
             shapes: vec![
                 rectangle(100, 200, 300, 400),
@@ -1737,6 +1740,7 @@ mod tests {
                 cells: BTreeMap::from([(
                     "EMPTY".to_string(),
                     LayoutCell {
+                        labels: Vec::new(),
                         name: "EMPTY".to_string(),
                         shapes: Vec::new(),
                         instances: Vec::new(),

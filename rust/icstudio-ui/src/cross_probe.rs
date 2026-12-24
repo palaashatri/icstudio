@@ -133,6 +133,7 @@ mod tests {
         // LEAF is placed by an instance named after the net `out`, so the
         // shapes under it carry `out` as a hierarchy label.
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![LayoutShape {
                 layer: 1,
@@ -142,6 +143,7 @@ mod tests {
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![LayoutShape {
                 layer: 2,
@@ -301,11 +303,13 @@ mod tests {
             geometry: Geometry::Rectangle(LayoutRect::new(min_x, 0, min_x + 10, 10).unwrap()),
         };
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![rect(0), rect(20), rect(40)],
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: Vec::new(),
             instances: vec![LayoutInstance {

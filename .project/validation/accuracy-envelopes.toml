@@ -74,7 +74,7 @@ accuracy_limits = [
 ]
 unsupported_constructs = [
   { construct = "two-terminal resistor/capacitor device extraction", source = "rust/icstudio-lvs/src/lib.rs module docs" },
-  { construct = "text labels: the layout model has no text geometry, so label directives name nets by layer", source = "rust/icstudio-lvs/src/lib.rs module docs" },
+  { construct = "text labels: imported GDSII labels are stored but not read by extraction, so label directives name nets by layer", source = "rust/icstudio-lvs/src/lib.rs module docs" },
   { construct = "non-MOSFET devices and body contacts", source = "rust/icstudio-lvs/src/lib.rs module docs" },
 ]
 

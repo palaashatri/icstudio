@@ -20,7 +20,7 @@ status = "frozen"
 
 [[schema]]
 file = "layout-v1.txt"
-fnv1a64 = "c943b4d5c625ef68"
+fnv1a64 = "75a889bbe40b8ba4"
 status = "frozen"
 
 [[schema]]

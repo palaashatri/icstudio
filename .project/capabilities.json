@@ -220,10 +220,13 @@
       "milestone": "M3",
       "evidence": [
         "icstudio-project/src/gds.rs and layout.rs: deterministic GDSII framing, read_gds/write_gds, CLI/MCP/GUI export and import",
-        "icstudio-project/tests/formats_oracle.rs passes locally at 0a5807d"
+        "icstudio-project/tests/formats_oracle.rs passes locally at 0a5807d",
+        "icstudio-project/tests/gds_labels.rs: TEXT elements round-trip through read, write, and the layout store",
+        ".project/validation/sky130-gds/run.sh: all 437 sky130_fd_sc_hd cells (commit ac7fb61, Apache-2.0) import and export element-identical, checked by an independent parser; run locally, not in CI"
       ],
       "limitations": [
-        "GDSII support is bounded to the layout model's shape types; no OASIS (CAP-IO-OASIS)"
+        "GDSII support is bounded to BOUNDARY, PATH, SREF, and TEXT; no AREF, BOX, or NODE; text presentation and orientation are dropped; no OASIS (CAP-IO-OASIS)",
+        "The OASIS writer refuses layouts with text labels; LVS does not yet name nets from them"
       ]
     },
     {

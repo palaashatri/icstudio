@@ -16883,6 +16883,7 @@ fn layout_command(
             cells.insert(
                 top.clone(),
                 icstudio_project::LayoutCell {
+                    labels: Vec::new(),
                     name: top.clone(),
                     shapes: Vec::new(),
                     instances: Vec::new(),
@@ -59213,6 +59214,7 @@ mod tests {
         cells.insert(
             "SUB".to_string(),
             icstudio_project::LayoutCell {
+                labels: Vec::new(),
                 name: "SUB".to_string(),
                 shapes: Vec::new(),
                 instances: Vec::new(),
@@ -59221,6 +59223,7 @@ mod tests {
         cells.insert(
             "TOP".to_string(),
             icstudio_project::LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: vec![LayoutShape {
                     layer: 1,
@@ -62836,6 +62839,7 @@ $enddefinitions $end
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes,
                 instances: Vec::new(),
@@ -68027,6 +68031,7 @@ END LIBRARY
         // (centres (50, 50) and (450, 50) in TOP coordinates), with a
         // layer-1 obstacle between them in TOP.
         let leaf = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 route_rectangle(1, 0, 0, 0, 100, 100),
@@ -68035,6 +68040,7 @@ END LIBRARY
             instances: Vec::new(),
         };
         let top = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![route_rectangle(1, 0, 200, -100, 300, 200)],
             instances: vec![LayoutInstance {
@@ -68064,6 +68070,7 @@ END LIBRARY
         cells.insert(
             "LEAF".to_string(),
             icstudio_project::LayoutCell {
+                labels: Vec::new(),
                 name: "LEAF".to_string(),
                 shapes: vec![
                     route_rectangle(1, 0, 0, 0, 100, 100),
@@ -68081,6 +68088,7 @@ END LIBRARY
             cells.insert(
                 format!("C{depth}"),
                 icstudio_project::LayoutCell {
+                    labels: Vec::new(),
                     name: format!("C{depth}"),
                     shapes: Vec::new(),
                     instances: vec![LayoutInstance {
@@ -68100,6 +68108,7 @@ END LIBRARY
         cells.insert(
             "TOP".to_string(),
             icstudio_project::LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: vec![route_rectangle(1, 0, 200, -100, 300, 200)],
                 instances: vec![LayoutInstance {
@@ -68154,6 +68163,7 @@ END LIBRARY
     fn route_layer_layout() -> icstudio_project::Layout {
         use icstudio_project::{Instance as LayoutInstance, Transform};
         let leaf = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 route_rectangle(10, 0, 0, 0, 100, 100),
@@ -68162,6 +68172,7 @@ END LIBRARY
             instances: Vec::new(),
         };
         let top = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![route_rectangle(1, 0, 200, -100, 300, 200)],
             instances: vec![LayoutInstance {
@@ -68189,6 +68200,7 @@ END LIBRARY
         // single-pad `solo` leaf. Pad centres are exact multiples of
         // the 50-DBU routing grid.
         let leaf_a = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "LEAF_A".to_string(),
             shapes: vec![
                 route_rectangle(1, 0, -250, -50, -150, 50),
@@ -68197,6 +68209,7 @@ END LIBRARY
             instances: Vec::new(),
         };
         let leaf_b = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "LEAF_B".to_string(),
             shapes: vec![
                 route_rectangle(1, 0, 200, -450, 300, -350),
@@ -68205,11 +68218,13 @@ END LIBRARY
             instances: Vec::new(),
         };
         let leaf_solo = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "LEAF_SOLO".to_string(),
             shapes: vec![route_rectangle(1, 0, 950, -450, 1050, -350)],
             instances: Vec::new(),
         };
         let top = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 route_rectangle(1, 0, -300, -550, -250, 550),
@@ -68387,6 +68402,7 @@ END LIBRARY
     ) -> icstudio_project::Layout {
         use icstudio_project::{Instance as LayoutInstance, Transform};
         let leaf = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 route_rectangle(pad_pair.0, pad_pair.1, 0, 0, 100, 100),
@@ -68395,6 +68411,7 @@ END LIBRARY
             instances: Vec::new(),
         };
         let top = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 route_rectangle(pad_pair.0, pad_pair.1, 200, wall_min_y, 300, wall_max_y),
@@ -68478,6 +68495,7 @@ END LIBRARY
     fn route_widths_layout() -> icstudio_project::Layout {
         use icstudio_project::{Instance as LayoutInstance, Transform};
         let leaf = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 route_rectangle(1, 0, 0, 0, 500, 500),
@@ -68486,6 +68504,7 @@ END LIBRARY
             instances: Vec::new(),
         };
         let top = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 route_rectangle(1, 0, 1000, -5000, 1500, 5000),
@@ -68518,6 +68537,7 @@ END LIBRARY
         use icstudio_project::{Instance as LayoutInstance, Transform};
         fn pads(name: &str, y: i64) -> icstudio_project::LayoutCell {
             icstudio_project::LayoutCell {
+                labels: Vec::new(),
                 name: name.to_string(),
                 shapes: vec![
                     route_rectangle(1, 0, 0, y, 100, y + 100),
@@ -68527,6 +68547,7 @@ END LIBRARY
             }
         }
         let top = icstudio_project::LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 route_rectangle(1, 0, 200, -1000, 300, 1000),
@@ -71776,6 +71797,7 @@ END LIBRARY
             cells.insert(
                 "TOP".to_string(),
                 icstudio_project::LayoutCell {
+                    labels: Vec::new(),
                     name: "TOP".to_string(),
                     shapes,
                     instances: Vec::new(),
@@ -72248,6 +72270,7 @@ END LIBRARY
             cells.insert(
                 format!("C{depth}"),
                 icstudio_project::LayoutCell {
+                    labels: Vec::new(),
                     name: format!("C{depth}"),
                     shapes: vec![route_rectangle(1, 0, 0, 0, 10, 10)],
                     instances,
@@ -72290,6 +72313,7 @@ END LIBRARY
         }
         fn leaf(name: &str, xs: [i64; 2]) -> icstudio_project::LayoutCell {
             icstudio_project::LayoutCell {
+                labels: Vec::new(),
                 name: name.to_string(),
                 shapes: xs
                     .iter()
@@ -72311,6 +72335,7 @@ END LIBRARY
         cells.insert(
             "TOP".to_string(),
             icstudio_project::LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: vec![
                     route_rectangle(1, 0, 0, 0, 10, 10),
@@ -72369,6 +72394,7 @@ END LIBRARY
         }
         fn cell(name: &str, instances: Vec<LayoutInstance>) -> icstudio_project::LayoutCell {
             icstudio_project::LayoutCell {
+                labels: Vec::new(),
                 name: name.to_string(),
                 shapes: Vec::new(),
                 instances,
@@ -72393,6 +72419,7 @@ END LIBRARY
         cells.insert(
             "SHAPE_LEAF".to_string(),
             icstudio_project::LayoutCell {
+                labels: Vec::new(),
                 name: "SHAPE_LEAF".to_string(),
                 shapes: vec![route_rectangle(1, 0, 0, 0, 10, 10)],
                 instances: Vec::new(),
@@ -73355,6 +73382,7 @@ END LIBRARY
             cells.insert(
                 "TOP".to_string(),
                 icstudio_project::LayoutCell {
+                    labels: Vec::new(),
                     name: "TOP".to_string(),
                     shapes,
                     instances: Vec::new(),

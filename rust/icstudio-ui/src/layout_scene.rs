@@ -1512,6 +1512,7 @@ mod tests {
 
     fn cell(name: &str, shapes: Vec<LayoutShape>, instances: Vec<Instance>) -> LayoutCell {
         LayoutCell {
+            labels: Vec::new(),
             name: name.to_string(),
             shapes,
             instances,

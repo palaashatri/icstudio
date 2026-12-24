@@ -204,6 +204,7 @@ fn rectangle(layer: &(u16, u16), rect: (i64, i64, i64, i64)) -> LayoutShape {
 
 fn layout_with(name: &str, shapes: Vec<LayoutShape>) -> Layout {
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: TOP_CELL.to_string(),
         shapes,
         instances: Vec::new(),

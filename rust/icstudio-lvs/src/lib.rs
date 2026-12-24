@@ -94,9 +94,8 @@
 //!
 //! # Labels
 //!
-//! The layout model has no text geometry and GDSII text is not part of the
-//! stored subset, so a label is not a string attached to a shape. Instead the
-//! `label` directive declares a net name: every flattened shape on that
+//! The layout model stores imported GDSII text labels, but extraction does
+//! not read them yet. Instead the `label` directive declares a net name: every flattened shape on that
 //! layer/datatype names the net it touches. A label that touches no shape, or
 //! that spans several disconnected nets, is reported as a `label_conflict`
 //! mismatch rather than silently merged.

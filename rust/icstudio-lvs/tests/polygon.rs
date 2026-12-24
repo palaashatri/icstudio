@@ -59,6 +59,7 @@ fn layout(shapes: Vec<LayoutShape>) -> Layout {
     cells.insert(
         "TOP".to_string(),
         LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes,
             instances: Vec::new(),
@@ -132,6 +133,7 @@ fn polygon_inside_a_rotated_instance_keeps_exact_connectivity() {
     // still join the polygon net and the notch rectangle must not, giving
     // exactly two nets in total.
     let leaf = LayoutCell {
+        labels: Vec::new(),
         name: "LEAF".to_string(),
         shapes: vec![
             polygon_shape(METAL, L_SHAPE),
@@ -141,6 +143,7 @@ fn polygon_inside_a_rotated_instance_keeps_exact_connectivity() {
         instances: Vec::new(),
     };
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: Vec::new(),
         instances: vec![Instance {
@@ -468,6 +471,7 @@ fn capacitor_with_u_notch_plate_and_path_plate_uses_exact_overlap() {
             cells: [(
                 "TOP".to_string(),
                 LayoutCell {
+                    labels: Vec::new(),
                     name: "TOP".to_string(),
                     shapes: vec![
                         path_shape(10, &[(0, 10), (100, 10), (100, 100)], 20),

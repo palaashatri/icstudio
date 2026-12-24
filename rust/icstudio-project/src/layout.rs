@@ -23,6 +23,9 @@
 //!   repeated at the end, per spec (`XY` first point == last point).
 //! - `PATH` elements: `LAYER`, `DATATYPE`, `PATHTYPE` 4, `WIDTH` (int32 DBU),
 //!   `BGNEXTN`/`ENDEXTN` 0 (flush ends), `XY`, `ENDEL`.
+//! - `TEXT` elements: `LAYER`, `TEXTTYPE`, `XY`, `STRING` (at most 512
+//!   bytes). `PRESENTATION`, `STRANS`, `MAG`, `ANGLE`, `PATHTYPE`, and
+//!   `WIDTH` are accepted on read and dropped: they only affect drawing.
 //! - `SREF` elements: `SNAME`, `STRANS` (mirror bit only), `MAG` 1.0,
 //!   `ANGLE`, `XY` origin, `ENDEL`. The model carries only the eight
 //!   `STRANS`/`ANGLE` transform combinations, so no arbitrary angle or
@@ -52,7 +55,7 @@
 //!
 //! # Not supported (never emitted; the reader rejects them by name)
 //!
-//! `AREF` (the model has no placement arrays), `NODE`, `TEXT`/`TEXTTYPE`,
+//! `AREF` (the model has no placement arrays), `NODE`,
 //! `BOX`, `FORMAT`/`MASK`/`ENDMASKS`, and any other record outside the
 //! supported list above. Shape properties are not emitted either (only the
 //! `SREF` name property described above).
@@ -60,8 +63,8 @@
 //! # Names and limits
 //!
 //! Per spec, ASCII payloads are padded with one trailing NUL byte when odd
-//! length. The writer never truncates: `LIBNAME` is at most 44 bytes,
-//! `STRNAME`/`SNAME` at most 32, `PROPVALUE` at most 128, printable ASCII
+//! length. The writer never truncates: `LIBNAME`, `STRNAME`,
+//! and `SNAME` are at most 127 bytes, `PROPVALUE` at most 128, printable ASCII
 //! only, and every violation is a named [`LayoutError`]. One `XY` record
 //! holds at most 8191 points (4 + 8*8191 = 65532 bytes fits the 16-bit
 //! length field); coordinates and path widths must fit signed 32-bit DBU.
@@ -89,10 +92,11 @@ const GDS_VERSION: i16 = 600;
 pub const GDS_DEFAULT_USER_UNIT_METERS: f64 = 1e-6;
 /// One record holds at most 65535 bytes: 4 framing bytes + 8 per XY point.
 const MAX_XY_POINTS: usize = 8191;
-/// GDSII `LIBNAME` limit.
-const LIBNAME_MAX_BYTES: usize = 44;
-/// GDSII `STRNAME`/`SNAME` limit.
-const STRNAME_MAX_BYTES: usize = 32;
+/// `LIBNAME` limit. The original stream format stopped at 44 bytes; current
+/// tools and open PDKs (sky130 reaches 49) write longer names.
+const LIBNAME_MAX_BYTES: usize = 127;
+/// `STRNAME`/`SNAME` limit. Raised from the original 32 bytes likewise.
+const STRNAME_MAX_BYTES: usize = 127;
 /// GDSII `PROPVALUE` limit.
 const PROPVALUE_MAX_BYTES: usize = 128;
 
@@ -103,6 +107,8 @@ const DATA_INT2: u8 = 0x02;
 const DATA_INT4: u8 = 0x03;
 const DATA_REAL8: u8 = 0x05;
 const DATA_ASCII: u8 = 0x06;
+/// Longest label text, the GDSII `STRING` limit.
+const LABEL_MAX_BYTES: usize = 512;
 
 /// GDSII record types used by the layout reader and writer.
 mod record {
@@ -117,6 +123,10 @@ mod record {
     pub const BOUNDARY: u8 = 0x08;
     pub const PATH: u8 = 0x09;
     pub const SREF: u8 = 0x0A;
+    pub const TEXT: u8 = 0x0C;
+    pub const TEXTTYPE: u8 = 0x16;
+    pub const PRESENTATION: u8 = 0x17;
+    pub const STRING: u8 = 0x19;
     pub const LAYER: u8 = 0x0D;
     pub const DATATYPE: u8 = 0x0E;
     pub const WIDTH: u8 = 0x0F;
@@ -316,12 +326,23 @@ pub struct Instance {
     pub transform: Transform,
 }
 
-/// One layout cell: drawn shapes plus instances of other cells.
+/// A text annotation anchored at a point, as GDSII `TEXT` carries it. It
+/// names pins and nets and is not geometry: rule checks ignore it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutLabel {
+    pub layer: u16,
+    pub texttype: u16,
+    pub position: (i64, i64),
+    pub text: String,
+}
+
+/// One layout cell: drawn shapes, labels, and instances of other cells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutCell {
     pub name: String,
     pub shapes: Vec<LayoutShape>,
     pub instances: Vec<Instance>,
+    pub labels: Vec<LayoutLabel>,
 }
 
 /// Hierarchical layout library.
@@ -390,6 +411,9 @@ impl Layout {
             }
             for shape in &cell.shapes {
                 shape.validate()?;
+            }
+            for label in &cell.labels {
+                check_gds_name(&label.text, "label", LABEL_MAX_BYTES)?;
             }
         }
         self.check_acyclic()
@@ -509,6 +533,9 @@ fn write_cell(out: &mut Vec<u8>, cell: &LayoutCell) -> Result<(), LayoutError> {
     for instance in &cell.instances {
         write_instance(out, instance)?;
     }
+    for label in &cell.labels {
+        write_label(out, label)?;
+    }
     push_empty(out, record::ENDSTR);
     Ok(())
 }
@@ -559,6 +586,20 @@ fn write_shape(out: &mut Vec<u8>, shape: &LayoutShape) -> Result<(), LayoutError
             push_empty(out, record::ENDEL);
         }
     }
+    Ok(())
+}
+
+fn write_label(out: &mut Vec<u8>, label: &LayoutLabel) -> Result<(), LayoutError> {
+    push_empty(out, record::TEXT);
+    push_int2(out, record::LAYER, gds_layer(label.layer, "LAYER")?);
+    push_int2(
+        out,
+        record::TEXTTYPE,
+        gds_layer(label.texttype, "TEXTTYPE")?,
+    );
+    push_xy(out, &[label.position])?;
+    push_ascii(out, record::STRING, &label.text);
+    push_empty(out, record::ENDEL);
     Ok(())
 }
 
@@ -740,6 +781,7 @@ fn read_structure(
         name: name.clone(),
         shapes: Vec::new(),
         instances: Vec::new(),
+        labels: Vec::new(),
     };
     loop {
         let record = take(records, index, "ENDSTR")?;
@@ -747,6 +789,7 @@ fn read_structure(
             record::BOUNDARY => read_boundary(records, index, &mut cell.shapes)?,
             record::PATH => read_path(records, index, &mut cell.shapes)?,
             record::SREF => read_sref(records, index, &mut cell.instances)?,
+            record::TEXT => read_text(records, index, &mut cell.labels)?,
             record::ENDSTR => break,
             other => {
                 return Err(LayoutError::new(format!(
@@ -801,6 +844,63 @@ fn read_boundary(
         layer,
         datatype,
         geometry: boundary_geometry(points)?,
+    });
+    Ok(())
+}
+
+/// Reads one `TEXT` element. Its presentation, orientation, and size
+/// records only affect drawing and are not kept.
+fn read_text(
+    records: &[gds::Record],
+    index: &mut usize,
+    labels: &mut Vec<LayoutLabel>,
+) -> Result<(), LayoutError> {
+    let mut layer: Option<u16> = None;
+    let mut texttype: Option<u16> = None;
+    let mut points: Option<Vec<(i64, i64)>> = None;
+    let mut text: Option<String> = None;
+    loop {
+        let record = take(records, index, "ENDEL")?;
+        match record.record_type {
+            record::LAYER => set_once(
+                &mut layer,
+                non_negative_int2(record, "LAYER")?,
+                "LAYER",
+                "TEXT",
+            )?,
+            record::TEXTTYPE => set_once(
+                &mut texttype,
+                non_negative_int2(record, "TEXTTYPE")?,
+                "TEXTTYPE",
+                "TEXT",
+            )?,
+            record::PRESENTATION
+            | record::STRANS
+            | record::MAG
+            | record::ANGLE
+            | record::PATHTYPE
+            | record::WIDTH => {}
+            record::XY => set_once(&mut points, xy(record)?, "XY", "TEXT")?,
+            record::STRING => set_once(&mut text, ascii(&record.payload)?, "STRING", "TEXT")?,
+            record::ENDEL => break,
+            other => {
+                return Err(LayoutError::new(format!(
+                    "unexpected GDSII record 0x{other:02x} at byte {} in TEXT",
+                    record.offset
+                )));
+            }
+        }
+    }
+    let missing = |field: &str| LayoutError::new(format!("GDSII TEXT is missing {field}"));
+    let points = points.ok_or_else(|| missing("XY"))?;
+    let [position] = points[..] else {
+        return Err(LayoutError::new("GDSII TEXT XY must hold one point"));
+    };
+    labels.push(LayoutLabel {
+        layer: layer.ok_or_else(|| missing("LAYER"))?,
+        texttype: texttype.ok_or_else(|| missing("TEXTTYPE"))?,
+        position,
+        text: text.ok_or_else(|| missing("STRING"))?,
     });
     Ok(())
 }
@@ -1271,6 +1371,7 @@ mod tests {
         use Transform::*;
 
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 LayoutShape {
@@ -1297,6 +1398,7 @@ mod tests {
 
         let transforms = [R0, R90, R180, R270, MX, MY, MXR90, MYR90];
         let mid = LayoutCell {
+            labels: Vec::new(),
             name: "MID".to_string(),
             shapes: vec![LayoutShape {
                 layer: 10,
@@ -1316,6 +1418,7 @@ mod tests {
         };
 
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![LayoutShape {
                 layer: 20,
@@ -1436,10 +1539,10 @@ mod tests {
     #[test]
     fn unknown_record_is_rejected() {
         let mut elements = Vec::new();
-        push_ascii(&mut elements, 0x0C, "TEXT");
+        push_empty(&mut elements, 0x15); // NODE
         let bytes = library_stream(&structure("A", &elements));
         let error = read_gds(&bytes).unwrap_err();
-        assert!(error.0.contains("0x0c"), "{error}");
+        assert!(error.0.contains("0x15"), "{error}");
     }
 
     #[test]
@@ -1525,6 +1628,7 @@ mod tests {
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: vec![LayoutShape {
                     layer: 1,
@@ -1769,6 +1873,7 @@ mod tests {
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: Vec::new(),
                 instances: Vec::new(),
@@ -1797,18 +1902,18 @@ mod tests {
 
     #[test]
     fn writer_names_name_point_and_datatype_limits() {
-        // LIBNAME over 44 bytes: named, never truncated.
+        // LIBNAME over 127 bytes: named, never truncated.
         let mut layout = tiny_layout();
-        layout.name = "A".repeat(45);
+        layout.name = "A".repeat(128);
         let error = write_gds(&layout).unwrap_err();
         assert!(
-            error.0.contains("exceeds the GDSII limit of 44 bytes"),
+            error.0.contains("exceeds the GDSII limit of 127 bytes"),
             "{error}"
         );
 
-        // STRNAME over 32 bytes.
+        // STRNAME over 127 bytes.
         let mut layout = tiny_layout();
-        let long = "C".repeat(33);
+        let long = "C".repeat(128);
         layout.top = long.clone();
         let cell = layout.cells.remove("TOP").unwrap();
         layout
@@ -1816,7 +1921,7 @@ mod tests {
             .insert(long.clone(), LayoutCell { name: long, ..cell });
         let error = write_gds(&layout).unwrap_err();
         assert!(
-            error.0.contains("exceeds the GDSII limit of 32 bytes"),
+            error.0.contains("exceeds the GDSII limit of 127 bytes"),
             "{error}"
         );
 

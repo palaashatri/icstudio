@@ -103,6 +103,7 @@ fn inverter_shapes() -> Vec<LayoutShape> {
 
 fn layout(name: &str) -> Layout {
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: inverter_shapes(),
         instances: Vec::new(),

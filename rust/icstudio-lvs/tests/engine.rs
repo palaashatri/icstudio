@@ -51,6 +51,7 @@ fn shape(layer: u16, datatype: u16, min_x: i64, min_y: i64, max_x: i64, max_y: i
 
 fn single_cell_layout(name: &str, shapes: Vec<LayoutShape>) -> Layout {
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes,
         instances: Vec::new(),
@@ -221,6 +222,7 @@ fn a_mislabelled_net_is_diagnosed() {
 #[test]
 fn devices_inside_a_rotated_instance_are_extracted() {
     let leaf = LayoutCell {
+        labels: Vec::new(),
         name: "MOS".to_string(),
         shapes: vec![
             shape(POLY, 0, 50, -20, 60, 130),
@@ -238,6 +240,7 @@ fn devices_inside_a_rotated_instance_are_extracted() {
         instances: Vec::new(),
     };
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: Vec::new(),
         instances: vec![Instance {
@@ -554,11 +557,13 @@ fn a_diode_inside_a_180_rotated_instance_keeps_material_polarity() {
     // After R180 the p-material sits on the high-coordinate side; a
     // coordinate-based assignment would flip anode/cathode, material must not.
     let leaf = LayoutCell {
+        labels: Vec::new(),
         name: "DIODE".to_string(),
         shapes: diode_shapes(),
         instances: Vec::new(),
     };
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: Vec::new(),
         instances: vec![Instance {
@@ -666,11 +671,13 @@ fn a_diode_is_recognised_per_junction_despite_a_second_junction_remainder() {
 #[test]
 fn a_resistor_inside_a_rotated_instance_is_extracted() {
     let leaf = LayoutCell {
+        labels: Vec::new(),
         name: "RES".to_string(),
         shapes: resistor_shapes(LABEL_A, LABEL_B),
         instances: Vec::new(),
     };
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: Vec::new(),
         instances: vec![Instance {
