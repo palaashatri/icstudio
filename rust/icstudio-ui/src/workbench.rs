@@ -20379,7 +20379,7 @@ impl Workbench {
         } else {
             let (center_x, center_y) = geometry.center();
             layout.viewport.offset_x = size.0 / 2.0 - center_x as f32 * layout.viewport.scale;
-            layout.viewport.offset_y = size.1 / 2.0 - center_y as f32 * layout.viewport.scale;
+            layout.viewport.offset_y = size.1 / 2.0 + center_y as f32 * layout.viewport.scale;
         }
         layout.is_fitted = false;
         if let Some(session) = layout.session.as_ref() {
@@ -22168,7 +22168,7 @@ impl Workbench {
                 ds::draw::SNAP_DBU,
             ),
             snap_dbu(
-                ((px.1 - viewport.offset_y) / viewport.scale).round() as i64,
+                ((viewport.offset_y - px.1) / viewport.scale).round() as i64,
                 ds::draw::SNAP_DBU,
             ),
         ))
@@ -32904,7 +32904,8 @@ impl Workbench {
                 instance_path: key.instance_path().to_vec(),
                 shape_index: key.shape_index(),
                 dx: dx * step,
-                dy: dy * step,
+                // Arrow keys give screen directions; layout Y points up.
+                dy: -dy * step,
             });
             return;
         }
@@ -34363,10 +34364,10 @@ impl Workbench {
         let center_x = layout.viewport.width / 2.0;
         let center_y = layout.viewport.height / 2.0;
         let world_x = (center_x - layout.viewport.offset_x) / layout.viewport.scale;
-        let world_y = (center_y - layout.viewport.offset_y) / layout.viewport.scale;
+        let world_y = (layout.viewport.offset_y - center_y) / layout.viewport.scale;
         layout.viewport.scale *= factor;
         layout.viewport.offset_x = center_x - world_x * layout.viewport.scale;
-        layout.viewport.offset_y = center_y - world_y * layout.viewport.scale;
+        layout.viewport.offset_y = center_y + world_y * layout.viewport.scale;
         if let Some(session) = layout.session.as_ref() {
             layout.scene = LayoutScene::build_in_cell(
                 &session.layout,
@@ -35204,7 +35205,7 @@ impl Workbench {
                     let local_x = x - self.layout_canvas_left();
                     (
                         (local_x - viewport.offset_x) / viewport.scale,
-                        (y - viewport.offset_y) / viewport.scale,
+                        (viewport.offset_y - y) / viewport.scale,
                     )
                 }
                 None => (x, y),
@@ -55039,7 +55040,7 @@ fn layout_tree(
             .flex_row()
             .items_center()
             .gap(gpui_kit::px(space.xs))
-            .h(gpui_kit::px(metrics.row_height_compact))
+            .min_h(gpui_kit::px(metrics.row_height_compact))
             .pl(gpui_kit::px(space.xs + row.depth() as f32 * space.lg))
             .pr(gpui_kit::px(space.xs))
             .rounded(gpui_kit::px(radii.sm))
@@ -57422,6 +57423,29 @@ fn layout_canvas(
         ));
     }
 
+    // Pin and net names, over the geometry. They are not click targets.
+    for (index, label) in canvas.scene.labels().iter().enumerate() {
+        if canvas
+            .hidden_layers
+            .contains(&(label.layer, label.texttype))
+        {
+            continue;
+        }
+        area = area.child(
+            div()
+                .id(format!("layout-label-{index}"))
+                .test_support()
+                .role(Role::Label)
+                .aria_label(label.text.clone())
+                .absolute()
+                .left(gpui_kit::px(label.position.x))
+                .top(gpui_kit::px(label.position.y))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.text))
+                .child(label.text.clone()),
+        );
+    }
+
     // Draw previews paint over the committed shapes but under markers:
     // the snapped rectangle rubber band, and the live path/polygon
     // polyline (one segment per pair of collected vertices, a dot per
@@ -57594,7 +57618,7 @@ fn pcell_preview_rect(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> Opt
 fn layout_screen_point(viewport: Viewport, dbu: (i64, i64)) -> (f32, f32) {
     (
         dbu.0 as f32 * viewport.scale + viewport.offset_x,
-        dbu.1 as f32 * viewport.scale + viewport.offset_y,
+        viewport.offset_y - dbu.1 as f32 * viewport.scale,
     )
 }
 
@@ -115566,6 +115590,42 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn labels_are_drawn_and_hidden_with_their_layer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let mut layout = fixture_layout();
+        layout
+            .cells
+            .get_mut("TOP")
+            .expect("top cell")
+            .labels
+            .push(icstudio_project::LayoutLabel {
+                layer: 67,
+                texttype: 5,
+                position: (150, 150),
+                text: "VPWR".to_string(),
+            });
+        LayoutStore::save_at(root.path(), 0, &layout).expect("save fixture");
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let label = window.find("layout-label-0");
+            assert!(label.visible());
+            assert_eq!(label.label(), Some("VPWR"));
+            content.update(cx, |this, cx| {
+                let canvas = this.layout.as_mut().expect("layout");
+                canvas.hidden_layers.insert((67, 5));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("layout-label-0").is_none());
+        })
+        .expect("window");
+    }
+
+    #[gpui_kit::test]
     fn opens_layout_from_the_store_and_selects_shapes(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let root = root_with_layout_fixture();
@@ -125667,7 +125727,7 @@ END LIBRARY
         );
         (
             dbu.0 as f32 * viewport.scale + viewport.offset_x,
-            dbu.1 as f32 * viewport.scale + viewport.offset_y,
+            viewport.offset_y - dbu.1 as f32 * viewport.scale,
         )
     }
 
@@ -138868,7 +138928,7 @@ END LIBRARY
             let origin = canvas_bounds.origin;
             let at = point(
                 origin.x + px(15.0 * viewport.scale + viewport.offset_x),
-                origin.y + px(42.0 * viewport.scale + viewport.offset_y),
+                origin.y + px(viewport.offset_y - 42.0 * viewport.scale),
             );
             mouse_down_at(window, cx, at, 1);
             assert!(window.try_find("inspector-error").is_none());

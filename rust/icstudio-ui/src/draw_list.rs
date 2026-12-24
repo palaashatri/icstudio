@@ -869,7 +869,7 @@ mod tests {
                 cells,
             },
             "TOP",
-            Viewport::new(260.0, 200.0, 2.0, 20.0, 10.0),
+            Viewport::new(260.0, 200.0, 2.0, 20.0, 190.0),
         )
     }
 
@@ -1472,7 +1472,7 @@ mod tests {
         assert!(matches!(
             dashes[0],
             DrawPrimitive::Polyline { points, width, color, label }
-                if points.as_slice() == [(105.0, 5.0), (111.0, 5.0)]
+                if points.as_slice() == [(105.0, 95.0), (111.0, 95.0)]
                     && *width == FLIGHT_LINE_WIDTH
                     && *color == FLIGHT_LINE_COLOR
                     && label == "flight out"

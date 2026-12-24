@@ -202,8 +202,7 @@ mod tests {
 
     #[test]
     fn a_net_name_present_in_both_views_probes_every_matching_shape() {
-        let layout_scene =
-            LayoutScene::build(&layout(), "TOP", Viewport::new(200.0, 100.0, 1.0, 0.0, 0.0));
+        let layout_scene = LayoutScene::build(&layout(), "TOP", Viewport::identity(200.0, 100.0));
         let schematic_scene = SchematicScene::layout(&schematic());
 
         // Schematic instance -> layout shapes on the matching net label.
@@ -234,8 +233,7 @@ mod tests {
 
     #[test]
     fn both_directions_name_the_same_shapes_and_instances() {
-        let layout_scene =
-            LayoutScene::build(&layout(), "TOP", Viewport::new(200.0, 100.0, 1.0, 0.0, 0.0));
+        let layout_scene = LayoutScene::build(&layout(), "TOP", Viewport::identity(200.0, 100.0));
         let schematic_scene = SchematicScene::layout(&schematic());
 
         // The association is the symmetric intersection of the two label
@@ -328,7 +326,7 @@ mod tests {
             top: "TOP".to_string(),
             cells,
         };
-        let scene = LayoutScene::build(&layout, "TOP", Viewport::new(500.0, 100.0, 1.0, 0.0, 0.0));
+        let scene = LayoutScene::build(&layout, "TOP", Viewport::identity(500.0, 100.0));
 
         let mut keys: Vec<_> = matching_shapes(&scene, &net_labels("out"))
             .into_iter()
@@ -353,8 +351,7 @@ mod tests {
 
     #[test]
     fn unmatched_labels_probe_nothing() {
-        let layout_scene =
-            LayoutScene::build(&layout(), "TOP", Viewport::new(200.0, 100.0, 1.0, 0.0, 0.0));
+        let layout_scene = LayoutScene::build(&layout(), "TOP", Viewport::identity(200.0, 100.0));
         let schematic_scene = SchematicScene::layout(&schematic());
         let labels = net_labels("missing");
         assert!(matching_shapes(&layout_scene, &labels).is_empty());

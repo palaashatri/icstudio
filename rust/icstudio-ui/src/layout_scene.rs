@@ -189,7 +189,8 @@ impl Rect {
     }
 }
 
-/// Layout-to-canvas mapping: `screen = layout * scale + offset`.
+/// Layout-to-canvas mapping. Layout Y points up and canvas Y points down:
+/// `screen_x = offset_x + x * scale`, `screen_y = offset_y - y * scale`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
     /// Canvas width in pixels.
@@ -221,9 +222,9 @@ impl Viewport {
         }
     }
 
-    /// One database unit per pixel, layout origin at the canvas origin.
+    /// One database unit per pixel, layout origin at the bottom-left corner.
     pub fn identity(width: f32, height: f32) -> Self {
-        Viewport::new(width, height, 1.0, 0.0, 0.0)
+        Viewport::new(width, height, 1.0, 0.0, height)
     }
 
     /// Fits a layout-space bounding box cleanly centered inside the canvas with `padding`.
@@ -256,7 +257,7 @@ impl Viewport {
         let center_x = (i128::from(bounds.min_x) + i128::from(bounds.max_x)) as f64 * 0.5;
         let center_y = (i128::from(bounds.min_y) + i128::from(bounds.max_y)) as f64 * 0.5;
         let offset_x = (f64::from(width) * 0.5 - center_x * scale_f64) as f32;
-        let offset_y = (f64::from(height) * 0.5 - center_y * scale_f64) as f32;
+        let offset_y = (f64::from(height) * 0.5 + center_y * scale_f64) as f32;
         Viewport::new(width, height, scale, offset_x, offset_y)
     }
 
@@ -269,7 +270,7 @@ impl Viewport {
     fn screen(&self, x: i128, y: i128) -> Point {
         Point::new(
             (x as f64 * f64::from(self.scale) + f64::from(self.offset_x)) as f32,
-            (y as f64 * f64::from(self.scale) + f64::from(self.offset_y)) as f32,
+            (f64::from(self.offset_y) - y as f64 * f64::from(self.scale)) as f32,
         )
     }
 
@@ -644,12 +645,22 @@ impl FlightLine {
     }
 }
 
+/// One text label placed on the canvas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneLabel {
+    pub layer: u16,
+    pub texttype: u16,
+    pub text: String,
+    pub position: Point,
+}
+
 /// A fully flattened and clipped layout canvas.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutScene {
     top: String,
     viewport: Viewport,
     shapes: Vec<ShapeRef>,
+    labels: Vec<SceneLabel>,
     rows: Vec<InstanceRow>,
     layers: Vec<(u16, u16)>,
     bounds: Rect,
@@ -699,6 +710,7 @@ impl LayoutScene {
                     top: top_cell.to_string(),
                     viewport,
                     shapes: Vec::new(),
+                    labels: Vec::new(),
                     rows: Vec::new(),
                     layers: Vec::new(),
                     bounds: Rect::ZERO,
@@ -710,6 +722,7 @@ impl LayoutScene {
                     top: top_cell.to_string(),
                     viewport,
                     shapes: Vec::new(),
+                    labels: Vec::new(),
                     rows: Vec::new(),
                     layers: Vec::new(),
                     bounds: Rect::ZERO,
@@ -741,6 +754,8 @@ impl LayoutScene {
             layout,
             viewport,
             shapes: Vec::new(),
+            labels: Vec::new(),
+            considered_labels: 0,
             rows: Vec::new(),
             truncated: false,
             max_flattened_shapes,
@@ -764,6 +779,12 @@ impl LayoutScene {
             .shapes
             .iter()
             .map(|shape| (shape.layer, shape.datatype))
+            .chain(
+                builder
+                    .labels
+                    .iter()
+                    .map(|label| (label.layer, label.texttype)),
+            )
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -778,6 +799,7 @@ impl LayoutScene {
             top: top_cell.to_string(),
             viewport,
             shapes: builder.shapes,
+            labels: builder.labels,
             rows: builder.rows,
             layers,
             bounds,
@@ -809,6 +831,11 @@ impl LayoutScene {
     /// Drawn shapes in draw order (last is topmost).
     pub fn shapes(&self) -> &[ShapeRef] {
         &self.shapes
+    }
+
+    /// Labels inside the viewport, in walk order.
+    pub fn labels(&self) -> &[SceneLabel] {
+        &self.labels
     }
 
     /// Cell tree rows in walk order (top cell first).
@@ -918,6 +945,9 @@ struct Builder<'a> {
     layout: &'a Layout,
     viewport: Viewport,
     shapes: Vec<ShapeRef>,
+    labels: Vec<SceneLabel>,
+    /// Label occurrences considered, capped like the shapes.
+    considered_labels: usize,
     rows: Vec<InstanceRow>,
     truncated: bool,
     /// Flattened-shape budget (see [`MAX_FLATTENED_SHAPES`]); production
@@ -990,6 +1020,24 @@ impl Builder<'_> {
                     bbox,
                     layout_bbox,
                     geometry,
+                });
+            }
+        }
+
+        for label in &cell.labels {
+            if self.considered_labels >= self.max_flattened_shapes {
+                self.truncated = true;
+                break;
+            }
+            self.considered_labels += 1;
+            let (x, y) = transform.apply(label.position.0, label.position.1);
+            let position = self.viewport.screen(x, y);
+            if self.viewport.bounds().contains(position.x, position.y) {
+                self.labels.push(SceneLabel {
+                    layer: label.layer,
+                    texttype: label.texttype,
+                    text: label.text.clone(),
+                    position,
                 });
             }
         }
@@ -1611,9 +1659,9 @@ mod tests {
             assert_bbox(
                 shape.bbox(),
                 min_x + 250.0,
-                min_y + 250.0,
+                250.0 - max_y,
                 max_x + 250.0,
-                max_y + 250.0,
+                250.0 - min_y,
             );
         }
     }
@@ -1638,9 +1686,9 @@ mod tests {
         assert_bbox(
             shape.bbox(),
             45.0 + 250.0,
-            15.0 + 250.0,
+            250.0 - 35.0,
             75.0 + 250.0,
-            35.0 + 250.0,
+            250.0 - 15.0,
         );
         assert_eq!(shape.cell_path_text(), "TOP / MID / LEAF");
         assert_eq!(shape.instance_path(), ["mid", "leaf"]);
@@ -1773,7 +1821,7 @@ mod tests {
         );
         // Bounds cover only the emitted prefix (at most one `b` offset),
         // not the x=200..600 shapes the uncapped walk would reach.
-        assert_bbox(scene.bounds(), 0.0, 0.0, 105.0, 5.0);
+        assert_bbox(scene.bounds(), 0.0, 1995.0, 105.0, 2000.0);
     }
 
     #[test]
@@ -1856,8 +1904,8 @@ mod tests {
             Viewport::identity(100.0, 100.0),
         );
         assert_eq!(scene.shapes().len(), 2);
-        assert_bbox(scene.shapes()[0].bbox(), 0.0, 0.0, 50.0, 50.0);
-        assert_bbox(scene.shapes()[1].bbox(), 90.0, 90.0, 100.0, 100.0);
+        assert_bbox(scene.shapes()[0].bbox(), 0.0, 50.0, 50.0, 100.0);
+        assert_bbox(scene.shapes()[1].bbox(), 90.0, 0.0, 100.0, 10.0);
         assert_eq!(scene.visible_layers().to_vec(), [(1, 0), (3, 0)]);
     }
 
@@ -1920,12 +1968,12 @@ mod tests {
             Viewport::identity(200.0, 200.0),
         );
         // Inside both: the later shape wins.
-        assert_eq!(scene.hit_test(40.0, 40.0).unwrap().shape_index(), 1);
-        assert_eq!(scene.hit_test(40.0, 40.0).unwrap().layer(), 2);
+        assert_eq!(scene.hit_test(40.0, 160.0).unwrap().shape_index(), 1);
+        assert_eq!(scene.hit_test(40.0, 160.0).unwrap().layer(), 2);
         // Inside the larger shape only.
-        assert_eq!(scene.hit_test(10.0, 10.0).unwrap().shape_index(), 0);
+        assert_eq!(scene.hit_test(10.0, 190.0).unwrap().shape_index(), 0);
         // Outside every shape.
-        assert!(scene.hit_test(150.0, 150.0).is_none());
+        assert!(scene.hit_test(150.0, 50.0).is_none());
         // Selection by identity.
         let key = scene.shapes()[1].key();
         assert_eq!(scene.shape(&key).unwrap().layer(), 2);
@@ -2016,7 +2064,7 @@ mod tests {
             ShapeKey::new(vec!["mid".into()], 0)
         );
         assert_eq!(scene.shapes()[0].cell_path_text(), "TOP / MID");
-        assert_bbox(scene.shapes()[0].bbox(), 250.0, 250.0, 255.0, 255.0);
+        assert_bbox(scene.shapes()[0].bbox(), 250.0, 245.0, 255.0, 250.0);
         assert_eq!(
             scene.shapes()[1].key(),
             ShapeKey::new(vec!["mid".into(), "leaf".into()], 0)
@@ -2026,9 +2074,9 @@ mod tests {
         assert_bbox(
             scene.shapes()[1].bbox(),
             50.0 + 250.0,
-            10.0 + 250.0,
+            250.0 - 30.0,
             80.0 + 250.0,
-            30.0 + 250.0,
+            250.0 - 10.0,
         );
         assert_eq!(scene.instances()[0].path_text(), "TOP/mid");
         assert_eq!(scene.instances()[1].path_text(), "TOP/mid/leaf");
@@ -2112,11 +2160,11 @@ mod tests {
         // ShapeKey order: a_mid/out shapes 0,1,2, then b_mid/out shapes
         // 0,1,2 — the reverse of their draw order.
         let expected = vec![
-            (Point::new(105.0, 5.0), Point::new(125.0, 5.0)),
-            (Point::new(125.0, 5.0), Point::new(145.0, 5.0)),
-            (Point::new(145.0, 5.0), Point::new(105.0, 105.0)),
-            (Point::new(105.0, 105.0), Point::new(125.0, 105.0)),
-            (Point::new(125.0, 105.0), Point::new(145.0, 105.0)),
+            (Point::new(105.0, 495.0), Point::new(125.0, 495.0)),
+            (Point::new(125.0, 495.0), Point::new(145.0, 495.0)),
+            (Point::new(145.0, 495.0), Point::new(105.0, 395.0)),
+            (Point::new(105.0, 395.0), Point::new(125.0, 395.0)),
+            (Point::new(125.0, 395.0), Point::new(145.0, 395.0)),
         ];
         assert_eq!(endpoints(&lines), expected);
         assert!(lines.iter().all(|line| line.net == "out"));
@@ -2177,7 +2225,7 @@ mod tests {
         let lines = scene.flight_lines("out");
         assert_eq!(
             endpoints(&lines),
-            vec![(Point::new(105.0, 5.0), Point::new(30.0, 40.0))]
+            vec![(Point::new(105.0, 495.0), Point::new(30.0, 460.0))]
         );
     }
 
@@ -2185,16 +2233,16 @@ mod tests {
     fn flight_lines_follow_the_viewport_mapping() {
         // Same fixture through a scaled/translated viewport (the zoom/pan
         // path rebuilds the scene with a new viewport): layout centre
-        // (105, 5) maps to (105*2+10, 5*2+20) = (220, 30).
+        // (105, 5) maps to (105*2+10, 980-5*2) = (220, 970).
         let scene = LayoutScene::build(
             &flight_fixture(),
             "TOP",
-            Viewport::new(1000.0, 1000.0, 2.0, 10.0, 20.0),
+            Viewport::new(1000.0, 1000.0, 2.0, 10.0, 980.0),
         );
         let lines = scene.flight_lines("out");
         assert_eq!(lines.len(), 5);
-        assert_eq!(lines[0].from, Point::new(220.0, 30.0));
-        assert_eq!(lines[0].to, Point::new(260.0, 30.0));
+        assert_eq!(lines[0].from, Point::new(220.0, 970.0));
+        assert_eq!(lines[0].to, Point::new(260.0, 970.0));
     }
 
     #[test]
@@ -2280,7 +2328,7 @@ mod tests {
         let t_cy = (t_min.y + t_max.y) * 0.5;
         assert!((t_cx - 450.0).abs() < 0.05, "tall center x={t_cx}");
         assert!((t_cy - 350.0).abs() < 0.05, "tall center y={t_cy}");
-        let t_span_y = t_max.y - t_min.y;
+        let t_span_y = t_min.y - t_max.y;
         assert!(
             (700.0 * 0.80..=700.0 - 47.9).contains(&t_span_y),
             "tall limiting Y span {t_span_y} should fill >=80% of 700px"
@@ -2304,9 +2352,9 @@ mod tests {
             max.x - min.x
         );
         assert!(
-            max.y - min.y < 20.0,
+            min.y - max.y < 20.0,
             "marker span too large: {:?}",
-            max.y - min.y
+            min.y - max.y
         );
     }
 
@@ -2315,12 +2363,12 @@ mod tests {
         let viewport = Viewport::identity(100.0, 100.0);
         assert_eq!(
             viewport.screen_rect(LayoutRect::new(10, 20, 30, 50).unwrap()),
-            Some(Rect::new(10.0, 20.0, 20.0, 30.0))
+            Some(Rect::new(10.0, 50.0, 20.0, 30.0))
         );
         // Partially outside: the shared interior is kept.
         assert_eq!(
             viewport.screen_rect(LayoutRect::new(-50, -50, 50, 50).unwrap()),
-            Some(Rect::new(0.0, 0.0, 50.0, 50.0))
+            Some(Rect::new(0.0, 50.0, 50.0, 50.0))
         );
         // Entirely outside: nothing to draw.
         assert_eq!(
@@ -2330,7 +2378,35 @@ mod tests {
         // A degenerate marker survives with zero size.
         assert_eq!(
             viewport.screen_rect(LayoutRect::new(10, 10, 10, 10).unwrap()),
-            Some(Rect::new(10.0, 10.0, 0.0, 0.0))
+            Some(Rect::new(10.0, 90.0, 0.0, 0.0))
         );
+    }
+
+    #[test]
+    fn labels_follow_their_instance_transform() {
+        let mut leaf = cell("LEAF", Vec::new(), Vec::new());
+        leaf.labels.push(icstudio_project::LayoutLabel {
+            layer: 67,
+            texttype: 5,
+            position: (10, 20),
+            text: "A".to_string(),
+        });
+        let top = cell(
+            "TOP",
+            Vec::new(),
+            vec![instance("leaf", "LEAF", (100, 0), Transform::MX)],
+        );
+        let scene = LayoutScene::build(&layout("TOP", vec![leaf, top]), "TOP", centered());
+        // (10, 20) mirrored about X is (10, -20); +100 in x; +250 canvas.
+        assert_eq!(
+            scene.labels(),
+            [SceneLabel {
+                layer: 67,
+                texttype: 5,
+                text: "A".to_string(),
+                position: centered().screen(110, -20),
+            }]
+        );
+        assert_eq!(scene.visible_layers(), [(67, 5)]);
     }
 }
