@@ -2626,8 +2626,18 @@ impl SimulationSummary {
                 let devices = if self.devices.is_empty() {
                     String::new()
                 } else {
-                    let devices: Vec<String> = self.devices.iter().map(mos_bias_json).collect();
-                    format!(",\"devices\":[{}]", devices.join(","))
+                    let devices: Vec<String> = self
+                        .devices
+                        .iter()
+                        .take(MAX_SUMMARY_NODES)
+                        .map(mos_bias_json)
+                        .collect();
+                    let truncated = if self.devices.len() > devices.len() {
+                        format!(",\"deviceCount\":{}", self.devices.len())
+                    } else {
+                        String::new()
+                    };
+                    format!(",\"devices\":[{}]{truncated}", devices.join(","))
                 };
                 format!(
                     "{{\"analysis\":\"op\",\"runId\":\"{}\",{accuracy},\"nodeVoltages\":[{}]{devices}{persisted}}}",
@@ -3671,9 +3681,10 @@ fn mos_bias_json(bias: &MosBias) -> String {
     .map(|(key, value)| format!("\"{key}\":{}", format_voltage(*value)))
     .collect();
     format!(
-        "{{\"name\":\"{}\",\"region\":\"{}\",{}}}",
+        "{{\"name\":\"{}\",\"region\":\"{}\",\"reversed\":{},{}}}",
         escape(&bias.name),
         bias.region.name(),
+        bias.reversed,
         values.join(",")
     )
 }
@@ -4932,7 +4943,6 @@ fn run_bound_with_extra_identity(
             }
             summary.node_voltages = voltages.iter().take(MAX_SUMMARY_NODES).cloned().collect();
             summary.devices = circuit.mosfet_bias(&solution);
-            summary.devices.truncate(MAX_SUMMARY_NODES);
             if persist {
                 // One sample per node; the operating point has no sweep axis.
                 let signals: Vec<Signal> = voltages

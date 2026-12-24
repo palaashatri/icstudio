@@ -908,7 +908,8 @@ impl Circuit {
                 };
                 // The n-channel forward frame the model equations run in.
                 let (mut fgs, mut fds, mut fbs) = (polarity * vgs, polarity * vds, polarity * vbs);
-                if fds < 0.0 {
+                let reversed = fds < 0.0;
+                if reversed {
                     (fgs, fds, fbs) = (fgs - fds, -fds, fbs - fds);
                 }
                 let (point, vth, vdsat) = match element {
@@ -931,11 +932,19 @@ impl Circuit {
                         let vth = level1_threshold(fbs, model, temperature_k).0;
                         (point, vth, (fgs - vth).max(0.0))
                     }
-                    Element::Bsim4Mosfet { card, .. } => (
-                        bsim4_operating_point(vd, vg, vs, vb, card),
-                        card.threshold_voltage(fds, fbs),
-                        card.saturation_voltage(fgs, fds, fbs),
-                    ),
+                    Element::Bsim4Mosfet { card, .. } => {
+                        let card = self.bsim4_card_at_temperature(card);
+                        let point = bsim4_operating_point(vd, vg, vs, vb, &card);
+                        // The card applies its equations behind `rds`.
+                        let drop = point.current.abs() * card.rds;
+                        let (igs, ids, ibs) = (fgs - 0.5 * drop, fds - drop, fbs - 0.5 * drop);
+                        (fgs, fds) = (igs, ids);
+                        (
+                            point,
+                            card.threshold_voltage(ids, ibs),
+                            card.saturation_voltage(igs, ids, ibs),
+                        )
+                    }
                     _ => return None,
                 };
                 let region = if fgs <= vth {
@@ -948,6 +957,7 @@ impl Circuit {
                 Some(MosBias {
                     name: name.clone(),
                     region,
+                    reversed,
                     id: point.current,
                     vgs,
                     vds,
@@ -3829,14 +3839,10 @@ fn primitive_with_swap(
     (-id, -gm, gm + gds + gmb, -gmb)
 }
 
-/// Level-1 threshold magnitude at body bias `vbs`, and the body-effect
-/// square-root argument it used.
+/// Level-1 threshold magnitude at body bias `vbs` (n-channel forward frame,
+/// so PMOS biases arrive mirrored), and the body-effect square-root argument.
 fn level1_threshold(vbs: f64, model: &MosfetModel, temperature_k: f64) -> (f64, f64) {
-    let body_argument = match model.kind {
-        MosfetKind::Nmos => model.phi - vbs,
-        MosfetKind::Pmos => model.phi + vbs,
-    }
-    .max(0.0);
+    let body_argument = (model.phi - vbs).max(0.0);
     let threshold = model.vto
         + model.threshold_temperature_shift(temperature_k)
         + if model.gamma == 0.0 {
@@ -3870,10 +3876,13 @@ impl MosRegion {
 ///
 /// Voltages are terminal differences as wired and `id` flows into the drain,
 /// so a conducting PMOS has negative `vgs`, `vds`, `vth`, `vdsat` and `id`.
+/// When `reversed`, the terminal wired as drain is acting as source: `vth`,
+/// `vdsat` and `region` describe that exchanged device.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MosBias {
     pub name: String,
     pub region: MosRegion,
+    pub reversed: bool,
     pub id: f64,
     pub vgs: f64,
     pub vds: f64,
@@ -3921,11 +3930,8 @@ fn primitive(
     let gmb = if model.gamma == 0.0 || body_argument <= 0.0 {
         0.0
     } else {
-        let sign = match model.kind {
-            MosfetKind::Nmos => -1.0,
-            MosfetKind::Pmos => 1.0,
-        };
-        gm * model.gamma * sign / (2.0 * body_argument.sqrt())
+        // Raising the body lowers the threshold, so current rises with it.
+        gm * model.gamma / (2.0 * body_argument.sqrt())
     };
     (id, gm, gds, gmb)
 }
@@ -4231,6 +4237,46 @@ impl TransientSolution {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn body_bias_raises_the_threshold_and_gmb_matches_the_current() {
+        use icstudio_models::MosfetModel;
+        // Source-follower-free bench: every terminal is driven, so `id` can
+        // be differenced against the bulk voltage.
+        let bias = |mut model: MosfetModel, sign: f64, reverse: f64| {
+            model.gamma = 0.4;
+            let mut circuit = Circuit::new();
+            let (d, g, b) = (circuit.node("d"), circuit.node("g"), circuit.node("b"));
+            circuit
+                .voltage_source("VD", d, 0, sign * 1.5)
+                .voltage_source("VG", g, 0, sign * 1.2)
+                .voltage_source("VB", b, 0, sign * -reverse)
+                .mosfet("M", d, g, 0, b, 1e-6, 1e-6, model);
+            let solution = circuit.operating_point().expect("operating point");
+            circuit.mosfet_bias(&solution).remove(0)
+        };
+        for (model, sign) in [
+            (MosfetModel::nmos(0.5, 100e-6), 1.0),
+            (MosfetModel::pmos(0.5, 100e-6), -1.0),
+        ] {
+            let (flat, biased) = (bias(model, sign, 0.0), bias(model, sign, 1.0));
+            assert!(
+                biased.vth.abs() > flat.vth.abs(),
+                "{sign}: {flat:?} {biased:?}"
+            );
+            assert!(biased.id.abs() < flat.id.abs());
+            let step = 1e-5;
+            let (up, down) = (bias(model, sign, 1.0 - step), bias(model, sign, 1.0 + step));
+            // `up` moves the bulk towards the source by `sign * step`.
+            let slope = (up.id - down.id) / (2.0 * sign * step);
+            assert!(
+                (biased.gmb - slope).abs() < 1e-3 * slope.abs(),
+                "{} {slope}",
+                biased.gmb
+            );
+            assert!(biased.gmb > 0.0);
+        }
+    }
+
     #[test]
     fn mosfet_bias_reports_region_and_signed_values_for_both_polarities() {
         use crate::MosRegion;
