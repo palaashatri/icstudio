@@ -563,8 +563,10 @@ pub fn is_pmos_model(model: &str) -> bool {
 fn mosfet_shapes(rect: Rect, pmos: bool) -> Vec<SymbolShape> {
     let center_x = rect.x + rect.width / 2.0;
     let center_y = rect.y + rect.height / 2.0;
-    let left_x = rect.x + 8.0;
-    let right_x = rect.right() - 8.0;
+    let left_x = rect.x;
+    let right_x = rect.right();
+    // Drain and source leads end on the pins at quarter height.
+    let lead = rect.height / 4.0;
     let line = |from: Point, to: Point| SymbolShape::Line { from, to };
     let point = |x: f32, y: f32| Point::new(x, y);
     let mut shapes = Vec::new();
@@ -590,21 +592,21 @@ fn mosfet_shapes(rect: Rect, pmos: bool) -> Vec<SymbolShape> {
         point(center_x - 12.0, center_y + 14.0),
     ));
     shapes.push(line(
-        point(center_x - 6.0, center_y - 16.0),
-        point(center_x - 6.0, center_y + 16.0),
+        point(center_x - 6.0, center_y - lead - 2.0),
+        point(center_x - 6.0, center_y + lead + 2.0),
     ));
     // Drain, bulk/body, and source leads.
     shapes.push(line(
-        point(center_x - 6.0, center_y - 12.0),
-        point(right_x, center_y - 12.0),
+        point(center_x - 6.0, center_y - lead),
+        point(right_x, center_y - lead),
     ));
     shapes.push(line(
         point(center_x - 6.0, center_y),
         point(right_x, center_y),
     ));
     shapes.push(line(
-        point(center_x - 6.0, center_y + 12.0),
-        point(right_x, center_y + 12.0),
+        point(center_x - 6.0, center_y + lead),
+        point(right_x, center_y + lead),
     ));
     // Bulk arrow: NMOS points inward toward channel; PMOS points outward.
     if pmos {
@@ -2513,7 +2515,12 @@ fn layout_instances(
             };
             let master = instance.master().text();
             let orientation = schematic.orientation(instance.name());
-            let pins = layout_pins(instance.terminals(), rect, orientation);
+            // A stored symbol draws itself; the built-in transistor glyph
+            // needs its pins where it draws the leads.
+            let pmos = (SymbolKind::of(&master) == SymbolKind::Mosfet
+                && !bound.contains_key(instance.name()))
+            .then(|| is_pmos_model(instance.model_or_value()));
+            let pins = layout_pins(instance.terminals(), rect, orientation, pmos);
             let stored_shapes = bound
                 .get(instance.name())
                 .and_then(|symbol| stored_symbol_shapes(symbol, &pins, rect, orientation));
@@ -2720,7 +2727,57 @@ fn stored_symbol_shapes(
 /// around the box centre (and its side with it, see
 /// [`orient_point`]). The default `R0` leaves every anchor exactly
 /// where the distribution put it.
-fn layout_pins(terminals: &[String], rect: Rect, orientation: Orientation) -> Vec<ScenePin> {
+///
+/// A four-terminal transistor (`mosfet` holds "is PMOS") skips the
+/// alternation; see [`mosfet_slots`].
+fn layout_pins(
+    terminals: &[String],
+    rect: Rect,
+    orientation: Orientation,
+    mosfet: Option<bool>,
+) -> Vec<ScenePin> {
+    let slots = match mosfet {
+        Some(pmos) if terminals.len() == 4 => mosfet_slots(pmos),
+        _ => alternating_slots(terminals),
+    };
+    terminals
+        .iter()
+        .zip(slots)
+        .enumerate()
+        .map(|(index, (terminal, (side, fraction)))| {
+            let x = if side == PinSide::Left {
+                rect.x
+            } else {
+                rect.right()
+            };
+            let position = Point::new(x, rect.y + rect.height * fraction);
+            let center = rect.center();
+            ScenePin {
+                terminal: terminal.clone(),
+                index,
+                side: oriented_side(side, orientation),
+                position: orient_point(center, position, orientation),
+                annotation: None,
+                annotation_rect: None,
+            }
+        })
+        .collect()
+}
+
+/// Pins of a `d g s b` transistor, matching [`mosfet_shapes`]: gate on the
+/// left, then drain, bulk and source down the right (source on top for PMOS).
+fn mosfet_slots(pmos: bool) -> Vec<(PinSide, f32)> {
+    let (drain, source) = if pmos { (0.75, 0.25) } else { (0.25, 0.75) };
+    vec![
+        (PinSide::Right, drain),
+        (PinSide::Left, 0.5),
+        (PinSide::Right, source),
+        (PinSide::Right, 0.5),
+    ]
+}
+
+/// Side and height fraction of every other pin.
+fn alternating_slots(terminals: &[String]) -> Vec<(PinSide, f32)> {
     let mut sides: Vec<PinSide> = terminals
         .iter()
         .enumerate()
@@ -2743,13 +2800,11 @@ fn layout_pins(terminals: &[String], rect: Rect, orientation: Orientation) -> Ve
 
     let mut left_seen = 0;
     let mut right_seen = 0;
-    terminals
-        .iter()
-        .enumerate()
-        .map(|(index, terminal)| {
-            // `sides` holds only Left/Right at this point (Top/Bottom
-            // appear only once the orientation below is applied).
-            let side = sides[index];
+    sides
+        .into_iter()
+        .map(|side| {
+            // `sides` holds only Left/Right here; Top/Bottom appear only
+            // once the orientation is applied.
             let (slot, count) = if side == PinSide::Left {
                 left_seen += 1;
                 (left_seen, left_count)
@@ -2757,34 +2812,7 @@ fn layout_pins(terminals: &[String], rect: Rect, orientation: Orientation) -> Ve
                 right_seen += 1;
                 (right_seen, right_count)
             };
-            let x = if side == PinSide::Left {
-                rect.x
-            } else {
-                rect.right()
-            };
-            let y = rect.y + rect.height * slot as f32 / (count + 1) as f32;
-            ScenePin {
-                terminal: terminal.clone(),
-                index,
-                side,
-                position: Point::new(x, y),
-                annotation: None,
-                annotation_rect: None,
-            }
-        })
-        .collect::<Vec<ScenePin>>()
-        .into_iter()
-        .map(|pin| {
-            if orientation == Orientation::R0 {
-                pin
-            } else {
-                let center = rect.center();
-                ScenePin {
-                    side: oriented_side(pin.side, orientation),
-                    position: orient_point(center, pin.position, orientation),
-                    ..pin
-                }
-            }
+            (side, slot as f32 / (count + 1) as f32)
         })
         .collect()
 }
@@ -4014,6 +4042,32 @@ mod tests {
         );
         assert_eq!(scene.pin_position("M1", "missing"), None);
         assert_eq!(scene.pin_position("missing", "out"), None);
+    }
+
+    #[test]
+    fn transistor_pins_sit_where_the_glyph_draws_them() {
+        for (model, drain_below_source) in [("nmos", false), ("pmos", true)] {
+            let mosfet = Instance::primitive(
+                "M1",
+                DeviceKind::Mosfet,
+                vec!["d".into(), "g".into(), "s".into(), "b".into()],
+                model,
+            )
+            .expect("mosfet");
+            let schematic = Schematic::new("m")
+                .expect("schematic")
+                .with_instance(mosfet)
+                .expect("add");
+            let scene = SchematicScene::layout(&schematic);
+            let at = |net| scene.pin_position("M1", net).expect("pin");
+            let rect = scene.instance("M1").expect("M1").rect();
+            assert_eq!(at("g").x, rect.x, "gate on the left");
+            for net in ["d", "s", "b"] {
+                assert_eq!(at(net).x, rect.right(), "{net} on the right");
+            }
+            assert_eq!(at("d").y > at("s").y, drain_below_source, "{model}");
+            assert_eq!(at("b").y, at("g").y);
+        }
     }
 
     /// One resistor placed at the IR origin: its box is the first
