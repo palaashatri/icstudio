@@ -118,12 +118,16 @@ pub fn write_csv(results: &ResultSet) -> String {
     let Some(first) = signals.first() else {
         return output;
     };
-    let shared = |signal: &Signal| same_axis(&signal.axis, &first.axis);
+    // Compared once per signal: an axis can hold millions of samples.
+    let shared: Vec<bool> = signals
+        .iter()
+        .map(|signal| same_axis(&signal.axis, &first.axis))
+        .collect();
     for (row, x) in first.axis.iter().enumerate() {
         output.push_str(&format_number(*x));
-        for (index, signal) in signals.iter().enumerate() {
+        for (signal, &shared) in signals.iter().zip(&shared) {
             output.push(',');
-            let value = if index == 0 || shared(signal) {
+            let value = if shared {
                 signal.values[row]
             } else {
                 interpolated_value(signal, *x)
