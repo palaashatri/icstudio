@@ -22,6 +22,7 @@
 mod codec;
 mod connectivity;
 mod diff;
+pub mod erc;
 mod file_lock;
 mod ir;
 mod netlister;

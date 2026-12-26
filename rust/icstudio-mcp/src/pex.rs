@@ -244,6 +244,10 @@ impl McpServer {
             if let Err(error) = std::fs::write(directory.join(REPORT_FILE), result.to_json()) {
                 return error_response(id, -32001, &error.to_string());
             }
+            let spef = icstudio_pex::to_spef(&result);
+            if let Err(error) = std::fs::write(directory.join("parasitics.spef"), spef) {
+                return error_response(id, -32001, &error.to_string());
+            }
             if let Some(netlist) = &netlist {
                 let annotated = match back_annotate(netlist, &result) {
                     Ok(annotated) => annotated,

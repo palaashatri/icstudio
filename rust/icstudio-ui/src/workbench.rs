@@ -27,10 +27,7 @@ use gpui_kit::{
 use icstudio_command::{
     AddCell, ManagerOperation, TransactionalProjectService, project_commit_lock,
 };
-use icstudio_connectivity::{
-    DevicePin, ErcNetlist, ErcReport, ErcRules, Net as ErcNet, PinDirection as ErcPinDirection,
-    PinMap, Port, Terminal, check as erc_check,
-};
+use icstudio_connectivity::ErcReport;
 use icstudio_drc::DrcReport;
 use icstudio_experiment::{
     Corner, Distribution, MONTE_CARLO_ALGORITHM_VERSION, MonteCarlo, OptimizeOptions, Parameters,
@@ -14039,8 +14036,8 @@ impl Menu {
         Menu::Edit,
         Menu::View,
         Menu::Simulate,
-        Menu::Help,
         Menu::Workspace,
+        Menu::Help,
     ];
 
     /// Visible menu text.
@@ -19171,7 +19168,7 @@ impl Workbench {
             self.last_error = Some("no editable schematic is open".to_string());
             return 0;
         };
-        let report = erc_check(&erc_netlist(&schematic), &ErcRules::default());
+        let report = icstudio_schematic::erc::check(&schematic);
         let revision = self
             .snapshot
             .as_ref()
@@ -36843,7 +36840,8 @@ impl Workbench {
     /// Creates the workspace name input on first render.
     fn ensure_workspace_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace_name.is_none() {
-            self.workspace_name = Some(cx.new(|cx| InputState::new(window, cx)));
+            self.workspace_name =
+                Some(cx.new(|cx| InputState::new(window, cx).placeholder("panel layout name")));
         }
     }
 
@@ -40588,97 +40586,6 @@ fn merge_warning(schematic: &Schematic, keep: &str, rename: &str) -> Option<Stri
     }
 }
 
-/// Pin name of one terminal of an instance, by device convention.
-fn terminal_pin_name(master: &Master, index: usize) -> String {
-    let names: &[&str] = match master {
-        Master::Primitive(DeviceKind::Mosfet) => &["d", "g", "s", "b"],
-        Master::Primitive(DeviceKind::Diode) => &["a", "k"],
-        Master::Primitive(DeviceKind::Resistor)
-        | Master::Primitive(DeviceKind::Capacitor)
-        | Master::Primitive(DeviceKind::VoltageSource)
-        | Master::Primitive(DeviceKind::CurrentSource) => &["p", "n"],
-        _ => &[],
-    };
-    names
-        .get(index)
-        .map(|name| name.to_string())
-        .unwrap_or_else(|| format!("t{index}"))
-}
-
-/// Electrical direction ERC assumes for one terminal.
-///
-/// The schematic IR has no per-pin directions for primitives, so this is the
-/// device-class convention: a voltage or current source drives, a MOSFET
-/// gate receives, drain/source are bidirectional, and everything else is
-/// passive. A current source's pin 0 (`p`) is `Output`, mirroring the
-/// voltage source: ERC treats the source as driving its terminal net, and
-/// (again mirroring the voltage source, whose every pin is `Output`) the
-/// non-zero pin is `Output` too rather than inventing a per-pin split the
-/// IR does not carry.
-fn erc_pin_direction(master: &Master, index: usize) -> ErcPinDirection {
-    match master {
-        Master::Primitive(DeviceKind::VoltageSource)
-        | Master::Primitive(DeviceKind::CurrentSource) => ErcPinDirection::Output,
-        Master::Primitive(DeviceKind::Mosfet) => match index {
-            1 => ErcPinDirection::Input,
-            0 | 2 => ErcPinDirection::Bidirectional,
-            _ => ErcPinDirection::Passive,
-        },
-        _ => ErcPinDirection::Passive,
-    }
-}
-
-/// Maps a stored schematic port direction (the symbol
-/// [`PinDirection`]) to the connectivity ERC direction: input,
-/// output, bidirectional, passive, and power carry over one-to-one.
-fn erc_port_direction(direction: PinDirection) -> ErcPinDirection {
-    match direction {
-        PinDirection::Input => ErcPinDirection::Input,
-        PinDirection::Output => ErcPinDirection::Output,
-        PinDirection::Bidirectional => ErcPinDirection::Bidirectional,
-        PinDirection::Passive => ErcPinDirection::Passive,
-        PinDirection::Power => ErcPinDirection::Power,
-    }
-}
-
-/// ERC input built from a schematic: one net per terminal name, a pin
-/// registry with device directions, and the schematic ports.
-fn erc_netlist(schematic: &Schematic) -> ErcNetlist {
-    let mut nets: BTreeMap<String, Vec<Terminal>> = BTreeMap::new();
-    let mut pins = PinMap::new();
-    for instance in schematic.instances().values() {
-        for (index, net) in instance.terminals().iter().enumerate() {
-            let pin = terminal_pin_name(instance.master(), index);
-            nets.entry(net.clone()).or_default().push(Terminal {
-                instance: instance.name().to_string(),
-                pin: pin.clone(),
-            });
-            if let Ok(device_pin) = DevicePin::new(
-                instance.name(),
-                pin,
-                erc_pin_direction(instance.master(), index),
-            ) {
-                pins.insert(device_pin);
-            }
-        }
-    }
-    let nets = nets
-        .into_iter()
-        .filter_map(|(name, terminals)| ErcNet::new(name, terminals).ok())
-        .collect();
-    let mut netlist = ErcNetlist::new(nets, pins);
-    for port in schematic.ports() {
-        if let Ok(port) = Port::new(
-            port.clone(),
-            port.clone(),
-            erc_port_direction(schematic.port_direction(port)),
-        ) {
-            netlist = netlist.with_port(port);
-        }
-    }
-    netlist
-}
-
 /// Parses an export threshold field: blank is the per-signal midpoint
 /// default (`None`); anything else must be a finite number.
 fn parse_export_threshold(text: &str) -> Result<Option<f64>, String> {
@@ -41261,14 +41168,16 @@ impl Render for Workbench {
             });
         root = root.child(status_bar(StatusBarModel {
             status,
-            project: project_label,
-            revision,
             selection,
             solver,
             solver_failed,
             zoom,
             mode,
-            hint: mode.hint(),
+            hint: if self.schematic.is_none() && self.layout.is_none() {
+                "open a design to start editing"
+            } else {
+                mode.hint()
+            },
             measure,
         }));
 
@@ -41521,14 +41430,6 @@ fn title_bar(
         .gap(gpui_kit::px(space.xs))
         .min_w(gpui_kit::px(space.zero))
         .overflow_hidden();
-    if breadcrumb.is_empty() {
-        trail = trail.child(
-            Label::new("no selection")
-                .id("breadcrumb-empty")
-                .text_size(gpui_kit::px(type_.label))
-                .text_color(ink(palette.faint)),
-        );
-    }
     for (index, segment) in breadcrumb.iter().enumerate() {
         if index > 0 {
             trail = trail.child(
@@ -42462,8 +42363,6 @@ fn palette_hint_row() -> impl IntoElement {
 /// Everything the bottom status bar shows.
 struct StatusBarModel {
     status: SharedString,
-    project: SharedString,
-    revision: SharedString,
     selection: SharedString,
     solver: SharedString,
     solver_failed: bool,
@@ -42473,14 +42372,12 @@ struct StatusBarModel {
     measure: Option<SharedString>,
 }
 
-/// Bottom status bar: document status, mode, project, revision, selection,
+/// Bottom status bar: document status (project and revision), mode, selection,
 /// solver, and the canvas zoom percentage.
 fn status_bar(model: StatusBarModel) -> impl IntoElement {
     let palette = ds::active_palette();
     let StatusBarModel {
         status,
-        project,
-        revision,
         selection,
         solver,
         solver_failed,
@@ -42552,10 +42449,6 @@ fn status_bar(model: StatusBarModel) -> impl IntoElement {
                 .items_center()
                 .flex_shrink_0()
                 .gap(gpui_kit::px(space.md))
-                .child(status_item("status-project", project))
-                .child(status_divider())
-                .child(status_item("status-revision", revision))
-                .child(status_divider())
                 .child(status_item("status-selection", selection))
                 .child(status_divider())
                 .child(
@@ -43159,7 +43052,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                                 )),
                         )
                         .child(
-                            Label::new("typed path \u{00b7} no native dialog")
+                            Label::new("type a project folder path")
                                 .id("open-project-hint")
                                 .text_size(gpui_kit::px(type_.caption))
                                 .text_color(ink(palette.faint)),
@@ -43383,7 +43276,7 @@ fn stored_designs_section(
         .child(section_header("Stored designs"));
     if stored.is_empty() {
         section = section.child(
-            Label::new("no stored schematics, layouts, symbols, results, or signoff runs")
+            Label::new("no design files yet; add one with Create Design or Import")
                 .id("hierarchy-stored-empty")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.faint)),
@@ -52369,7 +52262,7 @@ fn vcd_import_controls(
                     )),
             )
             .child(
-                Label::new("typed path \u{00b7} no native dialog")
+                Label::new("type a file path")
                     .id(source.hint_id())
                     .text_size(gpui_kit::px(type_.caption))
                     .text_color(ink(palette.faint)),
@@ -54431,17 +54324,11 @@ fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> 
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
+                .justify_end()
                 .flex_shrink_0()
                 .h(gpui_kit::px(space.xxl + space.half))
                 .px(gpui_kit::px(space.sm))
                 .bg(ink(palette.panel))
-                .child(
-                    Label::new(dock.label().to_uppercase())
-                        .text_size(gpui_kit::px(type_.caption))
-                        .font_weight(type_.weight_semibold.into())
-                        .text_color(ink(palette.faint)),
-                )
                 .child(group),
         );
     }
@@ -54892,6 +54779,7 @@ fn workspace_controls(workbench: &Workbench, cx: &mut Context<Workbench>) -> imp
                 Button::new("workspace-save")
                     .label("Save")
                     .compact()
+                    .tooltip("Save the current panel arrangement under this name")
                     .on_click(cx.listener(
                         |this: &mut Workbench,
                          _: &ClickEvent,
@@ -54906,6 +54794,7 @@ fn workspace_controls(workbench: &Workbench, cx: &mut Context<Workbench>) -> imp
                 Button::new("workspace-load")
                     .label("Load")
                     .compact()
+                    .tooltip("Restore the panel arrangement saved under this name")
                     .on_click(cx.listener(
                         |this: &mut Workbench,
                          _: &ClickEvent,
@@ -54920,6 +54809,7 @@ fn workspace_controls(workbench: &Workbench, cx: &mut Context<Workbench>) -> imp
                 Button::new("workspace-delete")
                     .label("Delete")
                     .compact()
+                    .tooltip("Delete the saved panel arrangement with this name")
                     .on_click(cx.listener(
                         |this: &mut Workbench,
                          _: &ClickEvent,
@@ -61147,8 +61037,8 @@ fn session_log_section(
     // replayable and carry no button.
     section = section.child(info_row(
         "inspector-console-log-scope-external",
-        "CLI/MCP: experiments/history.jsonl; external MCP not \
-             visible to GUI. Replay: stored-files only; ephemeral/route never",
+        "Command-line and MCP runs are not listed here. Only actions \
+             on saved files can be replayed.",
     ));
     section = section.child(
         Button::new("inspector-console-log-refresh-button")
@@ -64022,10 +63912,6 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 .child(info_row(
                     "inspector-revision",
                     format!("revision: {}", snapshot.revision.to_unsigned_string()),
-                ))
-                .child(info_row(
-                    "inspector-schema",
-                    format!("schemaVersion: {}", snapshot.schema_version),
                 ));
             match selection {
                 Some(selected) => {
@@ -66784,6 +66670,10 @@ fn metric(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use icstudio_connectivity::PinDirection as ErcPinDirection;
+    use icstudio_schematic::erc::{
+        erc_netlist, erc_pin_direction, erc_port_direction, terminal_pin_name,
+    };
     use std::collections::BTreeMap;
 
     use super::*;
@@ -66891,10 +66781,6 @@ mod tests {
             assert_eq!(
                 window.find("inspector-revision").value(),
                 Some("revision: 3")
-            );
-            assert_eq!(
-                window.find("inspector-schema").value(),
-                Some("schemaVersion: 1")
             );
         })
         .unwrap();
@@ -111633,11 +111519,8 @@ mod tests {
                 .value()
                 .expect("scope copy")
                 .to_string();
-            assert!(external.contains("experiments/history.jsonl"), "{external}");
-            assert!(external.contains("not visible to GUI"), "{external}");
-            assert!(external.contains("stored-files"), "{external}");
-            assert!(external.contains("ephemeral"), "{external}");
-            assert!(external.contains("route"), "{external}");
+            assert!(external.contains("MCP runs are not listed"), "{external}");
+            assert!(external.contains("saved files"), "{external}");
             // No readout until Refresh is clicked (the History shape).
             assert!(window.try_find("inspector-console-log-readout").is_none());
 
@@ -138632,7 +138515,7 @@ END LIBRARY
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.find("breadcrumb-empty").visible());
+            assert!(window.try_find("breadcrumb-0").is_none());
 
             window.click("hierarchy-view-analog/inverter/schematic", cx);
             assert_eq!(window.find("breadcrumb-0").value(), Some("analog"));
@@ -141498,8 +141381,8 @@ END LIBRARY
         let current = Master::Primitive(DeviceKind::CurrentSource);
         assert_eq!(terminal_pin_name(&current, 0), "p");
         assert_eq!(terminal_pin_name(&current, 1), "n");
-        assert_eq!(erc_pin_direction(&current, 0), ErcPinDirection::Output);
-        assert_eq!(erc_pin_direction(&current, 1), ErcPinDirection::Output);
+        assert_eq!(erc_pin_direction(&current, 0), ErcPinDirection::Power);
+        assert_eq!(erc_pin_direction(&current, 1), ErcPinDirection::Power);
         let subcircuit = Master::Subcircuit("inv".to_string());
         assert_eq!(terminal_pin_name(&subcircuit, 3), "t3");
         assert_eq!(erc_pin_direction(&subcircuit, 0), ErcPinDirection::Passive);
