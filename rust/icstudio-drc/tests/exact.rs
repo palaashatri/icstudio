@@ -35,6 +35,7 @@ fn polygon_shape(layer: u16, datatype: u16, points: &[(i64, i64)]) -> LayoutShap
 
 fn cell(name: &str, shapes: Vec<LayoutShape>, instances: Vec<Instance>) -> LayoutCell {
     LayoutCell {
+        labels: Vec::new(),
         name: name.to_string(),
         shapes,
         instances,
@@ -365,4 +366,139 @@ fn euclidean_corner_spacing_is_exact_for_polygons_and_paths() {
         },
     ]);
     assert!(run(&path_clear, &deck(100)).unwrap().violations.is_empty());
+}
+
+/// Width violations of `shapes` on layer 1/0 under a minimum of `value`.
+fn narrow(shapes: Vec<LayoutShape>, value: i64) -> usize {
+    let rules = deck(&format!(
+        "layer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t{value}\n"
+    ));
+    run(&single(shapes), &rules).unwrap().violations.len()
+}
+
+#[test]
+fn a_step_in_an_outline_is_not_a_width() {
+    // The sky130 inverter output: 330-wide pads joined by a 230-wide neck.
+    // The 100 step between them is not a distance across the metal.
+    let outline = [
+        (1050, 2465),
+        (720, 2465),
+        (720, 1485),
+        (820, 1485),
+        (820, 885),
+        (720, 885),
+        (720, 255),
+        (1050, 255),
+    ];
+    assert_eq!(narrow(vec![polygon_shape(1, 0, &outline)], 170), 0);
+    assert_eq!(narrow(vec![polygon_shape(1, 0, &outline)], 230), 0);
+    assert_eq!(narrow(vec![polygon_shape(1, 0, &outline)], 231), 1);
+}
+
+#[test]
+fn a_gap_between_arms_is_spacing_not_width() {
+    // A U with 100-wide arms 20 apart: every arm meets a 100 minimum.
+    let u = [
+        (0, 0),
+        (220, 0),
+        (220, 300),
+        (120, 300),
+        (120, 100),
+        (100, 100),
+        (100, 300),
+        (0, 300),
+    ];
+    assert_eq!(narrow(vec![polygon_shape(1, 0, &u)], 100), 0);
+    assert_eq!(narrow(vec![polygon_shape(1, 0, &u)], 101), 1);
+}
+
+#[test]
+fn a_diagonal_neck_is_measured_between_its_inner_corners() {
+    // Two squares overlapping by 30 x 40: the neck is 50 across.
+    let squares = vec![
+        rect_shape(1, 0, 0, 0, 200, 200),
+        rect_shape(1, 0, 170, 160, 400, 400),
+    ];
+    assert_eq!(narrow(squares.clone(), 50), 0);
+    assert_eq!(narrow(squares, 51), 1);
+}
+
+#[test]
+fn squares_touching_only_at_a_corner_are_a_spacing_violation() {
+    // Two polygons, not one zero-width wire: width passes, spacing reports.
+    let squares = vec![
+        rect_shape(1, 0, 0, 0, 200, 200),
+        rect_shape(1, 0, 200, 200, 400, 400),
+    ];
+    assert_eq!(narrow(squares.clone(), 1), 0);
+    let rules = deck("layer\tM1\t1\t0\nrule\tS\tmin_spacing\tM1\tM1\t1\n");
+    assert_eq!(run(&single(squares), &rules).unwrap().violations.len(), 1);
+}
+
+/// Spacing violations of `shapes` on layer 1/0 under a minimum of `value`.
+fn close(shapes: Vec<LayoutShape>, value: i64) -> usize {
+    let rules = deck(&format!(
+        "layer\tM1\t1\t0\nrule\tS\tmin_spacing\tM1\tM1\t{value}\n"
+    ));
+    run(&single(shapes), &rules).unwrap().violations.len()
+}
+
+#[test]
+fn pieces_of_one_region_are_not_a_notch_when_a_third_fills_between() {
+    // Two slivers 20 apart with a third covering the space between them.
+    let pieces = vec![
+        rect_shape(1, 0, 0, 0, 100, 100),
+        rect_shape(1, 0, 120, 0, 220, 100),
+        rect_shape(1, 0, 90, 0, 130, 100),
+    ];
+    assert_eq!(close(pieces, 170), 0);
+}
+
+#[test]
+fn a_real_notch_is_reported_whether_drawn_as_pieces_or_one_polygon() {
+    // A U: two arms 20 apart above a shared base.
+    let pieces = vec![
+        rect_shape(1, 0, 0, 0, 220, 100),
+        rect_shape(1, 0, 0, 100, 100, 300),
+        rect_shape(1, 0, 120, 100, 220, 300),
+    ];
+    let polygon = polygon_shape(
+        1,
+        0,
+        &[
+            (0, 0),
+            (220, 0),
+            (220, 300),
+            (120, 300),
+            (120, 100),
+            (100, 100),
+            (100, 300),
+            (0, 300),
+        ],
+    );
+    for shapes in [pieces, vec![polygon]] {
+        assert_eq!(close(shapes.clone(), 20), 0);
+        assert_eq!(close(shapes, 21), 1);
+    }
+}
+
+#[test]
+fn a_staircase_of_overlapping_slivers_has_no_notch() {
+    let steps = (0..6)
+        .map(|i| rect_shape(1, 0, i * 20, 0, i * 20 + 30, 200 + i * 25))
+        .collect();
+    assert_eq!(close(steps, 170), 0);
+}
+
+#[test]
+fn a_diagonal_notch_is_measured_between_its_outer_corners() {
+    // Two arms of one region whose facing corners are 30 x 40 apart.
+    let pieces = vec![
+        rect_shape(1, 0, 0, 0, 500, 100),
+        rect_shape(1, 0, 0, 100, 100, 300),
+        rect_shape(1, 0, 400, 100, 500, 500),
+        rect_shape(1, 0, 130, 340, 400, 500),
+    ];
+    assert_eq!(close(pieces.clone(), 50), 0);
+    assert_eq!(close(pieces, 51), 1);
 }

@@ -19,6 +19,8 @@ fn unique_temp() -> PathBuf {
         std::process::id(),
         TEMPORARY.fetch_add(1, Ordering::Relaxed)
     ));
+    // Process ids are reused, so an earlier run may have left this directory.
+    let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).unwrap();
     path
 }

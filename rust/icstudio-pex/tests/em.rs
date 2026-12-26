@@ -273,6 +273,7 @@ fn reduction_of_an_extracted_matrix_is_passive() {
 #[test]
 fn flattening_follows_instance_transforms() {
     let leaf = LayoutCell {
+        labels: Vec::new(),
         name: "LEAF".to_string(),
         shapes: vec![LayoutShape {
             layer: 1,
@@ -282,6 +283,7 @@ fn flattening_follows_instance_transforms() {
         instances: Vec::new(),
     };
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: vec![LayoutShape {
             layer: 3,

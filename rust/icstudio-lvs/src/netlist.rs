@@ -48,6 +48,8 @@ pub struct ExpectedDevice {
     /// Model name (MOSFET, diode) or value text (R/C). Reported, never
     /// compared (see the module doc).
     pub model: String,
+    /// Transistor type, filled in when the deck checks polarity.
+    pub polarity: Option<crate::Polarity>,
     /// Terminal net names in SPICE order.
     pub terminals: Vec<String>,
     /// Channel width in meters, when `w` is given and parses.
@@ -109,14 +111,23 @@ pub struct ExpectedGraph {
 }
 
 impl ExpectedGraph {
-    /// Builds the comparison graph of the netlist's top circuit.
+    /// Builds the comparison graph of the netlist's top circuit, with its
+    /// subcircuits flattened.
     pub fn from_netlist(netlist: &Netlist) -> Result<Self, LvsError> {
-        let circuit = netlist.circuits().get(netlist.top()).ok_or_else(|| {
-            LvsError(format!(
-                "netlist top circuit '{}' does not exist",
-                netlist.top()
-            ))
-        })?;
+        Self::from_circuit(netlist, netlist.top())
+    }
+
+    /// [`ExpectedGraph::from_netlist`] for the circuit named `top`.
+    pub fn from_circuit(netlist: &Netlist, top: &str) -> Result<Self, LvsError> {
+        if !netlist.circuits().contains_key(top) {
+            return Err(LvsError(format!(
+                "netlist top circuit '{top}' does not exist"
+            )));
+        }
+        let flat = netlist
+            .flatten_from(top)
+            .map_err(|error| LvsError(error.to_string()))?;
+        let circuit = &flat.circuits()[top];
         let mut devices = Vec::new();
         for instance in circuit.instances().values() {
             match instance.kind {
@@ -130,17 +141,26 @@ impl ExpectedGraph {
                     }
                     let (width, width_unparseable) = parameter_meters(&instance.parameters, "w");
                     let (length, length_unparseable) = parameter_meters(&instance.parameters, "l");
-                    devices.push(ExpectedDevice {
-                        name: instance.name.clone(),
-                        kind: instance.kind,
-                        model: instance.model_or_value.clone(),
-                        terminals: instance.terminals.clone(),
-                        width,
-                        length,
-                        width_unparseable,
-                        length_unparseable,
-                        value: None,
-                    });
+                    // `m=N` is N identical transistors in parallel.
+                    let count = multiplicity(&instance.name, &instance.parameters)?;
+                    for copy in 1..=count {
+                        devices.push(ExpectedDevice {
+                            name: if count == 1 {
+                                instance.name.clone()
+                            } else {
+                                format!("{}#{copy}", instance.name)
+                            },
+                            kind: instance.kind,
+                            model: instance.model_or_value.clone(),
+                            polarity: None,
+                            terminals: instance.terminals.clone(),
+                            width,
+                            length,
+                            width_unparseable,
+                            length_unparseable,
+                            value: None,
+                        });
+                    }
                 }
                 DeviceKind::Resistor | DeviceKind::Capacitor => {
                     if instance.terminals.len() != 2 {
@@ -155,6 +175,7 @@ impl ExpectedGraph {
                         name: instance.name.clone(),
                         kind: instance.kind,
                         model: instance.model_or_value.clone(),
+                        polarity: None,
                         terminals: instance.terminals.clone(),
                         width: None,
                         length: None,
@@ -178,6 +199,7 @@ impl ExpectedGraph {
                         name: instance.name.clone(),
                         kind: instance.kind,
                         model: instance.model_or_value.clone(),
+                        polarity: None,
                         terminals: instance.terminals.clone(),
                         width: None,
                         length: None,
@@ -186,9 +208,15 @@ impl ExpectedGraph {
                         value: None,
                     });
                 }
-                // Sources are stimuli and subcircuits must be flattened
-                // already.
-                DeviceKind::VoltageSource | DeviceKind::CurrentSource | DeviceKind::Subcircuit => {}
+                // Sources are stimuli.
+                DeviceKind::VoltageSource | DeviceKind::CurrentSource => {}
+                // Silently dropping a block would let a layout without it pass.
+                DeviceKind::Subcircuit => {
+                    return Err(LvsError(format!(
+                        "instance '{}' calls unknown subcircuit '{}'",
+                        instance.name, instance.model_or_value
+                    )));
+                }
             }
         }
         Ok(ExpectedGraph {
@@ -205,6 +233,29 @@ impl ExpectedGraph {
 /// Returns `(value, unparseable)`: the second flag is true when the parameter
 /// is present but is not a SPICE value, which the matcher reports as a
 /// mismatch rather than silently skipping the comparison.
+/// Parallel copies allowed for one netlist transistor.
+const MAX_MULTIPLICITY: u32 = 4096;
+
+fn multiplicity(name: &str, parameters: &BTreeMap<String, String>) -> Result<u32, LvsError> {
+    let Some((_, value)) = parameters
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("m"))
+    else {
+        return Ok(1);
+    };
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|count| count.fract() == 0.0)
+        .filter(|count| (1.0..=f64::from(MAX_MULTIPLICITY)).contains(count))
+        .map(|count| count as u32)
+        .ok_or_else(|| {
+            LvsError(format!(
+                "MOSFET '{name}' has m={value}; expected a whole number from 1 to {MAX_MULTIPLICITY}"
+            ))
+        })
+}
+
 fn parameter_meters(parameters: &BTreeMap<String, String>, name: &str) -> (Option<f64>, bool) {
     match parameters
         .iter()

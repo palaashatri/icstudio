@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "CP-RUST-M2-GATES",
+  "created_unix": 1798109264,
+  "git_commit": "5b0b917c27dcfab018983a1200bb9dd47e8b69f6",
+  "capabilities_hash": "c1c0b42b7df6e067",
+  "truth_hash": "1e7640174db9dd79",
+  "truth_score": 21.00
+}

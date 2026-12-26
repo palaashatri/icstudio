@@ -2,8 +2,8 @@
   "schema_version": 1,
   "final_target": "ICStudio 1.0 as defined by docs/CONSTITUTION.md M8",
   "score_formula": "sum(milestone.weight * milestone.completion)",
-  "reported_score": 8.0,
-  "assessment": "Rust + gpui stack (ADR-0002) at commit 0a5807d. M0 and M1 are accepted (8.00/100 at CP-RUST-M0-M1, cross-platform CI run 47992682890 on 1e3bfc4). M2-M7 are in-progress (0.0 completion credit until cross-platform CI passes on b55be11..0a5807d and all mandatory/external gates in .project/validation/acceptance-review.toml close): local workspace verification at 0a5807d passes 4097 tests, 32/32 parity checks, 6/6 exercise-harness runs, and macOS live GUI verification. M8 is not-started (release_ready = false).",
+  "reported_score": 21.0,
+  "assessment": "Rust + gpui stack (ADR-0002). M0 and M1 are accepted at CP-RUST-M0-M1 (CI run 47992682890) and M2 at CP-RUST-M2-GATES (CI run 51560230019 on d193e5b), 21.00/100. M3-M7 are in-progress (0.0 completion credit until their mandatory and external gates close). M8 is not-started (release_ready = false).",
   "milestones": [
     {
       "id": "M0",
@@ -37,11 +37,17 @@
       "id": "M2",
       "name": "Schematic to reference simulation",
       "weight": 13.0,
-      "completion": 0.0,
-      "status": "in-progress",
+      "completion": 1.0,
+      "status": "accepted",
       "evidence": [
-        "Implemented locally at 0a5807d: schematic IR, hierarchical netlister with global ground 0/gnd!/vdd! preservation (7ecf9da), native SPICE OP/DC/AC with SparseLU default, shared run manifest (manifest_equivalence), CLI/MCP/GUI schematic open, IEEE symbols, OP annotations, and interactive Wire net-merge (#23, verified in GUI at 0a5807d)",
-        "Remaining for acceptance: cross-platform GitHub Actions CI run on b55be11..0a5807d (including #46 SPICE tolerances), graphical symbol-editor UX beyond schematic rendering, and a new accepted checkpoint"
+        "Gate review on d193e5b, cross-platform CI run 51560230019 (ubuntu, macos, windows, installer verification and Linux container all green); locally on Linux 4100 workspace tests pass with clippy and fmt clean",
+        "Inverter, current mirror, differential pair and RLC filter against analytic expectations (icstudio-spice/tests/canonical.rs); hierarchical netlisting and parameter propagation (icstudio-schematic tests); analytic DC/AC corpus (analog.rs, accuracy.rs, parity spice checks) on the native engine",
+        "Operating-point annotations in the schematic (workbench test simulate_action_runs_op_and_annotates_the_canvas)",
+        "Visual, CLI, SDK and MCP share one run manifest (persisted_simulate_writes_the_same_manifest_as_the_cli, its override twin, and icstudio-mcp/tests/manifest_equivalence.rs)",
+        "MCP inverter flow: inspect, dry-run patch, revision-checked commit, simulate, bounded result fetch (mcp_inverter_flow.rs)",
+        "Manual check on Linux under Xvfb: the desktop opened a stored inverter, ran the operating point, annotated the pins and showed the CLI run id (inverter-op-17c61854)",
+        "Not covered: the Windows launch fix (PR #57) was checked by hand by its author and CI does not render a window; ngspice/Xyce oracle tests skip without the binaries and were not re-run; transistor pin placement is still open (PR #58)",
+        "Accepted Rust checkpoint CP-RUST-M2-GATES"
       ]
     },
     {
@@ -109,7 +115,7 @@
     }
   ],
   "known_risks": [
-    "M0-M1 are accepted on cross-platform CI run 47992682890 and CP-RUST-M0-M1 (8.00/100); M2-M7 remain in-progress (0.0 completion credit) pending cross-platform GitHub Actions CI verification of b55be11..0a5807d and closure of mandatory gates in .project/validation/acceptance-review.toml",
+    "M0-M2 are accepted (21.00/100); M3-M7 remain in-progress (0.0 completion credit) pending their mandatory gates and .project/validation/acceptance-review.toml",
     "Production desktop targets are Windows 11, macOS, and Linux (docs/CONSTITUTION.md section 7.3); live interactive GUI visual verification at 0a5807d ran on macOS only, while Linux/Windows live GUI visual QA remains pending",
     "Project hierarchy transactions (icstudio-command) are add-only, whereas LayoutStore and SchematicStore provide bounded undo/redo and revision-checked file locks (commit.lock.owner sidecar in b55be11)",
     "The MCP gateway uses a bounded bootstrap JSON parser rather than a complete schema-generated implementation",

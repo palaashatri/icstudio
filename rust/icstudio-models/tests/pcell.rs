@@ -51,6 +51,7 @@ fn key(name: &str, parameters: &[(&str, &str)]) -> PcellKey {
 
 fn sample_layout(name: &str, width: i64) -> Layout {
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: name.to_string(),
         shapes: vec![LayoutShape {
             layer: 1,

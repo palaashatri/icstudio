@@ -22,6 +22,7 @@ use icstudio_project::{write_gds, write_oasis};
 
 fn fixture_layout() -> Result<Layout, Box<dyn Error>> {
     let leaf = LayoutCell {
+        labels: Vec::new(),
         name: "LEAF".to_string(),
         shapes: vec![
             LayoutShape {
@@ -52,6 +53,7 @@ fn fixture_layout() -> Result<Layout, Box<dyn Error>> {
     };
 
     let mid = LayoutCell {
+        labels: Vec::new(),
         name: "MID".to_string(),
         shapes: vec![LayoutShape {
             layer: 10,
@@ -67,6 +69,7 @@ fn fixture_layout() -> Result<Layout, Box<dyn Error>> {
     };
 
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: vec![LayoutShape {
             layer: 20,

@@ -2759,6 +2759,7 @@ impl McpServer {
         cells.insert(
             top.clone(),
             LayoutCell {
+                labels: Vec::new(),
                 name: top.clone(),
                 shapes: Vec::new(),
                 instances: Vec::new(),
@@ -4470,6 +4471,7 @@ END LIBRARY
                 cells: [(
                     "TOP".to_string(),
                     LayoutCell {
+                        labels: Vec::new(),
                         name: "TOP".to_string(),
                         shapes: Vec::new(),
                         instances: Vec::new(),
@@ -4606,6 +4608,7 @@ END LIBRARY
                 cells: [(
                     "TOP".to_string(),
                     LayoutCell {
+                        labels: Vec::new(),
                         name: "TOP".to_string(),
                         shapes,
                         instances: Vec::new(),
@@ -4805,6 +4808,7 @@ END LIBRARY
         cells.insert(
             "LEAF".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "LEAF".to_string(),
                 shapes: vec![
                     route_test_rectangle(1, 0, 0, 100, 100),
@@ -4822,6 +4826,7 @@ END LIBRARY
             cells.insert(
                 format!("C{depth}"),
                 LayoutCell {
+                    labels: Vec::new(),
                     name: format!("C{depth}"),
                     shapes: Vec::new(),
                     instances: vec![icstudio_project::Instance {
@@ -4841,6 +4846,7 @@ END LIBRARY
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: vec![route_test_rectangle(1, 200, -100, 300, 200)],
                 instances: vec![icstudio_project::Instance {
@@ -4881,6 +4887,7 @@ END LIBRARY
             cells.insert(
                 format!("C{depth}"),
                 LayoutCell {
+                    labels: Vec::new(),
                     name: format!("C{depth}"),
                     shapes: vec![route_test_rectangle(1, 0, 0, 10, 10)],
                     instances,
@@ -4979,6 +4986,7 @@ END LIBRARY
         }
         fn leaf(name: &str, xs: [i64; 2]) -> LayoutCell {
             LayoutCell {
+                labels: Vec::new(),
                 name: name.to_string(),
                 shapes: xs
                     .iter()
@@ -5000,6 +5008,7 @@ END LIBRARY
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: vec![
                     route_test_rectangle(1, 0, 0, 10, 10),
@@ -5057,6 +5066,7 @@ END LIBRARY
         }
         fn cell(name: &str, instances: Vec<icstudio_project::Instance>) -> LayoutCell {
             LayoutCell {
+                labels: Vec::new(),
                 name: name.to_string(),
                 shapes: Vec::new(),
                 instances,
@@ -5081,6 +5091,7 @@ END LIBRARY
         cells.insert(
             "SHAPE_LEAF".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "SHAPE_LEAF".to_string(),
                 shapes: vec![route_test_rectangle(1, 0, 0, 10, 10)],
                 instances: Vec::new(),

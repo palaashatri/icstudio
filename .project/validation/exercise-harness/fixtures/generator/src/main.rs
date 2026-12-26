@@ -68,6 +68,7 @@ fn layout(name: &str, bad: bool) -> Layout {
         shapes.push(shape(METAL, 5000, 5000, 5005, 6000));
     }
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes,
         instances: Vec::new(),

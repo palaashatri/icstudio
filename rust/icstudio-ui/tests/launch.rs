@@ -85,6 +85,7 @@ fn save_schematic(root: &Path) {
 
 fn save_layout(root: &Path) {
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: vec![LayoutShape {
             layer: 1,

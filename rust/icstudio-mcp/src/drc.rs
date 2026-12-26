@@ -303,6 +303,11 @@ impl McpServer {
             Err(error) => return error_response(id, -32001, &error.0),
         };
         let mut persisted = None;
+        // A cancelled job must not leave a report behind, and a job that
+        // starts publishing can no longer be cancelled.
+        if !icstudio_geometry::cancel::commit() {
+            return error_response(id, -32001, icstudio_geometry::cancel::CANCELLED);
+        }
         if persist {
             let run_id = run_identity(&layout_name, &deck_text, &layout_bytes);
             let directory = drc_root(active).join(&run_id);

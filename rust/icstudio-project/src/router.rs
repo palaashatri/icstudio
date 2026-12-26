@@ -1299,6 +1299,7 @@ mod tests {
 
     fn empty_cell(name: &str) -> LayoutCell {
         LayoutCell {
+            labels: Vec::new(),
             name: name.to_string(),
             shapes: Vec::new(),
             instances: Vec::new(),
@@ -1429,6 +1430,7 @@ mod tests {
     fn routes_around_a_rectangular_obstacle() {
         let obstacle = Rect::new(40, -20, 60, 20).unwrap();
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "OBSTACLE".to_string(),
             shapes: vec![rectangle(1, obstacle)],
             instances: Vec::new(),
@@ -1456,6 +1458,7 @@ mod tests {
     fn clearance_is_respected() {
         let obstacle = Rect::new(40, -20, 60, 20).unwrap();
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "OBSTACLE".to_string(),
             shapes: vec![rectangle(1, obstacle)],
             instances: Vec::new(),
@@ -1532,6 +1535,7 @@ mod tests {
             Rect::new(80, -60, 120, -50).unwrap(),
         ];
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "WALLED".to_string(),
             shapes: walls.iter().map(|rect| rectangle(1, *rect)).collect(),
             instances: Vec::new(),
@@ -1556,6 +1560,7 @@ mod tests {
     fn identical_runs_produce_identical_routes() {
         let obstacle = Rect::new(40, -20, 60, 20).unwrap();
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "OBSTACLE".to_string(),
             shapes: vec![rectangle(1, obstacle)],
             instances: Vec::new(),
@@ -1599,6 +1604,7 @@ mod tests {
     #[test]
     fn shapes_on_other_layers_do_not_block() {
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "OTHER".to_string(),
             shapes: vec![rectangle(2, Rect::new(40, -20, 60, 20).unwrap())],
             instances: Vec::new(),
@@ -1688,6 +1694,7 @@ mod tests {
             Rect::new(-60, 100, 160, 110).unwrap(),
         ];
         LayoutCell {
+            labels: Vec::new(),
             name: "BOXED".to_string(),
             shapes: walls.iter().map(|rect| rectangle(1, *rect)).collect(),
             instances: Vec::new(),
@@ -1751,6 +1758,7 @@ mod tests {
         // would occupy, so that via site is illegal.
         let obstacle = Rect::new(64, -64, 74, -54).unwrap();
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "VIA_OBSTACLE".to_string(),
             shapes: vec![LayoutShape {
                 layer: 2,
@@ -1781,6 +1789,7 @@ mod tests {
     fn single_layer_configuration_matches_legacy_behaviour() {
         let obstacle = Rect::new(40, -20, 60, 20).unwrap();
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "OBSTACLE".to_string(),
             shapes: vec![rectangle(1, obstacle)],
             instances: Vec::new(),
@@ -1872,6 +1881,7 @@ mod tests {
         // goes 1 -> 2 -> 3 and back (adjacent pairs only).
         let wall = Rect::new(40, -1000, 60, 1000).unwrap();
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "THREE_LAYER".to_string(),
             shapes: vec![rectangle(1, wall), rectangle(2, wall)],
             instances: Vec::new(),
@@ -2011,6 +2021,7 @@ mod tests {
         // width 2 = 14) but outside the per-layer margin (2 + 2 = 4).
         let obstacle = Rect::new(0, 10, 20, 50).unwrap();
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "OFFSET".to_string(),
             shapes: vec![rectangle(1, obstacle)],
             instances: Vec::new(),
@@ -2058,6 +2069,7 @@ mod tests {
         // margin (clearance 2 + half width 2 = 4).
         let obstacle = Rect::new(60, -10, 100, 10).unwrap();
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "UPPER_OBSTACLE".to_string(),
             shapes: vec![rectangle(2, obstacle)],
             instances: Vec::new(),

@@ -760,14 +760,32 @@ impl Bsim4Subset {
         self.with_series_resistance(vgs, vds, vbs, intrinsic)
     }
 
+    /// Drain-source voltage (V) at which the channel saturates, for the
+    /// n-channel forward frame (`vds >= 0`, PMOS biases already mirrored).
+    pub fn saturation_voltage(&self, vgs: f64, vds: f64, vbs: f64) -> f64 {
+        let two_n_vt = 2.0 * self.nfactor.max(1.0e-3) * self.thermal_voltage();
+        let vgsteff = two_n_vt * softplus((vgs - self.threshold_voltage(vds, vbs)) / two_n_vt);
+        self.saturation_at(vgsteff, self.effective_mobility(vgsteff).max(1.0e-12))
+    }
+
+    fn saturation_at(&self, vgsteff: f64, mobility: f64) -> f64 {
+        let esat_length = self.esat_length(mobility);
+        (vgsteff * esat_length / (vgsteff + esat_length)).max(VDSAT_FLOOR)
+    }
+
+    /// Velocity-saturation field times channel length (V).
+    fn esat_length(&self, mobility: f64) -> f64 {
+        ((2.0 * self.vsat / mobility) * self.length).max(VDSAT_FLOOR)
+    }
+
     /// Current of the intrinsic channel at a given effective overdrive and
     /// drain-source voltage (A): the drift expression with the effective
     /// mobility, velocity saturation, and channel-length modulation.
     fn intrinsic_current(&self, vgsteff: f64, vds: f64) -> f64 {
         let mobility = self.effective_mobility(vgsteff).max(1.0e-12);
         let beta = mobility * self.oxide_capacitance() * self.width / self.length;
-        let esat_length = ((2.0 * self.vsat / mobility) * self.length).max(VDSAT_FLOOR);
-        let vdsat = (vgsteff * esat_length / (vgsteff + esat_length)).max(VDSAT_FLOOR);
+        let esat_length = self.esat_length(mobility);
+        let vdsat = self.saturation_at(vgsteff, mobility);
         let ratio = vds / vdsat;
         let shaping = if ratio >= 1.0 {
             1.0

@@ -34,6 +34,7 @@ fn path_shape(layer: u16, points: &[(i64, i64)], width: i64) -> LayoutShape {
 
 fn simple(shapes: Vec<LayoutShape>) -> Layout {
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes,
         instances: Vec::new(),

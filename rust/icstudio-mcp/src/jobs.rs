@@ -12,6 +12,7 @@
 //! so the registry is deterministic and bounded by [`MAX_LISTED_JOBS`] at the
 //! MCP surface.
 
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +21,8 @@ use icstudio_platform::json::{JsonValue, escape, parse};
 
 /// Directory under `.icstudio` holding job state.
 pub const JOBS_DIRECTORY: &str = "jobs";
+/// Locked while a worker runs the job.
+const OWNER_FILE: &str = "owner.lock";
 /// Per-job status file.
 pub const STATUS_FILE: &str = "status.json";
 /// Maximum number of jobs the MCP resource and tool list.
@@ -221,8 +224,51 @@ impl JobRegistry {
         Ok(status)
     }
 
-    /// Reads one job status.
+    /// Takes the lock that marks a job as having a live worker. It is held
+    /// until the returned file is dropped, or the process exits.
+    pub(crate) fn own(root: &Path, id: &str) -> Result<File, JobError> {
+        let path = Self::job_directory(root, id)?.join(OWNER_FILE);
+        let file = File::create(path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(file)
+    }
+
+    /// Whether some live server is running the job.
+    pub(crate) fn is_owned(root: &Path, id: &str) -> Result<bool, JobError> {
+        let path = Self::job_directory(root, id)?.join(OWNER_FILE);
+        match File::open(path) {
+            Ok(file) => Ok(matches!(
+                file.try_lock_shared(),
+                Err(TryLockError::WouldBlock)
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(JobError::Io(error)),
+        }
+    }
+
+    /// Reads one job status. A job left `running` by a server that has since
+    /// exited is recorded as failed.
     pub fn status(root: &Path, id: &str) -> Result<JobStatus, JobError> {
+        let mut status = Self::read(root, id)?;
+        let directory = Self::job_directory(root, id)?;
+        if status.state == JobState::Running
+            && directory.join(OWNER_FILE).is_file()
+            && !Self::is_owned(root, id)?
+        {
+            // The worker writes its last state before releasing the lock.
+            status = Self::read(root, id)?;
+            if status.state == JobState::Running {
+                status.state = JobState::Failed;
+                status.detail = "the server running this job stopped before it finished; \
+                                 check the results before running it again"
+                    .to_string();
+                Self::write(root, &status)?;
+            }
+        }
+        Ok(status)
+    }
+
+    fn read(root: &Path, id: &str) -> Result<JobStatus, JobError> {
         let path = Self::status_path(root, id)?;
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -311,4 +357,25 @@ fn validate_job_id(id: &str) -> Result<(), JobError> {
         return Err(JobError::Invalid(format!("job id '{id}' is invalid")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn a_job_is_failed_once_nothing_owns_it() {
+        let root = std::env::temp_dir().join(format!("icstudio-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        JobRegistry::create(&root, "drc-1", "drc", "queued", 0).unwrap();
+        let owner = JobRegistry::own(&root, "drc-1").unwrap();
+        JobRegistry::set_state(&root, "drc-1", JobState::Running, "running").unwrap();
+        assert!(JobRegistry::is_owned(&root, "drc-1").unwrap());
+        let status = JobRegistry::status(&root, "drc-1").unwrap();
+        assert_eq!(status.state, JobState::Running);
+        drop(owner);
+        let status = JobRegistry::status(&root, "drc-1").unwrap();
+        assert_eq!(status.state, JobState::Failed, "{status:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

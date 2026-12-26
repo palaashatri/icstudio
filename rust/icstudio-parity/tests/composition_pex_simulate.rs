@@ -47,6 +47,7 @@ fn shape(layer: u16, min_x: i64, min_y: i64, max_x: i64, max_y: i64) -> LayoutSh
 /// One top cell with two 100 x 1 um metal1 wires and a label on each.
 fn layout() -> Layout {
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: vec![
             shape(METAL1, 0, 0, 100, 1),

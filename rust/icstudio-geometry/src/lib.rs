@@ -14,6 +14,7 @@
 
 use icstudio_project::ObjectId;
 
+pub mod cancel;
 pub mod intersection;
 pub mod path;
 pub mod polygon;
