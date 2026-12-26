@@ -6,7 +6,9 @@ set -eu
 CLI=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$2
-find "$WORK/pdk/cells" -name '*.gds' | sort >"$WORK/cells.list"
+# Tracked files only: a reused checkout may also hold ignored ones.
+git -C "$WORK/pdk" ls-files -- 'cells/*.gds' >"$WORK/cells.tracked"
+sed "s|^|$WORK/pdk/|" "$WORK/cells.tracked" | sort >"$WORK/cells.list"
 while IFS= read -r source; do
     "$CLI" drc run --path "$WORK/project" --layout "$(basename "$source" .gds)" --rules "$HERE/sky130-subset.drc"
     echo
