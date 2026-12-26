@@ -253,9 +253,13 @@ impl Viewport {
         } else {
             1.0
         };
-        let scale_f64 = f64::from(scale);
         let center_x = (i128::from(bounds.min_x) + i128::from(bounds.max_x)) as f64 * 0.5;
         let center_y = (i128::from(bounds.min_y) + i128::from(bounds.max_y)) as f64 * 0.5;
+        // The offsets are `f32`: zooming so far that they pass 2^20 pixels
+        // would lose the position of something small and far from the origin.
+        let farthest = center_x.abs().max(center_y.abs()).max(1.0);
+        let scale = scale.min((f64::from(1_u32 << 20) / farthest) as f32);
+        let scale_f64 = f64::from(scale);
         let offset_x = (f64::from(width) * 0.5 - center_x * scale_f64) as f32;
         let offset_y = (f64::from(height) * 0.5 + center_y * scale_f64) as f32;
         Viewport::new(width, height, scale, offset_x, offset_y)
@@ -1167,6 +1171,8 @@ struct FlattenedProgress {
     flattened_shapes: usize,
     visits: usize,
     capped: bool,
+    /// Label occurrences considered so far.
+    labels: usize,
 }
 
 impl FlattenedProgress {
@@ -1244,6 +1250,11 @@ fn layout_bounds_with_cap(
         }
         // Labels are drawn, so Fit must reach them.
         for label in &cell.labels {
+            // A separate budget, so that shapes are still reached after it.
+            if progress.labels >= progress.max_flattened_shapes {
+                break;
+            }
+            progress.labels += 1;
             let (x, y) = transform.apply(label.position.0, label.position.1);
             include(x, y, x, y);
         }
@@ -1272,6 +1283,7 @@ fn layout_bounds_with_cap(
         flattened_shapes: 0,
         visits: 0,
         capped: false,
+        labels: 0,
     };
     walk(
         layout,
@@ -2099,6 +2111,15 @@ mod tests {
         assert!(scene.visible_layers().is_empty());
         assert_eq!(scene.bounds(), Rect::ZERO);
         assert!(!scene.truncated());
+    }
+
+    #[test]
+    fn fitting_a_far_point_keeps_it_centred() {
+        let (x, y) = (1_000_000_000, 2_000_000_000);
+        let bounds = LayoutRect::new(x, y, x, y).unwrap();
+        let position = Viewport::fit(bounds, 900.0, 700.0, 24.0).screen(x.into(), y.into());
+        assert!((position.x - 450.0).abs() < 1.0, "{position:?}");
+        assert!((position.y - 350.0).abs() < 1.0, "{position:?}");
     }
 
     #[test]

@@ -556,17 +556,46 @@ fn enclosure_of_a_degenerate_via_is_not_vacuously_true() {
 }
 
 #[test]
-fn a_zero_width_rule_ignores_corner_contact() {
-    let squares = vec![
-        rect_shape(1, 0, 0, 0, 10, 10),
-        rect_shape(1, 0, 10, 10, 20, 20),
+fn corner_touching_polygons_pinch_only_at_a_positive_width() {
+    let square = |x: i64| LayoutShape {
+        layer: 1,
+        datatype: 0,
+        geometry: Geometry::Polygon(vec![(x, x), (x + 10, x), (x + 10, x + 10), (x, x + 10)]),
+    };
+    let layout = layout(
+        "PINCH",
+        "TOP",
+        vec![cell("TOP", vec![square(0), square(10)], vec![])],
+    );
+    let violations = |width: u32| {
+        let deck = RuleDeck::compile(&format!(
+            "{}layer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t{width}\n",
+            header()
+        ))
+        .unwrap();
+        run(&layout, &deck).unwrap().violations.len()
+    };
+    assert_eq!(violations(0), 0);
+    assert_eq!(violations(5), 1);
+}
+
+#[test]
+fn a_gap_between_level_arm_ends_of_one_piece_is_a_notch() {
+    let shapes = vec![
+        rect_shape(1, 0, 0, 0, 500, 100),
+        rect_shape(1, 0, 0, 100, 100, 300),
+        rect_shape(1, 0, 400, 100, 500, 500),
+        rect_shape(1, 0, 100, 320, 400, 500),
     ];
-    let layout = layout("PINCH", "TOP", vec![cell("TOP", squares, vec![])]);
-    let deck = RuleDeck::compile(&format!(
-        "{}layer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t0\n",
-        header()
-    ))
-    .unwrap();
-    let report = run(&layout, &deck).unwrap();
-    assert!(report.violations.is_empty(), "{:?}", report.violations);
+    let layout = layout("ARMS", "TOP", vec![cell("TOP", shapes, vec![])]);
+    let violations = |spacing: u32| {
+        let deck = RuleDeck::compile(&format!(
+            "{}layer\tM1\t1\t0\nrule\tS\tmin_spacing\tM1\tM1\t{spacing}\n",
+            header()
+        ))
+        .unwrap();
+        run(&layout, &deck).unwrap().violations.len()
+    };
+    assert_eq!(violations(20), 0);
+    assert!(violations(21) > 0);
 }

@@ -229,6 +229,7 @@ fn visit(
         });
     }
     for instance in &cell.instances {
+        stop_if_cancelled()?;
         chain.push((instance.transform, instance.origin));
         visit(layout, &instance.cell, chain, out)?;
         chain.pop();
@@ -882,6 +883,17 @@ fn union_vertices(xs: &[i64], slabs: &[Vec<(i64, i64)>]) -> Vec<(i64, i64, [Quad
     vertices
 }
 
+/// Whether two corners a step of `delta` apart along one axis lean away from
+/// each other on it. Level corners must lean opposite ways; leaning the same
+/// way, their pieces overlap and the slab sweeps measure the gap.
+fn away(a: i8, b: i8, delta: i128) -> bool {
+    if delta == 0 {
+        a != b
+    } else {
+        i128::from(a) == -delta.signum() && i128::from(b) == delta.signum()
+    }
+}
+
 /// The bounding box of every place where a union of axis-aligned rectangles
 /// leaves empty space narrower than `spacing` within its own outline: notches
 /// and holes. Only the empty space is measured, so pieces that other pieces
@@ -930,10 +942,7 @@ fn union_notch(rects: &[Rect], spacing: i128) -> Option<Rect> {
                 i128::from(by) - i128::from(ay),
             );
             // Each corner's metal lies away from the other.
-            let facing = i128::from(asx) == -dx.signum()
-                && i128::from(asy) == -dy.signum()
-                && i128::from(bsx) == dx.signum()
-                && i128::from(bsy) == dy.signum();
+            let facing = away(asx, bsx, dx) && away(asy, bsy, dy);
             if facing && dy.abs() < spacing && dx * dx + dy * dy < spacing * spacing {
                 found.push(Rect {
                     min_x: ax,
@@ -1005,10 +1014,7 @@ fn union_is_narrower(rects: &[Rect], width: i128) -> bool {
                         i128::from(by) - i128::from(ay),
                     );
                     // Each corner's exterior points away from the other.
-                    let apart = i128::from(asx) == -dx.signum()
-                        && i128::from(asy) == -dy.signum()
-                        && i128::from(bsx) == dx.signum()
-                        && i128::from(bsy) == dy.signum();
+                    let apart = away(asx, bsx, dx) && away(asy, bsy, dy);
                     apart && dy.abs() < width && dx * dx + dy * dy < width * width
                 })
         })

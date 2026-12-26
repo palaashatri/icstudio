@@ -252,10 +252,11 @@ impl Netlist {
             .ok_or_else(|| invalid(format!("top circuit '{top}' does not exist")))?;
         let mut flat = Circuit::new(root.name.clone(), root.ports.clone());
         flat.parameters = root.parameters.clone();
-        // Internal names must stay distinct from the top circuit's own nets.
+        // Internal names must stay distinct from the top circuit's own nets
+        // and from every declared global, wherever it is used.
         let mut walk = Walk {
             opaque,
-            taken: root.nets.clone(),
+            taken: root.nets.union(&self.globals).cloned().collect(),
             calls: 0,
         };
         self.flatten_into(&mut flat, root, "", &BTreeMap::new(), &mut walk, 0)?;
@@ -1021,6 +1022,19 @@ M1 out in vdd vdd pmos w=2u l=0.15u\nM2 out in vss vss nmos w=1u l=0.15u\n.ends 
                 && spectre.0.ends_with("at line 2"),
             "{spectre}"
         );
+    }
+
+    #[test]
+    fn a_global_used_only_below_the_top_cannot_be_captured() {
+        let netlist = SpiceParser::parse(
+            "t\n.subckt leaf a b\nR1 a n 1k\nR2 n X1.n 1k\nR3 X1.n b 1k\n.ends\n\
+             .subckt top a b\nX1 a b leaf\n.ends\n",
+        )
+        .unwrap();
+        let mut netlist = netlist;
+        netlist.globals.insert("X1.n".to_string());
+        let error = netlist.flatten_from("top").unwrap_err();
+        assert!(error.to_string().contains("X1.n"), "{error}");
     }
 
     #[test]

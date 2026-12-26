@@ -63733,6 +63733,23 @@ END LIBRARY
         );
         assert!(out.contains("inv_layout-inv-lvs-"), "{out}");
 
+        // The same bytes and stem read as SPICE are a different run.
+        let text = "* inverter\n.SUBCKT inv in out vdd vss\n\
+                    MP out in vdd vdd pmos\nMN out in vss vss nmos\n.ENDS inv\n";
+        let run_id = |name: &str| {
+            let file = write_text_file(&root, name, text);
+            let mut arguments = arguments;
+            arguments[7] = &file;
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 0, "{err}");
+            let run = summary(&out);
+            run.get("persistedRun")
+                .and_then(icstudio_platform::json::JsonValue::as_str)
+                .unwrap()
+                .to_string()
+        };
+        assert_ne!(run_id("same.cdl"), run_id("same.spice"));
+
         for (extra, message) in [
             (vec!["--schematic", "inv"], "exactly one of"),
             (vec![], "--netlist-scale requires --netlist"),

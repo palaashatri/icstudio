@@ -402,6 +402,7 @@ fn visit(
         });
     }
     for instance in &cell.instances {
+        stop_if_cancelled()?;
         chain.push((instance.transform, instance.origin));
         path.push(instance.name.clone());
         visit(layout, deck, &instance.cell, chain, path, out)?;
@@ -2058,7 +2059,10 @@ fn build(
                     let gate_net = net_of_node[shape_node[gate].expect("gate has a node")];
                     seeds.push(DeviceSeed {
                         channel,
-                        region: Some([gate_pieces.clone(), diff_rat_pieces.clone()]),
+                        region: Some([
+                            pieces_over(channel, &gate_pieces),
+                            pieces_over(channel, &diff_rat_pieces),
+                        ]),
                         gate,
                         diff,
                         first,
@@ -2573,6 +2577,26 @@ fn shape_area_fraction(geom: &ExactGeom, bounds: Rect) -> Result<Fraction, LvsEr
             abs_doubled.div(Fraction::TWO).map_err(geom_err)
         }
     }
+}
+
+/// The pieces whose bounds touch `channel`; no other can add to its area.
+fn pieces_over(
+    channel: Rect,
+    pieces: &[Vec<(Fraction, Fraction)>],
+) -> Vec<Vec<(Fraction, Fraction)>> {
+    let at = |value: i64| Fraction::from_i128(value.into());
+    let (min_x, min_y) = (at(channel.min_x), at(channel.min_y));
+    let (max_x, max_y) = (at(channel.max_x), at(channel.max_y));
+    pieces
+        .iter()
+        .filter(|piece| {
+            !(piece.iter().all(|point| point.0 < min_x)
+                || piece.iter().all(|point| point.0 > max_x)
+                || piece.iter().all(|point| point.1 < min_y)
+                || piece.iter().all(|point| point.1 > max_y))
+        })
+        .cloned()
+        .collect()
 }
 
 /// PMOS when the n-wells cover the whole channel, NMOS when they cover none

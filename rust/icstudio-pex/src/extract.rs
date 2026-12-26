@@ -181,6 +181,7 @@ fn visit(
         });
     }
     for instance in &cell.instances {
+        stop_if_cancelled()?;
         chain.push((instance.transform, instance.origin));
         visit(layout, deck, &instance.cell, chain, out)?;
         chain.pop();

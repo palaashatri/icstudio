@@ -795,6 +795,7 @@ pub fn authorization() -> Report {
     let documented = [
         "agent.recipe",
         "branch.create",
+        "drc.run",
         "experiment.corners",
         "experiment.delete",
         "experiment.montecarlo",
@@ -814,7 +815,9 @@ pub fn authorization() -> Report {
         "lef.emit",
         "library.attachTechnology",
         "library.detachTechnology",
+        "lvs.run",
         "pdk.importSymbols",
+        "pex.run",
         "project.copyCell",
         "project.copyLibrary",
         "project.copyView",

@@ -4,11 +4,12 @@
 //! status file moves from `running` to `done`, `failed` or `cancelled`, and
 //! `job.cancel` raises the flag the engine loops check.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+use icstudio_geometry::cancel::Token;
 use icstudio_platform::json::{JsonValue, parse};
 
 use crate::jobs::{JobError, JobRegistry, JobState, JobStatus};
@@ -22,7 +23,7 @@ const MAX_DETAIL: usize = 512;
 
 struct Running {
     id: String,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Token>,
     thread: JoinHandle<()>,
 }
 
@@ -37,13 +38,22 @@ fn lock(jobs: &Mutex<Vec<Running>>) -> MutexGuard<'_, Vec<Running>> {
 impl Jobs {
     pub(crate) fn cancel(&self, root: &Path, id: &str) -> Result<JobStatus, JobError> {
         let running = lock(&self.0);
-        let status = JobRegistry::cancel(root, id)?;
-        if status.state == JobState::Cancelled {
-            for job in running.iter().filter(|job| job.id == id) {
-                job.cancel.store(true, Ordering::Relaxed);
+        if JobRegistry::status(root, id)?.state == JobState::Running {
+            match running.iter().find(|job| job.id == id) {
+                Some(job) if !job.cancel.cancel() => {
+                    return Err(JobError::Invalid(format!(
+                        "job {id} is already publishing its result"
+                    )));
+                }
+                None if JobRegistry::is_owned(root, id)? => {
+                    return Err(JobError::Invalid(format!(
+                        "job {id} runs in another server; cancel it there"
+                    )));
+                }
+                _ => {}
             }
         }
-        Ok(status)
+        JobRegistry::cancel(root, id)
     }
 
     /// Waits for every job, so none is left `running` when the server exits.
@@ -85,15 +95,15 @@ impl McpServer {
         if running.len() >= MAX_RUNNING {
             return error_response(id, -32001, "too many jobs are running");
         }
-        let job = match create_job(&active, kind) {
+        let (job, owner) = match create_job(&active, kind) {
             Ok(job) => job,
             Err(error) => return error_response(id, -32001, &error.to_string()),
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let thread = std::thread::spawn({
+        let cancel = Arc::new(Token::default());
+        let spawned = std::thread::Builder::new().spawn({
             let server = McpServer::new(self.root.clone(), Some(active.clone()));
             let (jobs, cancel) = (Arc::clone(&self.jobs.0), Arc::clone(&cancel));
-            let (kind, job) = (kind.to_string(), job.clone());
+            let (active, kind, job) = (active.clone(), kind.to_string(), job.clone());
             move || {
                 let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     icstudio_geometry::cancel::scoped(Arc::clone(&cancel), || {
@@ -105,11 +115,22 @@ impl McpServer {
                     Err(_) => (JobState::Failed, "the engine panicked".to_string()),
                 };
                 let _guard = lock(&jobs);
-                if !cancel.load(Ordering::Relaxed) {
+                if !cancel.is_cancelled() {
+                    // If this fails, releasing `owner` makes the next status
+                    // read report the job as abandoned.
                     let _ = JobRegistry::set_state(&active, &job, state, &detail);
                 }
+                drop(owner);
             }
         });
+        let thread = match spawned {
+            Ok(thread) => thread,
+            Err(error) => {
+                let detail = format!("cannot start a worker thread: {error}");
+                let _ = JobRegistry::set_state(&active, &job, JobState::Failed, &detail);
+                return error_response(id, -32001, &detail);
+            }
+        };
         running.push(Running {
             id: job.clone(),
             cancel,
@@ -122,15 +143,16 @@ impl McpServer {
     }
 }
 
-/// The next free `<kind>-<n>` job, marked running.
-fn create_job(root: &Path, kind: &str) -> Result<String, JobError> {
+/// The next free `<kind>-<n>` job, marked running and owned by the caller.
+fn create_job(root: &Path, kind: &str) -> Result<(String, File), JobError> {
     let root = PathBuf::from(root);
     for number in 1u64.. {
         let job = format!("{kind}-{number}");
         match JobRegistry::create(&root, &job, kind, "queued", 0) {
             Ok(_) => {
+                let owner = JobRegistry::own(&root, &job)?;
                 JobRegistry::set_state(&root, &job, JobState::Running, "running")?;
-                return Ok(job);
+                return Ok((job, owner));
             }
             Err(JobError::AlreadyExists(_)) => {}
             Err(error) => return Err(error),
