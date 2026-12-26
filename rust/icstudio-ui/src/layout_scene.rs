@@ -2298,10 +2298,14 @@ mod tests {
 
     #[test]
     fn flight_lines_are_clipped_to_the_canvas() {
-        // The same fixture zoomed until most anchors are far off canvas.
-        let viewport = Viewport::new(900.0, 700.0, 1.0e6, 0.0, 350.0);
+        // The same fixture zoomed in on layout (100, 50): no shape shows, and
+        // the two `out` instance origins are fifty million pixels above and
+        // below the canvas.
+        let viewport = Viewport::new(900.0, 700.0, 1.0e6, 450.0 - 100.0e6, 350.0 + 50.0e6);
         let scene = LayoutScene::build(&flight_fixture(), "TOP", viewport);
-        for line in scene.flight_lines("out") {
+        let lines = scene.flight_lines("out");
+        assert!(!lines.is_empty(), "a line must cross the canvas");
+        for line in lines {
             for point in [line.from, line.to] {
                 assert!((-1.0..=901.0).contains(&point.x), "{point:?}");
                 assert!((-1.0..=701.0).contains(&point.y), "{point:?}");
