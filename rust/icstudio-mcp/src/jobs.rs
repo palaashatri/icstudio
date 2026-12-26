@@ -247,7 +247,7 @@ impl JobRegistry {
     }
 
     /// Reads one job status. A job left `running` by a server that has since
-    /// exited is recorded as failed.
+    /// exited reads as failed; reading never writes.
     pub fn status(root: &Path, id: &str) -> Result<JobStatus, JobError> {
         let mut status = Self::read(root, id)?;
         let directory = Self::job_directory(root, id)?;
@@ -262,7 +262,6 @@ impl JobRegistry {
                 status.detail = "the server running this job stopped before it finished; \
                                  check the results before running it again"
                     .to_string();
-                Self::write(root, &status)?;
             }
         }
         Ok(status)
@@ -376,6 +375,9 @@ mod owner_tests {
         drop(owner);
         let status = JobRegistry::status(&root, "drc-1").unwrap();
         assert_eq!(status.state, JobState::Failed, "{status:?}");
+        // Reporting it did not rewrite the stored status.
+        let stored = JobRegistry::read(&root, "drc-1").unwrap();
+        assert_eq!(stored.state, JobState::Running);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
