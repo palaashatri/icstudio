@@ -4,7 +4,10 @@
 //!
 //! - `ICSTUDIO_LVS<TAB>1` header (exactly once, first non-blank line)
 //! - `conductor<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (wires/plates)
-//! - `contact<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (connects shapes it overlaps)
+//! - `contact<TAB>NAME<TAB>LAYER<TAB>DATATYPE[<TAB>JOINS]` (connects the
+//!   shapes it touches; `JOINS`, a comma-separated list of earlier binding
+//!   names, limits it to those layers. Without the list it joins every layer,
+//!   including wires that merely pass over it)
 //! - `gate<TAB>NAME<TAB>LAYER<TAB>DATATYPE`
 //! - `diff<TAB>NAME<TAB>LAYER<TAB>DATATYPE`
 //! - `pdiffusion<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (p-type diode material)
@@ -12,11 +15,17 @@
 //! - `label<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (a shape on this layer names a net)
 //! - `resistor<TAB>NAME<TAB>LAYER<TAB>DATATYPE<TAB>SHEET_OHMS`
 //! - `capacitor<TAB>NAME<TAB>LAYER<TAB>DATATYPE<TAB>FF_PER_UM2`
+//! - `nwell<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (a MOSFET channel inside it is
+//!   PMOS, outside it NMOS; without this line polarity is not checked)
+//! - `text<TAB>CONDUCTOR<TAB>LAYER<TAB>TEXTTYPE` (a top-cell GDSII text
+//!   label on this layer names the CONDUCTOR net under it)
+//! - `model<TAB>NAME<TAB>nmos|pmos` (the type of a netlist model; models
+//!   named `nmos` or `pmos` need no line)
 //!
 //! Blank lines are ignored. Names must be unique across all directives, and a
 //! layer/datatype pair may be bound to only one directive: a flattened shape is
 //! exactly one of conductor, contact, gate, diff, pdiffusion, ndiffusion,
-//! label, resistor, or capacitor. The two diffusion directives are optional
+//! label, resistor, capacitor, or nwell. The two diffusion directives are optional
 //! and additive: a deck without them compiles and extracts exactly as before
 //! (no diode devices), and a layer bound to one of them is diode material
 //! only, never MOSFET `diff`.
@@ -49,6 +58,33 @@ pub enum Role {
     Resistor,
     /// Capacitor marker: two-terminal device with areal capacitance.
     Capacitor,
+    /// N-well: a MOSFET channel inside it is PMOS, outside it NMOS.
+    Nwell,
+}
+
+/// Transistor type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Polarity {
+    Nmos,
+    Pmos,
+}
+
+impl Polarity {
+    /// Canonical spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Polarity::Nmos => "nmos",
+            Polarity::Pmos => "pmos",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "nmos" => Some(Polarity::Nmos),
+            "pmos" => Some(Polarity::Pmos),
+            _ => None,
+        }
+    }
 }
 
 impl Role {
@@ -64,6 +100,7 @@ impl Role {
             Role::Label => "label",
             Role::Resistor => "resistor",
             Role::Capacitor => "capacitor",
+            Role::Nwell => "nwell",
         }
     }
 }
@@ -234,9 +271,21 @@ pub struct LayerSpec {
     pub density: Option<f64>,
 }
 
+/// GDSII text labels on one layer/texttype name nets of one conductor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextBinding {
+    /// Index of the conductor binding in [`RuleDeck::layers`].
+    pub conductor: usize,
+    pub layer: u16,
+    pub texttype: u16,
+}
+
 /// Compiled extraction deck: bindings in source order plus a geometry index.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RuleDeck {
+    models: BTreeMap<String, Polarity>,
+    texts: Vec<TextBinding>,
+    joins: BTreeMap<usize, Vec<usize>>,
     layers: Vec<LayerSpec>,
     index: BTreeMap<(u16, u16), usize>,
 }
@@ -297,11 +346,20 @@ impl RuleDeck {
                 "label" => Role::Label,
                 "resistor" => Role::Resistor,
                 "capacitor" => Role::Capacitor,
+                "nwell" => Role::Nwell,
+                "text" => {
+                    deck.compile_text(&fields, line_number)?;
+                    continue;
+                }
+                "model" => {
+                    deck.compile_model(&fields, line_number)?;
+                    continue;
+                }
                 other => {
                     return Err(LvsError::line(
                         line_number,
                         format!(
-                            "unknown directive '{other}'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label, resistor, or capacitor"
+                            "unknown directive '{other}'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label, resistor, capacitor, nwell, text, or model"
                         ),
                     ));
                 }
@@ -314,6 +372,108 @@ impl RuleDeck {
         Ok(deck)
     }
 
+    fn compile_text(&mut self, fields: &[&str], line: usize) -> Result<(), LvsError> {
+        if fields.len() != 4 {
+            return Err(LvsError::line(
+                line,
+                format!("text directive must have 4 fields, found {}", fields.len()),
+            ));
+        }
+        let conductor = self
+            .layers
+            .iter()
+            .position(|spec| spec.name == fields[1] && spec.role == Role::Conductor)
+            .ok_or_else(|| {
+                LvsError::line(
+                    line,
+                    format!(
+                        "text names '{}', which is not an earlier conductor",
+                        fields[1]
+                    ),
+                )
+            })?;
+        let layer = parse_u16(fields[2], "layer number", line)?;
+        let texttype = parse_u16(fields[3], "texttype", line)?;
+        if self
+            .texts
+            .iter()
+            .any(|text| (text.layer, text.texttype) == (layer, texttype))
+        {
+            return Err(LvsError::line(
+                line,
+                format!("text layer/texttype {layer}/{texttype} is already bound"),
+            ));
+        }
+        self.texts.push(TextBinding {
+            conductor,
+            layer,
+            texttype,
+        });
+        Ok(())
+    }
+
+    /// Every text-label binding, in source order.
+    pub fn texts(&self) -> &[TextBinding] {
+        &self.texts
+    }
+
+    fn compile_model(&mut self, fields: &[&str], line: usize) -> Result<(), LvsError> {
+        if fields.len() != 3 {
+            return Err(LvsError::line(
+                line,
+                format!("model directive must have 3 fields, found {}", fields.len()),
+            ));
+        }
+        validate_name(fields[1], "model", line)?;
+        let polarity = Polarity::parse(fields[2]).ok_or_else(|| {
+            LvsError::line(
+                line,
+                format!("model polarity must be nmos or pmos, found '{}'", fields[2]),
+            )
+        })?;
+        // SPICE names are case-insensitive.
+        let name = fields[1].to_ascii_lowercase();
+        if self.models.insert(name, polarity).is_some() {
+            return Err(LvsError::line(
+                line,
+                format!("duplicate model '{}'", fields[1]),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The declared or self-describing (`nmos`/`pmos`) type of a model.
+    pub fn polarity(&self, model: &str) -> Option<Polarity> {
+        self.models
+            .get(&model.to_ascii_lowercase())
+            .copied()
+            .or_else(|| Polarity::parse(model))
+    }
+
+    /// The layer indices a contact's `JOINS` list names.
+    fn compile_joins(&self, list: &str, line: usize) -> Result<Vec<usize>, LvsError> {
+        list.split(',')
+            .map(|name| {
+                self.layers
+                    .iter()
+                    .position(|spec| spec.name == name && spec.role != Role::Contact)
+                    .ok_or_else(|| {
+                        LvsError::line(
+                            line,
+                            format!("contact joins '{name}', which is not an earlier layer"),
+                        )
+                    })
+            })
+            .collect()
+    }
+
+    /// Whether the contact binding `contact` connects the binding `layer`.
+    pub fn contact_joins(&self, contact: usize, layer: usize) -> bool {
+        self.joins
+            .get(&contact)
+            .is_none_or(|joins| joins.contains(&layer))
+    }
+
     fn compile_binding(
         &mut self,
         role: Role,
@@ -321,7 +481,13 @@ impl RuleDeck {
         line: usize,
     ) -> Result<(), LvsError> {
         let carries_density = matches!(role, Role::Resistor | Role::Capacitor);
-        let expected_fields = if carries_density { 5 } else { 4 };
+        let listed = role == Role::Contact && fields.len() == 5;
+        let expected_fields = if carries_density || listed { 5 } else { 4 };
+        let joins = if listed {
+            Some(self.compile_joins(fields[4], line)?)
+        } else {
+            None
+        };
         if fields.len() != expected_fields {
             return Err(LvsError::line(
                 line,
@@ -364,6 +530,9 @@ impl RuleDeck {
             ));
         }
         self.index.insert((layer, datatype), self.layers.len());
+        if let Some(joins) = joins {
+            self.joins.insert(self.layers.len(), joins);
+        }
         self.layers.push(LayerSpec {
             role,
             name: name.to_string(),
@@ -509,7 +678,7 @@ gate\tPOLY\t3\t0\ndiff\tNDIFF\t4\t0\nlabel\tPIN\t5\t0\n"
         let text = format!("{HEADER_LINE}\nfrobnicate\tM1\t1\t0\n");
         assert_eq!(
             RuleDeck::compile(&text).unwrap_err().0,
-            "line 2: unknown directive 'frobnicate'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label, resistor, or capacitor"
+            "line 2: unknown directive 'frobnicate'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label, resistor, capacitor, nwell, text, or model"
         );
         let text = format!("{HEADER_LINE}\nconductor\tM1\tx\t0\n");
         assert_eq!(

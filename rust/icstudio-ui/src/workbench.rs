@@ -27,10 +27,7 @@ use gpui_kit::{
 use icstudio_command::{
     AddCell, ManagerOperation, TransactionalProjectService, project_commit_lock,
 };
-use icstudio_connectivity::{
-    DevicePin, ErcNetlist, ErcReport, ErcRules, Net as ErcNet, PinDirection as ErcPinDirection,
-    PinMap, Port, Terminal, check as erc_check,
-};
+use icstudio_connectivity::ErcReport;
 use icstudio_drc::DrcReport;
 use icstudio_experiment::{
     Corner, Distribution, MONTE_CARLO_ALGORITHM_VERSION, MonteCarlo, OptimizeOptions, Parameters,
@@ -3307,6 +3304,15 @@ struct SignoffReadout {
     summary: String,
     /// Deterministic run id of the persisted report, when Persist was on.
     persisted_run: Option<String>,
+    /// A DRC run's violations, on their way to the marker browser.
+    drc_markers: Option<DrcMarkers>,
+}
+
+/// One DRC run's report, keyed like its persisted form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DrcMarkers {
+    run_id: String,
+    report_json: String,
 }
 
 /// Parses the Simulation section's run-only parameter overrides field.
@@ -9909,7 +9915,8 @@ fn console_params_with_argv(params_json: &str, argv: &[String]) -> String {
 /// same recovery [`parse_simulate_corners_temperature`] documents;
 /// subtracting 273.15 from kelvin would drift values such as
 /// `20.1` and desynchronise the replayed run identity). The GUI
-/// offers only Op/Tran (no DC/AC/noise controls, no persist), so
+/// offers only Op/Tran (no DC/AC/noise controls; the caller appends
+/// `--persist`), so
 /// those forms are the whole argv; the transient stop/step tokens
 /// are the shared tran fields' validated trimmed texts (see
 /// [`tran_replay_token`]: this test-only wrapper passes blanks, so
@@ -10820,7 +10827,7 @@ fn run_simulation_with_parameter_overrides(
         &models,
         &request.analysis,
         icstudio_spice::AccuracyMode::Moderate,
-        false,
+        request.persist,
         request.solver,
         request.adaptive,
         request.temperature_k,
@@ -13011,6 +13018,9 @@ struct SchematicCanvas {
     /// value sets this toggle from it on load application (see
     /// [`Workbench::show_experiment`]).
     simulation_corners_persist: bool,
+    /// Whether the next single Simulate writes its run manifest under the
+    /// shared results root, as CLI `simulate --persist` does. Session-only.
+    simulation_persist: bool,
     /// Last Monte Carlo readout of the Simulation section; `None` until
     /// a run completes. Kept (not cleared) by a later whole-action input
     /// failure, and replaced only by the next completed run -- see
@@ -14026,8 +14036,8 @@ impl Menu {
         Menu::Edit,
         Menu::View,
         Menu::Simulate,
-        Menu::Help,
         Menu::Workspace,
+        Menu::Help,
     ];
 
     /// Visible menu text.
@@ -18730,6 +18740,7 @@ impl Workbench {
             simulation_controls: SimulationControls::default(),
             simulation_corners: None,
             simulation_corners_persist: false,
+            simulation_persist: false,
             simulation_monte_carlo: None,
             simulation_monte_carlo_persist: false,
             simulation_yield: None,
@@ -18844,6 +18855,7 @@ impl Workbench {
                 simulation_controls: SimulationControls::default(),
                 simulation_corners: None,
                 simulation_corners_persist: false,
+                simulation_persist: false,
                 simulation_monte_carlo: None,
                 simulation_monte_carlo_persist: false,
                 simulation_yield: None,
@@ -19156,7 +19168,7 @@ impl Workbench {
             self.last_error = Some("no editable schematic is open".to_string());
             return 0;
         };
-        let report = erc_check(&erc_netlist(&schematic), &ErcRules::default());
+        let report = icstudio_schematic::erc::check(&schematic);
         let revision = self
             .snapshot
             .as_ref()
@@ -20373,8 +20385,10 @@ impl Workbench {
                 .clamp(ds::zoom::MIN, ds::zoom::MAX);
         } else {
             let (center_x, center_y) = geometry.center();
-            layout.viewport.offset_x = size.0 / 2.0 - center_x as f32 * layout.viewport.scale;
-            layout.viewport.offset_y = size.1 / 2.0 - center_y as f32 * layout.viewport.scale;
+            layout.viewport.offset_x =
+                f64::from(size.0) / 2.0 - center_x * f64::from(layout.viewport.scale);
+            layout.viewport.offset_y =
+                f64::from(size.1) / 2.0 + center_y * f64::from(layout.viewport.scale);
         }
         layout.is_fitted = false;
         if let Some(session) = layout.session.as_ref() {
@@ -22159,11 +22173,11 @@ impl Workbench {
         let viewport = self.layout.as_ref()?.viewport;
         Some((
             snap_dbu(
-                ((px.0 - viewport.offset_x) / viewport.scale).round() as i64,
+                ((f64::from(px.0) - viewport.offset_x) / f64::from(viewport.scale)).round() as i64,
                 ds::draw::SNAP_DBU,
             ),
             snap_dbu(
-                ((px.1 - viewport.offset_y) / viewport.scale).round() as i64,
+                ((viewport.offset_y - f64::from(px.1)) / f64::from(viewport.scale)).round() as i64,
                 ds::draw::SNAP_DBU,
             ),
         ))
@@ -24404,6 +24418,13 @@ impl Workbench {
         }
     }
 
+    /// Toggles whether the next single Simulate persists its run.
+    fn toggle_simulation_persist(&mut self) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_persist = !canvas.simulation_persist;
+        }
+    }
+
     /// Toggles whether the next corners sweep persists each successfully
     /// measured corner (the Persist chip on its micro-row below the
     /// corners row, `inspector-simulate-corners-persist-toggle`, in the adaptive
@@ -25251,7 +25272,10 @@ impl Workbench {
             None => console_params,
         };
         match self.execute_signoff(rules_path, deck_text) {
-            Ok(readout) => {
+            Ok(mut readout) => {
+                if let Some(run) = readout.drc_markers.take() {
+                    self.show_drc_markers(&run);
+                }
                 let console_kind = format!("signoff.{}", readout.tool.cli_name());
                 let console_summary = readout.summary.clone();
                 let persisted = readout.persisted_run.is_some();
@@ -25276,6 +25300,31 @@ impl Workbench {
                     &message,
                 );
             }
+        }
+    }
+
+    /// Replaces the DRC markers with a run's violations, and brings the
+    /// marker browser forward when there are any.
+    fn show_drc_markers(&mut self, run: &DrcMarkers) {
+        let report = match icstudio_drc::DrcReport::from_json(&run.report_json) {
+            Ok(report) => report,
+            Err(error) => {
+                self.last_error = Some(error.0);
+                return;
+            }
+        };
+        self.markers.remove_source(MarkerSource::Drc);
+        self.marker_selected = None;
+        self.markers.import_drc(
+            &report,
+            RunProvenance {
+                run_id: run.run_id.clone(),
+                revision: self.marker_revision(),
+            },
+        );
+        self.marker_layout = Some(report.layout.clone());
+        if !report.violations.is_empty() {
+            self.workspace.activate(PanelKind::Markers);
         }
     }
 
@@ -25418,6 +25467,7 @@ impl Workbench {
             }
         };
 
+        let mut drc_markers = None;
         let (summary, persisted_run) = match tool {
             SignoffTool::Drc => {
                 let deck = icstudio_drc::RuleDeck::compile(&deck_text)
@@ -25430,15 +25480,19 @@ impl Workbench {
                     report.checked_shapes
                 );
                 let report_text = report.to_json();
+                // `layout_bytes` are the exact bytes the engine ran on
+                // (see `signoff_stored_layout` above).
+                let run_id = drc_signoff_run_id(&layout_name, &deck_text, &layout_bytes);
                 let persisted_run = if persist {
-                    // `layout_bytes` are the exact bytes the engine
-                    // ran on (see `signoff_stored_layout` above).
-                    let run_id = drc_signoff_run_id(&layout_name, &deck_text, &layout_bytes);
                     persist_signoff_report(&root, "drc", &run_id, &report_text)?;
-                    Some(run_id)
+                    Some(run_id.clone())
                 } else {
                     None
                 };
+                drc_markers = Some(DrcMarkers {
+                    run_id,
+                    report_json: report_text,
+                });
                 (summary, persisted_run)
             }
             SignoffTool::Lvs => {
@@ -25505,6 +25559,7 @@ impl Workbench {
             tool,
             summary,
             persisted_run,
+            drc_markers,
         })
     }
 
@@ -26960,43 +27015,48 @@ impl Workbench {
             .or_else(|| pxf_fields.as_ref().map(|fields| fields.7))
             .or_else(|| pnoise_fields.as_ref().map(|fields| fields.9))
             .unwrap_or(false);
-        let console_params = console_params_with_argv(
-            &console_params,
-            &simulate_replay_argv_with_dc_ac_noise_and_autonomous(
-                &root,
-                &name,
-                &controls,
-                &overrides,
-                temperature_k,
-                &temperature_text,
-                &pss_period_text,
-                &pss_time_step_text,
-                &hb_harmonics_text,
-                &dc_source_text,
-                &dc_start_text,
-                &dc_stop_text,
-                &dc_step_text,
-                &ac_start_text,
-                &ac_stop_text,
-                &ac_points_text,
-                &noise_start_text,
-                &noise_stop_text,
-                &noise_points_text,
-                &noise_output_text,
-                &noise_input_text,
-                &structural_registry_text,
-                &structural_pack_text,
-                &tran_stop_text,
-                &tran_step_text,
-                &pac_input_text,
-                &pxf_inputs_text,
-                &trajectory_steps_text,
-                &pnoise_output_text,
-                &pnoise_input_text,
-                &pnoise_sideband_text,
-                replay_autonomous,
-            ),
+        let persist = self
+            .schematic
+            .as_ref()
+            .is_some_and(|canvas| canvas.simulation_persist);
+        let mut argv = simulate_replay_argv_with_dc_ac_noise_and_autonomous(
+            &root,
+            &name,
+            &controls,
+            &overrides,
+            temperature_k,
+            &temperature_text,
+            &pss_period_text,
+            &pss_time_step_text,
+            &hb_harmonics_text,
+            &dc_source_text,
+            &dc_start_text,
+            &dc_stop_text,
+            &dc_step_text,
+            &ac_start_text,
+            &ac_stop_text,
+            &ac_points_text,
+            &noise_start_text,
+            &noise_stop_text,
+            &noise_points_text,
+            &noise_output_text,
+            &noise_input_text,
+            &structural_registry_text,
+            &structural_pack_text,
+            &tran_stop_text,
+            &tran_step_text,
+            &pac_input_text,
+            &pxf_inputs_text,
+            &trajectory_steps_text,
+            &pnoise_output_text,
+            &pnoise_input_text,
+            &pnoise_sideband_text,
+            replay_autonomous,
         );
+        if persist {
+            argv.push("--persist".to_string());
+        }
+        let console_params = console_params_with_argv(&console_params, &argv);
         let request = if let Some((stop, step)) = tran_stop_step {
             controls.tran_request(&name, stop, step)
         } else if let Some((source, start, stop, step)) = dc_sweep {
@@ -27093,7 +27153,8 @@ impl Workbench {
                 _ => controls.request(&name),
             }
         }
-        .with_temperature_k(temperature_k);
+        .with_temperature_k(temperature_k)
+        .with_persist(persist);
         let result = if overrides.is_empty() && !run_session_for_resolved_source {
             // The package-aware stored-schematic entry: the
             // request's named scaffold (the controls chip) still
@@ -27125,6 +27186,9 @@ impl Workbench {
                 &structural_devices,
             )
         };
+        if persist && result.is_ok() {
+            self.refresh_stored();
+        }
         match result {
             Ok(summary) => {
                 let console_summary = format!("run: {}", summary.run_id());
@@ -32887,7 +32951,8 @@ impl Workbench {
                 instance_path: key.instance_path().to_vec(),
                 shape_index: key.shape_index(),
                 dx: dx * step,
-                dy: dy * step,
+                // Arrow keys give screen directions; layout Y points up.
+                dy: -dy * step,
             });
             return;
         }
@@ -34318,8 +34383,8 @@ impl Workbench {
 
     fn pan_layout(layout: &mut LayoutCanvas, dx: f32, dy: f32) {
         layout.is_fitted = false;
-        layout.viewport.offset_x += dx;
-        layout.viewport.offset_y += dy;
+        layout.viewport.offset_x += f64::from(dx);
+        layout.viewport.offset_y += f64::from(dy);
         if let Some(session) = layout.session.as_ref() {
             layout.scene = LayoutScene::build_in_cell(
                 &session.layout,
@@ -34345,11 +34410,13 @@ impl Workbench {
         layout.zoom = zoom;
         let center_x = layout.viewport.width / 2.0;
         let center_y = layout.viewport.height / 2.0;
-        let world_x = (center_x - layout.viewport.offset_x) / layout.viewport.scale;
-        let world_y = (center_y - layout.viewport.offset_y) / layout.viewport.scale;
+        let world_x =
+            (f64::from(center_x) - layout.viewport.offset_x) / f64::from(layout.viewport.scale);
+        let world_y =
+            (layout.viewport.offset_y - f64::from(center_y)) / f64::from(layout.viewport.scale);
         layout.viewport.scale *= factor;
-        layout.viewport.offset_x = center_x - world_x * layout.viewport.scale;
-        layout.viewport.offset_y = center_y - world_y * layout.viewport.scale;
+        layout.viewport.offset_x = f64::from(center_x) - world_x * f64::from(layout.viewport.scale);
+        layout.viewport.offset_y = f64::from(center_y) + world_y * f64::from(layout.viewport.scale);
         if let Some(session) = layout.session.as_ref() {
             layout.scene = LayoutScene::build_in_cell(
                 &session.layout,
@@ -35186,8 +35253,9 @@ impl Workbench {
                     let viewport = layout.viewport;
                     let local_x = x - self.layout_canvas_left();
                     (
-                        (local_x - viewport.offset_x) / viewport.scale,
-                        (y - viewport.offset_y) / viewport.scale,
+                        ((f64::from(local_x) - viewport.offset_x) / f64::from(viewport.scale))
+                            as f32,
+                        ((viewport.offset_y - f64::from(y)) / f64::from(viewport.scale)) as f32,
                     )
                 }
                 None => (x, y),
@@ -36772,7 +36840,8 @@ impl Workbench {
     /// Creates the workspace name input on first render.
     fn ensure_workspace_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace_name.is_none() {
-            self.workspace_name = Some(cx.new(|cx| InputState::new(window, cx)));
+            self.workspace_name =
+                Some(cx.new(|cx| InputState::new(window, cx).placeholder("panel layout name")));
         }
     }
 
@@ -36896,6 +36965,7 @@ impl Workbench {
         cells.insert(
             name.clone(),
             LayoutCell {
+                labels: Vec::new(),
                 name: name.clone(),
                 shapes: Vec::new(),
                 instances: Vec::new(),
@@ -40516,97 +40586,6 @@ fn merge_warning(schematic: &Schematic, keep: &str, rename: &str) -> Option<Stri
     }
 }
 
-/// Pin name of one terminal of an instance, by device convention.
-fn terminal_pin_name(master: &Master, index: usize) -> String {
-    let names: &[&str] = match master {
-        Master::Primitive(DeviceKind::Mosfet) => &["d", "g", "s", "b"],
-        Master::Primitive(DeviceKind::Diode) => &["a", "k"],
-        Master::Primitive(DeviceKind::Resistor)
-        | Master::Primitive(DeviceKind::Capacitor)
-        | Master::Primitive(DeviceKind::VoltageSource)
-        | Master::Primitive(DeviceKind::CurrentSource) => &["p", "n"],
-        _ => &[],
-    };
-    names
-        .get(index)
-        .map(|name| name.to_string())
-        .unwrap_or_else(|| format!("t{index}"))
-}
-
-/// Electrical direction ERC assumes for one terminal.
-///
-/// The schematic IR has no per-pin directions for primitives, so this is the
-/// device-class convention: a voltage or current source drives, a MOSFET
-/// gate receives, drain/source are bidirectional, and everything else is
-/// passive. A current source's pin 0 (`p`) is `Output`, mirroring the
-/// voltage source: ERC treats the source as driving its terminal net, and
-/// (again mirroring the voltage source, whose every pin is `Output`) the
-/// non-zero pin is `Output` too rather than inventing a per-pin split the
-/// IR does not carry.
-fn erc_pin_direction(master: &Master, index: usize) -> ErcPinDirection {
-    match master {
-        Master::Primitive(DeviceKind::VoltageSource)
-        | Master::Primitive(DeviceKind::CurrentSource) => ErcPinDirection::Output,
-        Master::Primitive(DeviceKind::Mosfet) => match index {
-            1 => ErcPinDirection::Input,
-            0 | 2 => ErcPinDirection::Bidirectional,
-            _ => ErcPinDirection::Passive,
-        },
-        _ => ErcPinDirection::Passive,
-    }
-}
-
-/// Maps a stored schematic port direction (the symbol
-/// [`PinDirection`]) to the connectivity ERC direction: input,
-/// output, bidirectional, passive, and power carry over one-to-one.
-fn erc_port_direction(direction: PinDirection) -> ErcPinDirection {
-    match direction {
-        PinDirection::Input => ErcPinDirection::Input,
-        PinDirection::Output => ErcPinDirection::Output,
-        PinDirection::Bidirectional => ErcPinDirection::Bidirectional,
-        PinDirection::Passive => ErcPinDirection::Passive,
-        PinDirection::Power => ErcPinDirection::Power,
-    }
-}
-
-/// ERC input built from a schematic: one net per terminal name, a pin
-/// registry with device directions, and the schematic ports.
-fn erc_netlist(schematic: &Schematic) -> ErcNetlist {
-    let mut nets: BTreeMap<String, Vec<Terminal>> = BTreeMap::new();
-    let mut pins = PinMap::new();
-    for instance in schematic.instances().values() {
-        for (index, net) in instance.terminals().iter().enumerate() {
-            let pin = terminal_pin_name(instance.master(), index);
-            nets.entry(net.clone()).or_default().push(Terminal {
-                instance: instance.name().to_string(),
-                pin: pin.clone(),
-            });
-            if let Ok(device_pin) = DevicePin::new(
-                instance.name(),
-                pin,
-                erc_pin_direction(instance.master(), index),
-            ) {
-                pins.insert(device_pin);
-            }
-        }
-    }
-    let nets = nets
-        .into_iter()
-        .filter_map(|(name, terminals)| ErcNet::new(name, terminals).ok())
-        .collect();
-    let mut netlist = ErcNetlist::new(nets, pins);
-    for port in schematic.ports() {
-        if let Ok(port) = Port::new(
-            port.clone(),
-            port.clone(),
-            erc_port_direction(schematic.port_direction(port)),
-        ) {
-            netlist = netlist.with_port(port);
-        }
-    }
-    netlist
-}
-
 /// Parses an export threshold field: blank is the per-signal midpoint
 /// default (`None`); anything else must be a finite number.
 fn parse_export_threshold(text: &str) -> Result<Option<f64>, String> {
@@ -40682,6 +40661,7 @@ fn drc_signoff_run_id(layout: &str, deck: &str, layout_bytes: &[u8]) -> String {
     let mut input = Vec::with_capacity(deck.len() + layout_bytes.len());
     input.extend_from_slice(deck.as_bytes());
     input.extend_from_slice(layout_bytes);
+    input.extend_from_slice(icstudio_drc::ENGINE_REVISION.as_bytes());
     let digest = icstudio_platform::evidence::fnv1a64(&input);
     format!("{layout}-drc-{}", &digest[..8])
 }
@@ -41189,14 +41169,16 @@ impl Render for Workbench {
             });
         root = root.child(status_bar(StatusBarModel {
             status,
-            project: project_label,
-            revision,
             selection,
             solver,
             solver_failed,
             zoom,
             mode,
-            hint: mode.hint(),
+            hint: if self.schematic.is_none() && self.layout.is_none() {
+                "open a design to start editing"
+            } else {
+                mode.hint()
+            },
             measure,
         }));
 
@@ -41449,14 +41431,6 @@ fn title_bar(
         .gap(gpui_kit::px(space.xs))
         .min_w(gpui_kit::px(space.zero))
         .overflow_hidden();
-    if breadcrumb.is_empty() {
-        trail = trail.child(
-            Label::new("no selection")
-                .id("breadcrumb-empty")
-                .text_size(gpui_kit::px(type_.label))
-                .text_color(ink(palette.faint)),
-        );
-    }
     for (index, segment) in breadcrumb.iter().enumerate() {
         if index > 0 {
             trail = trail.child(
@@ -42390,8 +42364,6 @@ fn palette_hint_row() -> impl IntoElement {
 /// Everything the bottom status bar shows.
 struct StatusBarModel {
     status: SharedString,
-    project: SharedString,
-    revision: SharedString,
     selection: SharedString,
     solver: SharedString,
     solver_failed: bool,
@@ -42401,14 +42373,12 @@ struct StatusBarModel {
     measure: Option<SharedString>,
 }
 
-/// Bottom status bar: document status, mode, project, revision, selection,
+/// Bottom status bar: document status (project and revision), mode, selection,
 /// solver, and the canvas zoom percentage.
 fn status_bar(model: StatusBarModel) -> impl IntoElement {
     let palette = ds::active_palette();
     let StatusBarModel {
         status,
-        project,
-        revision,
         selection,
         solver,
         solver_failed,
@@ -42480,10 +42450,6 @@ fn status_bar(model: StatusBarModel) -> impl IntoElement {
                 .items_center()
                 .flex_shrink_0()
                 .gap(gpui_kit::px(space.md))
-                .child(status_item("status-project", project))
-                .child(status_divider())
-                .child(status_item("status-revision", revision))
-                .child(status_divider())
                 .child(status_item("status-selection", selection))
                 .child(status_divider())
                 .child(
@@ -43087,7 +43053,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                                 )),
                         )
                         .child(
-                            Label::new("typed path \u{00b7} no native dialog")
+                            Label::new("type a project folder path")
                                 .id("open-project-hint")
                                 .text_size(gpui_kit::px(type_.caption))
                                 .text_color(ink(palette.faint)),
@@ -43311,7 +43277,7 @@ fn stored_designs_section(
         .child(section_header("Stored designs"));
     if stored.is_empty() {
         section = section.child(
-            Label::new("no stored schematics, layouts, symbols, results, or signoff runs")
+            Label::new("no design files yet; add one with Create Design or Import")
                 .id("hierarchy-stored-empty")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.faint)),
@@ -52297,7 +52263,7 @@ fn vcd_import_controls(
                     )),
             )
             .child(
-                Label::new("typed path \u{00b7} no native dialog")
+                Label::new("type a file path")
                     .id(source.hint_id())
                     .text_size(gpui_kit::px(type_.caption))
                     .text_color(ink(palette.faint)),
@@ -54359,17 +54325,11 @@ fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> 
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
+                .justify_end()
                 .flex_shrink_0()
                 .h(gpui_kit::px(space.xxl + space.half))
                 .px(gpui_kit::px(space.sm))
                 .bg(ink(palette.panel))
-                .child(
-                    Label::new(dock.label().to_uppercase())
-                        .text_size(gpui_kit::px(type_.caption))
-                        .font_weight(type_.weight_semibold.into())
-                        .text_color(ink(palette.faint)),
-                )
                 .child(group),
         );
     }
@@ -54820,6 +54780,7 @@ fn workspace_controls(workbench: &Workbench, cx: &mut Context<Workbench>) -> imp
                 Button::new("workspace-save")
                     .label("Save")
                     .compact()
+                    .tooltip("Save the current panel arrangement under this name")
                     .on_click(cx.listener(
                         |this: &mut Workbench,
                          _: &ClickEvent,
@@ -54834,6 +54795,7 @@ fn workspace_controls(workbench: &Workbench, cx: &mut Context<Workbench>) -> imp
                 Button::new("workspace-load")
                     .label("Load")
                     .compact()
+                    .tooltip("Restore the panel arrangement saved under this name")
                     .on_click(cx.listener(
                         |this: &mut Workbench,
                          _: &ClickEvent,
@@ -54848,6 +54810,7 @@ fn workspace_controls(workbench: &Workbench, cx: &mut Context<Workbench>) -> imp
                 Button::new("workspace-delete")
                     .label("Delete")
                     .compact()
+                    .tooltip("Delete the saved panel arrangement with this name")
                     .on_click(cx.listener(
                         |this: &mut Workbench,
                          _: &ClickEvent,
@@ -55021,7 +54984,7 @@ fn layout_tree(
             .flex_row()
             .items_center()
             .gap(gpui_kit::px(space.xs))
-            .h(gpui_kit::px(metrics.row_height_compact))
+            .min_h(gpui_kit::px(metrics.row_height_compact))
             .pl(gpui_kit::px(space.xs + row.depth() as f32 * space.lg))
             .pr(gpui_kit::px(space.xs))
             .rounded(gpui_kit::px(radii.sm))
@@ -57404,6 +57367,29 @@ fn layout_canvas(
         ));
     }
 
+    // Pin and net names, over the geometry. They are not click targets.
+    for (index, label) in canvas.scene.labels().iter().enumerate() {
+        if canvas
+            .hidden_layers
+            .contains(&(label.layer, label.texttype))
+        {
+            continue;
+        }
+        area = area.child(
+            div()
+                .id(format!("layout-label-{index}"))
+                .test_support()
+                .role(Role::Label)
+                .aria_label(label.text.clone())
+                .absolute()
+                .left(gpui_kit::px(label.position.x))
+                .top(gpui_kit::px(label.position.y))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.text))
+                .child(label.text.clone()),
+        );
+    }
+
     // Draw previews paint over the committed shapes but under markers:
     // the snapped rectangle rubber band, and the live path/polygon
     // polyline (one segment per pair of collected vertices, a dot per
@@ -57575,8 +57561,8 @@ fn pcell_preview_rect(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> Opt
 /// (the inverse of the draw tools' pointer conversion).
 fn layout_screen_point(viewport: Viewport, dbu: (i64, i64)) -> (f32, f32) {
     (
-        dbu.0 as f32 * viewport.scale + viewport.offset_x,
-        dbu.1 as f32 * viewport.scale + viewport.offset_y,
+        (dbu.0 as f64 * f64::from(viewport.scale) + viewport.offset_x) as f32,
+        (viewport.offset_y - dbu.1 as f64 * f64::from(viewport.scale)) as f32,
     )
 }
 
@@ -59388,10 +59374,12 @@ fn waveform_plot(
                 let color = waveform_family_color(
                     run_color_index.get(run_id.as_str()).copied().unwrap_or(0),
                 );
-                let screen_points: Vec<WaveformPoint> = points
-                    .iter()
-                    .map(|point| screen(point.0, point.1))
-                    .collect();
+                let screen_points = crate::waveform_view::decimate(
+                    points
+                        .iter()
+                        .map(|point| screen(point.0, point.1))
+                        .collect(),
+                );
                 if let [point] = screen_points.as_slice() {
                     plot = plot.child(
                         div()
@@ -61050,8 +61038,8 @@ fn session_log_section(
     // replayable and carry no button.
     section = section.child(info_row(
         "inspector-console-log-scope-external",
-        "CLI/MCP: experiments/history.jsonl; external MCP not \
-             visible to GUI. Replay: stored-files only; ephemeral/route never",
+        "Command-line and MCP runs are not listed here. Only actions \
+             on saved files can be replayed.",
     ));
     section = section.child(
         Button::new("inspector-console-log-refresh-button")
@@ -61178,6 +61166,7 @@ fn session_log_section(
 #[inline(never)]
 fn adaptive_and_structural_row(
     controls: SimulationControls,
+    persist: bool,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut row = div()
@@ -61192,6 +61181,15 @@ fn adaptive_and_structural_row(
             true,
             cx,
             |workbench| workbench.toggle_simulation_adaptive(),
+        ))
+        .child(simulation_chip(
+            "inspector-simulate-persist-toggle",
+            "Persist",
+            persist,
+            false,
+            true,
+            cx,
+            |workbench| workbench.toggle_simulation_persist(),
         ));
     for package in SimulationStructuralPackageChoice::ALL {
         row = row.child(simulation_chip(
@@ -62294,6 +62292,7 @@ fn ade_tab_bar(active: AdeTab, cx: &mut Context<Workbench>) -> impl IntoElement 
 #[inline(never)]
 fn ade_setup_tab(
     controls: SimulationControls,
+    persist: bool,
     form: Option<&SchematicForm>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
@@ -62329,7 +62328,7 @@ fn ade_setup_tab(
     }
     tab = tab
         .child(solver_row)
-        .child(adaptive_and_structural_row(controls, cx));
+        .child(adaptive_and_structural_row(controls, persist, cx));
     if controls.analysis.is_tran() {
         tab = tab.child(info_row(
             "inspector-simulate-tran-defaults",
@@ -63301,7 +63300,9 @@ fn simulation_section(
             .and_then(|session| session.form.as_ref());
         simulation = simulation.child(ade_tab_bar(ade_tab, cx));
         simulation = match ade_tab {
-            AdeTab::Setup => simulation.child(ade_setup_tab(controls, form, cx)),
+            AdeTab::Setup => {
+                simulation.child(ade_setup_tab(controls, canvas.simulation_persist, form, cx))
+            }
             AdeTab::Corners => simulation.child(ade_corners_tab(canvas, cx)),
             AdeTab::McYield => simulation.child(ade_mc_yield_tab(canvas, cx)),
             AdeTab::Optimize => simulation.child(ade_optimize_tab(canvas, cx)),
@@ -63912,10 +63913,6 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 .child(info_row(
                     "inspector-revision",
                     format!("revision: {}", snapshot.revision.to_unsigned_string()),
-                ))
-                .child(info_row(
-                    "inspector-schema",
-                    format!("schemaVersion: {}", snapshot.schema_version),
                 ));
             match selection {
                 Some(selected) => {
@@ -66674,6 +66671,10 @@ fn metric(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use icstudio_connectivity::PinDirection as ErcPinDirection;
+    use icstudio_schematic::erc::{
+        erc_netlist, erc_pin_direction, erc_port_direction, terminal_pin_name,
+    };
     use std::collections::BTreeMap;
 
     use super::*;
@@ -66781,10 +66782,6 @@ mod tests {
             assert_eq!(
                 window.find("inspector-revision").value(),
                 Some("revision: 3")
-            );
-            assert_eq!(
-                window.find("inspector-schema").value(),
-                Some("schemaVersion: 1")
             );
         })
         .unwrap();
@@ -71750,6 +71747,97 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Every file of one persisted run, keyed by file name.
+    fn run_files(root: &Path, run_id: &str) -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(icstudio_spice::results_root(root).join(run_id))
+            .expect("persisted run directory")
+            .map(|entry| {
+                let entry = entry.expect("run entry");
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(entry.path()).expect("run file"))
+            })
+            .collect()
+    }
+
+    /// Simulates `divider` in the GUI with Persist on, then asserts the CLI
+    /// run of the same request writes the same run id and the same bytes.
+    fn assert_gui_persists_the_cli_manifest(
+        cx: &mut TestAppContext,
+        schematic: Schematic,
+        params: &str,
+        cli_params: &[&str],
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "persist-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &schematic).expect("save schematic");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        let mut run_id = String::new();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            if !params.is_empty() {
+                type_into(window, cx, "inspector-simulate-params-input", params);
+            }
+            window.click("inspector-simulate-persist-toggle", cx);
+            window.click("simulate-schematic", cx);
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("run label")
+                .to_string();
+            run_id = run.trim_start_matches("run: ").to_string();
+        })
+        .unwrap();
+
+        let gui = run_files(root.path(), &run_id);
+        std::fs::remove_dir_all(icstudio_spice::results_root(root.path()).join(&run_id))
+            .expect("remove the GUI run");
+
+        let mut arguments: Vec<String> = [
+            "simulate",
+            "--path",
+            &root.path().to_string_lossy(),
+            "--schematic",
+            "divider",
+            "--analysis",
+            "op",
+            "--persist",
+        ]
+        .iter()
+        .map(|argument| argument.to_string())
+        .collect();
+        arguments.extend(cli_params.iter().map(|argument| argument.to_string()));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = icstudio_cli::run(&arguments, &mut out, &mut err);
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&err));
+        let out = String::from_utf8(out).expect("CLI output");
+        assert!(out.contains(&format!("\"runId\":\"{run_id}\"")), "{out}");
+        assert_eq!(gui, run_files(root.path(), &run_id));
+    }
+
+    #[gpui_kit::test]
+    fn persisted_simulate_writes_the_same_manifest_as_the_cli(cx: &mut TestAppContext) {
+        assert_gui_persists_the_cli_manifest(cx, divider_fixture(), "", &[]);
+    }
+
+    #[gpui_kit::test]
+    fn persisted_override_simulate_writes_the_same_manifest_as_the_cli(cx: &mut TestAppContext) {
+        assert_gui_persists_the_cli_manifest(
+            cx,
+            parameterized_divider_fixture(),
+            "r2val=3k",
+            &["--param", "r2val=3k"],
+        );
     }
 
     #[gpui_kit::test]
@@ -111432,11 +111520,8 @@ mod tests {
                 .value()
                 .expect("scope copy")
                 .to_string();
-            assert!(external.contains("experiments/history.jsonl"), "{external}");
-            assert!(external.contains("not visible to GUI"), "{external}");
-            assert!(external.contains("stored-files"), "{external}");
-            assert!(external.contains("ephemeral"), "{external}");
-            assert!(external.contains("route"), "{external}");
+            assert!(external.contains("MCP runs are not listed"), "{external}");
+            assert!(external.contains("saved files"), "{external}");
             // No readout until Refresh is clicked (the History shape).
             assert!(window.try_find("inspector-console-log-readout").is_none());
 
@@ -115386,11 +115471,13 @@ mod tests {
     /// cell holds a rectangle: four flattened shapes in draw order.
     fn fixture_layout() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![rectangle(10, 2, 0, 0, 60, 40)],
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, 100, 100, 300, 200),
@@ -115439,6 +115526,42 @@ mod tests {
         let (layout, revision) = LayoutStore::open(root, "chip").expect("reopen layout");
         assert_eq!(revision, expected_revision, "durable revision after reopen");
         layout
+    }
+
+    #[gpui_kit::test]
+    fn labels_are_drawn_and_hidden_with_their_layer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let mut layout = fixture_layout();
+        layout
+            .cells
+            .get_mut("TOP")
+            .expect("top cell")
+            .labels
+            .push(icstudio_project::LayoutLabel {
+                layer: 67,
+                texttype: 5,
+                position: (150, 150),
+                text: "VPWR".to_string(),
+            });
+        LayoutStore::save_at(root.path(), 0, &layout).expect("save fixture");
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let label = window.find("layout-label-0");
+            assert!(label.visible());
+            assert_eq!(label.label(), Some("VPWR"));
+            content.update(cx, |this, cx| {
+                let canvas = this.layout.as_mut().expect("layout");
+                canvas.hidden_layers.insert((67, 5));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("layout-label-0").is_none());
+        })
+        .expect("window");
     }
 
     #[gpui_kit::test]
@@ -125507,6 +125630,7 @@ END LIBRARY
     /// middle of the canvas empty for drawing gestures.
     fn draw_fixture_layout() -> Layout {
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, 0, 0, 100, 100),
@@ -125541,8 +125665,8 @@ END LIBRARY
             (f32::from(size.width), f32::from(size.height)),
         );
         (
-            dbu.0 as f32 * viewport.scale + viewport.offset_x,
-            dbu.1 as f32 * viewport.scale + viewport.offset_y,
+            (dbu.0 as f64 * f64::from(viewport.scale) + viewport.offset_x) as f32,
+            (viewport.offset_y - dbu.1 as f64 * f64::from(viewport.scale)) as f32,
         )
     }
 
@@ -127688,11 +127812,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// Layout whose LEAF instance is named after the net `out`.
     fn cross_probe_layout() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![rectangle(10, 0, 0, 0, 40, 40)],
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 100, 100, 140, 140)],
             instances: vec![LayoutInstance {
@@ -127947,6 +128073,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// after the net `out`, so probing `out` has three flight-line anchors.
     fn flight_layout() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(10, 0, 0, 0, 40, 40),
@@ -127956,6 +128083,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 0, 200, 40, 240)],
             instances: vec![LayoutInstance {
@@ -128024,6 +128152,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// a via hop to the second layer — can reach it.
     fn route_layout(enclosed: bool) -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(10, 0, 0, 0, 100, 100),
@@ -128047,6 +128176,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             ]);
         }
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: top_shapes,
             instances: vec![LayoutInstance {
@@ -128273,6 +128403,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: vec![
                     rectangle(68, 0, 0, 0, 10, 10),
@@ -128331,6 +128462,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         empty_cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: Vec::new(),
                 instances: Vec::new(),
@@ -128669,6 +128801,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// shapes in TOP, so a via hop crosses the box freely.
     fn route_layout_walled_active_layer() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(10, 0, 0, 0, 100, 100),
@@ -128677,6 +128810,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, 380, 120, 520, 140),
@@ -128808,6 +128942,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// [`route_layout`]'s, shifted with the pads.
     fn route_layout_off_default_grid() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(10, 0, 25, 0, 125, 100),
@@ -128816,6 +128951,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 225, -100, 325, 200)],
             instances: vec![LayoutInstance {
@@ -128840,6 +128976,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// derived stack has exactly one layer.
     fn route_layout_single_layer() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(1, 0, 0, 0, 100, 100),
@@ -128848,6 +128985,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 200, -100, 300, 200)],
             instances: vec![LayoutInstance {
@@ -129492,6 +129630,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// exact multiples of the 50-DBU routing grid.
     fn route_all_layout() -> Layout {
         let leaf_a = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF_A".to_string(),
             shapes: vec![
                 rectangle(1, 0, -250, -50, -150, 50),
@@ -129500,6 +129639,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let leaf_b = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF_B".to_string(),
             shapes: vec![
                 rectangle(1, 0, 200, -450, 300, -350),
@@ -129508,11 +129648,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             instances: Vec::new(),
         };
         let leaf_solo = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF_SOLO".to_string(),
             shapes: vec![rectangle(1, 0, 950, -450, 1050, -350)],
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, -300, -550, -250, 550),
@@ -130147,6 +130289,7 @@ END LIBRARY
     /// baseline alternation would swap the two runs' layers.
     fn route_layout_lef_diagonal() -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(3, 2, 0, 0, 100, 100),
@@ -130155,6 +130298,7 @@ END LIBRARY
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 1000, 1000, 1100, 1100)],
             instances: vec![LayoutInstance {
@@ -130184,6 +130328,7 @@ END LIBRARY
     /// above the typed 20-DBU via spacing.
     fn route_layout_walled_on(active: (u16, u16), pad: (u16, u16)) -> Layout {
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 rectangle(pad.0, pad.1, 0, 0, 100, 100),
@@ -130192,6 +130337,7 @@ END LIBRARY
             instances: Vec::new(),
         };
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(active.0, active.1, 320, 180, 580, 200),
@@ -138370,7 +138516,7 @@ END LIBRARY
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.find("breadcrumb-empty").visible());
+            assert!(window.try_find("breadcrumb-0").is_none());
 
             window.click("hierarchy-view-analog/inverter/schematic", cx);
             assert_eq!(window.find("breadcrumb-0").value(), Some("analog"));
@@ -138519,6 +138665,7 @@ END LIBRARY
                 (
                     name.clone(),
                     LayoutCell {
+                        labels: Vec::new(),
                         name,
                         shapes: vec![rectangle(1, 0, 0, 0, 10, 10)],
                         instances,
@@ -138567,11 +138714,13 @@ END LIBRARY
     fn layout_descend_nests_and_ascends_one_level_at_a_time(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![rectangle(10, 2, 0, 0, 60, 40)],
             instances: Vec::new(),
         };
         let mid = LayoutCell {
+            labels: Vec::new(),
             name: "MID".to_string(),
             shapes: vec![rectangle(2, 0, 0, 0, 20, 20)],
             instances: vec![LayoutInstance {
@@ -138582,6 +138731,7 @@ END LIBRARY
             }],
         };
         let top_cell = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![rectangle(1, 0, 0, 0, 10, 10)],
             instances: vec![LayoutInstance {
@@ -138716,8 +138866,8 @@ END LIBRARY
             );
             let origin = canvas_bounds.origin;
             let at = point(
-                origin.x + px(15.0 * viewport.scale + viewport.offset_x),
-                origin.y + px(42.0 * viewport.scale + viewport.offset_y),
+                origin.x + px(15.0 * viewport.scale + viewport.offset_x as f32),
+                origin.y + px(viewport.offset_y as f32 - 42.0 * viewport.scale),
             );
             mouse_down_at(window, cx, at, 1);
             assert!(window.try_find("inspector-error").is_none());
@@ -139014,6 +139164,7 @@ END LIBRARY
     /// Two exactly overlapping rectangles on different layers.
     fn overlapping_layout() -> Layout {
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, 0, 0, 100, 100),
@@ -139474,6 +139625,7 @@ END LIBRARY
     /// counterpart, for the attached-LEF LSW label tests.
     fn lef_lsw_layout() -> Layout {
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![
                 rectangle(1, 0, 0, 0, 10, 10),
@@ -141230,8 +141382,8 @@ END LIBRARY
         let current = Master::Primitive(DeviceKind::CurrentSource);
         assert_eq!(terminal_pin_name(&current, 0), "p");
         assert_eq!(terminal_pin_name(&current, 1), "n");
-        assert_eq!(erc_pin_direction(&current, 0), ErcPinDirection::Output);
-        assert_eq!(erc_pin_direction(&current, 1), ErcPinDirection::Output);
+        assert_eq!(erc_pin_direction(&current, 0), ErcPinDirection::Power);
+        assert_eq!(erc_pin_direction(&current, 1), ErcPinDirection::Power);
         let subcircuit = Master::Subcircuit("inv".to_string());
         assert_eq!(terminal_pin_name(&subcircuit, 3), "t3");
         assert_eq!(erc_pin_direction(&subcircuit, 0), ErcPinDirection::Passive);
@@ -141578,6 +141730,7 @@ END LIBRARY
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes,
                 instances: Vec::new(),
@@ -141667,6 +141820,41 @@ END LIBRARY
         })
         .unwrap();
         // Persist defaults off: nothing is written under .icstudio/drc.
+        assert!(!root.path().join(".icstudio/drc").exists());
+    }
+
+    #[gpui_kit::test]
+    fn signoff_drc_run_lists_its_violations_as_markers(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, deck) = signoff_drc_project();
+        let clean = signoff_write_file(&root, "clean.deck", &SIGNOFF_DRC_DECK.replace("10", "5"));
+        let workbench = Workbench::open_layout(root.path(), "drcchip").expect("open layout");
+        let (window, content) = signoff_window(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            type_into(window, cx, "inspector-signoff-rules-input", &deck);
+            window.click("inspector-signoff-run-button", cx);
+            // Running twice must not double the list.
+            window.click("inspector-signoff-run-button", cx);
+        })
+        .unwrap();
+        content.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.markers.len(), 1);
+            assert_eq!(workbench.marker_layout.as_deref(), Some("drcchip"));
+        });
+
+        // A clean run clears what the earlier one listed.
+        cx.update_window(window, |_, window, cx| {
+            window.click("inspector-signoff-rules-input", cx);
+            // Ctrl+A, or Cmd+A on macOS.
+            window.press("secondary-a", cx);
+            window.input(&clean, cx);
+            window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+        content.read_with(cx, |workbench, _| assert!(workbench.markers.is_empty()));
         assert!(!root.path().join(".icstudio/drc").exists());
     }
 
@@ -142296,6 +142484,7 @@ END LIBRARY
         let deck_text = std::fs::read_to_string(&deck).expect("deck text");
         let mut input = deck_text.as_bytes().to_vec();
         input.extend_from_slice(&layout_bytes);
+        input.extend_from_slice(icstudio_drc::ENGINE_REVISION.as_bytes());
         let digest = icstudio_platform::evidence::fnv1a64(&input);
         assert_eq!(run_id, format!("drcchip-drc-{}", &digest[..8]));
 

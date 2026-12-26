@@ -714,6 +714,7 @@ fn layout_with_shapes(
     shapes: Vec<LayoutShape>,
 ) -> Result<Layout, PcellError> {
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: name.to_string(),
         shapes,
         instances: Vec::new(),

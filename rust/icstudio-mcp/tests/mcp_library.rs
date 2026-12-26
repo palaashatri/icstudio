@@ -1070,7 +1070,7 @@ fn tools_list_advertises_the_twelve_new_tools_with_honest_annotations() {
         .filter_map(JsonValue::as_str)
         .collect();
     mutating.sort();
-    assert_eq!(mutating.len(), 47);
+    assert_eq!(mutating.len(), 50);
 
     let find = |name: &str| {
         tools

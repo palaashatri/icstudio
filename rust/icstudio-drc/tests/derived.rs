@@ -20,6 +20,7 @@ fn check(shapes: &[(u16, [i64; 4])], body: &str) -> DrcReport {
         name: "TOP".to_string(),
         shapes,
         instances: Vec::new(),
+        labels: Vec::new(),
     };
     let layout = Layout {
         name: "L".to_string(),
@@ -160,6 +161,7 @@ fn zero_area_geometry_is_refused_rather_than_dropped() {
         name: "TOP".to_string(),
         shapes: vec![line],
         instances: Vec::new(),
+        labels: Vec::new(),
     };
     let layout = Layout {
         name: "L".to_string(),
@@ -195,6 +197,7 @@ fn abutting_polygons_and_paths_are_not_a_notch_either() {
                 })
                 .collect(),
             instances: Vec::new(),
+            labels: Vec::new(),
         };
         let layout = Layout {
             name: "L".to_string(),
@@ -205,4 +208,14 @@ fn abutting_polygons_and_paths_are_not_a_notch_either() {
         let report = run(&layout, &RuleDeck::compile(deck).unwrap()).unwrap();
         assert!(report.violations.is_empty(), "{:?}", report.violations);
     }
+}
+
+#[test]
+fn erosion_at_the_edge_of_the_coordinate_range_stays_representable() {
+    const M: i64 = i64::MAX;
+    let report = check(
+        &[(1, [M - 100, 0, M - 10, 100])],
+        "derive X size A -6\nrule R empty X\n",
+    );
+    assert_eq!(markers(&report), [[M - 94, 6, M - 16, 94]]);
 }

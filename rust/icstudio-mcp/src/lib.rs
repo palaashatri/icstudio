@@ -8,6 +8,7 @@
 //! [`TransactionalProjectService`], the same path the CLI uses. Rust port of
 //! `dev.icstudio.mcp.McpServer`.
 
+mod background;
 mod collaboration;
 mod drc;
 mod em;
@@ -77,16 +78,16 @@ const TOOLS: &str = "{\"tools\":[\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
 {\"name\":\"drc.run\",\"title\":\"Run design-rule checks\",\
 \"description\":\"Compile a text rule deck (or, with rulesFromAttached:true, a generated partial base deck from the layout effective stored technology: per-layout sidecar first, else the per-cell registry assignment for a cell the layout is linked from, else the per-library registry assignment for a library the layout is linked from, else the workspace-attached stored technology) and check a stored layout, returning a bounded violation summary; persist stores the full report under the active project.\",\
-\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_DRC tab-separated deck text (exactly one of rules or rulesFromAttached:true)\"},\"rulesFromAttached\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Generate a partial base DRC deck from the layout's effective stored technology (per-layout sidecar, else per-cell registry assignment, else per-library registry assignment, else workspace-attached stored technology; exactly one of rules or rulesFromAttached:true; false counts as absent)\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report under <activeProject>/.icstudio/drc and return persistedRun\"}},\"required\":[\"layout\"],\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_DRC tab-separated deck text (exactly one of rules or rulesFromAttached:true)\"},\"rulesFromAttached\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Generate a partial base DRC deck from the layout's effective stored technology (per-layout sidecar, else per-cell registry assignment, else per-library registry assignment, else workspace-attached stored technology; exactly one of rules or rulesFromAttached:true; false counts as absent)\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report under <activeProject>/.icstudio/drc and return persistedRun\"},\"background\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Run as a job: return jobId at once, poll job.status, stop with job.cancel. The report is always persisted and the finished job detail names the run\"}},\"required\":[\"layout\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
 {\"name\":\"lvs.run\",\"title\":\"Run layout versus schematic\",\
 \"description\":\"Extract devices and nets from a stored layout with a text extraction deck, compare them with a stored schematic's flattened netlist, and return a bounded match summary; persist stores the full report under the active project.\",\
-\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_LVS tab-separated deck text\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report under <activeProject>/.icstudio/lvs and return persistedRun\"}},\"required\":[\"layout\",\"schematic\",\"rules\"],\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_LVS tab-separated deck text\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report under <activeProject>/.icstudio/lvs and return persistedRun\"},\"background\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Run as a job: return jobId at once, poll job.status, stop with job.cancel. The report is always persisted and the finished job detail names the run\"}},\"required\":[\"layout\",\"schematic\",\"rules\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
 {\"name\":\"pex.run\",\"title\":\"Extract layout parasitics\",\
 \"description\":\"Extract resistance, ground capacitance, and coupling from a stored layout with a text PEX deck, optionally back-annotating a stored schematic netlist, and return a bounded summary; persist stores the full report and annotated SPICE text under the active project.\",\
-\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_PEX tab-separated deck text\"},\"schematic\":{\"type\":\"string\",\"description\":\"Optional stored schematic to back-annotate\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report and annotated netlist under <activeProject>/.icstudio/pex and return persistedRun\"}},\"required\":[\"layout\",\"rules\"],\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_PEX tab-separated deck text\"},\"schematic\":{\"type\":\"string\",\"description\":\"Optional stored schematic to back-annotate\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report and annotated netlist under <activeProject>/.icstudio/pex and return persistedRun\"},\"background\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Run as a job: return jobId at once, poll job.status, stop with job.cancel. The report is always persisted and the finished job detail names the run\"}},\"required\":[\"layout\",\"rules\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
 {\"name\":\"layout.create\",\"title\":\"Create stored layout\",\
 \"description\":\"Create a new empty stored layout with one top cell and persist it at revision 1; top defaults to the layout name and dbu defaults to 1e-9.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"New layout name\"},\"top\":{\"type\":\"string\",\"description\":\"Top cell name (default: the layout name)\"},\"dbu\":{\"type\":\"number\",\"default\":1e-9,\"description\":\"Database unit in meters\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
@@ -408,6 +409,7 @@ entry and stop when ok is false; never retry a failed step with a guessed revisi
 pub struct McpServer {
     root: PathBuf,
     active_project: Option<PathBuf>,
+    jobs: background::Jobs,
 }
 
 impl McpServer {
@@ -415,6 +417,7 @@ impl McpServer {
         McpServer {
             root,
             active_project,
+            jobs: background::Jobs::default(),
         }
     }
 
@@ -432,6 +435,17 @@ impl McpServer {
 
     /// Serves requests until the input ends. Notifications produce no response.
     pub fn serve(&self, input: &mut dyn BufRead, output: &mut dyn Write) -> std::io::Result<()> {
+        let served = self.serve_requests(input, output);
+        // On every exit, so no job is cut off part way through its report.
+        self.jobs.join();
+        served
+    }
+
+    fn serve_requests(
+        &self,
+        input: &mut dyn BufRead,
+        output: &mut dyn Write,
+    ) -> std::io::Result<()> {
         let mut line = String::new();
         loop {
             line.clear();
@@ -837,9 +851,9 @@ impl McpServer {
                     "experiment.run" => self.experiment_run_tool(id, &arguments),
                     "experiment.history" => self.experiment_history_tool(id, &arguments),
                     "experiment.check" => self.experiment_check_tool(id, &arguments),
-                    "drc.run" => self.drc_run_tool(id, &arguments),
-                    "lvs.run" => self.lvs_run_tool(id, &arguments),
-                    "pex.run" => self.pex_run_tool(id, &arguments),
+                    "drc.run" => self.run_or_launch(id, "drc", &arguments),
+                    "lvs.run" => self.run_or_launch(id, "lvs", &arguments),
+                    "pex.run" => self.run_or_launch(id, "pex", &arguments),
                     "layout.create" => self.layout_create_tool(id, &arguments),
                     "layout.inspect" => self.layout_inspect_tool(id, &arguments),
                     "layout.patch" => self.layout_patch_tool(id, &arguments),

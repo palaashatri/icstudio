@@ -130,7 +130,7 @@ impl McpServer {
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
-        match JobRegistry::cancel(active, &job) {
+        match self.jobs.cancel(active, &job) {
             Ok(status) => tool_result(
                 id,
                 &format!(

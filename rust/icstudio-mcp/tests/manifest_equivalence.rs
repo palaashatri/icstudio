@@ -635,6 +635,7 @@ fn post_layout_tran_from_pex_netlist_is_slower_and_cli_mcp_agree() {
     cells.insert(
         "TOP".to_string(),
         LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![shape(1, 0, 0, 1000, 1), shape(5, 0, 0, 1, 1)],
             instances: Vec::new(),

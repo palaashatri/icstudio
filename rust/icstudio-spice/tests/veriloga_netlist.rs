@@ -384,3 +384,19 @@ fn oracle_report_echoes_the_circuit_temperature_when_an_engine_runs() {
         println!("skipping oracle temperature echo: no engine binary available");
     }
 }
+
+#[test]
+fn a_registered_module_wins_over_a_subcircuit_of_the_same_name() {
+    let netlist = SpiceParser::parse(&format!(
+        "{VA_DIVIDER}.subckt va_resistor p n\nR1 p n 3k\n.ends\n"
+    ))
+    .unwrap();
+    let circuit = from_netlist_with_verilog_a(
+        &netlist,
+        &DeviceModelPackage::open_demo_level1(),
+        &registry("va_resistor", RESISTOR_1K),
+    )
+    .unwrap();
+    let point = circuit.operating_point().unwrap();
+    close(point.voltage("out").unwrap(), 5.0, 1e-8, "module, not 3k");
+}

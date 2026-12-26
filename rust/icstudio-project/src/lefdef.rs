@@ -5402,6 +5402,7 @@ impl DefDesign {
             cells.insert(
                 mac.name.clone(),
                 LayoutCell {
+                    labels: Vec::new(),
                     name: mac.name.clone(),
                     shapes,
                     instances: Vec::new(),
@@ -5499,6 +5500,7 @@ impl DefDesign {
         cells.insert(
             self.design.clone(),
             LayoutCell {
+                labels: Vec::new(),
                 name: self.design.clone(),
                 shapes: top_shapes,
                 instances: top_instances,
@@ -6508,6 +6510,7 @@ END metal2
         cells.insert(
             "LEAF".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "LEAF".to_string(),
                 shapes: vec![
                     LayoutShape {
@@ -6535,6 +6538,7 @@ END metal2
         cells.insert(
             "MID".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "MID".to_string(),
                 shapes: vec![LayoutShape {
                     layer: 1,
@@ -6552,6 +6556,7 @@ END metal2
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: vec![
                     LayoutShape {
@@ -6644,6 +6649,7 @@ END metal2
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: Vec::new(),
                 instances: Vec::new(),

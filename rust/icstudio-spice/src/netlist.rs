@@ -417,6 +417,11 @@ fn build_circuit(
     netlist
         .validate()
         .map_err(|error| SimError(error.to_string()))?;
+    // A registered Verilog-A module wins over a subcircuit of the same name.
+    let modules = verilog_a_registry.keys().map(String::as_str).collect();
+    let netlist = netlist
+        .flatten_except(netlist.top(), &modules)
+        .map_err(|error| SimError(error.to_string()))?;
     let top = netlist
         .circuits()
         .get(netlist.top())

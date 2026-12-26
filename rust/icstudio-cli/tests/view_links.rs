@@ -47,6 +47,7 @@ fn run_ok(root: &Path, arguments: &[&str]) -> String {
 /// create command, so the test stores it through `LayoutStore` directly).
 fn sample_layout(name: &str) -> Layout {
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: vec![LayoutShape {
             layer: 1,

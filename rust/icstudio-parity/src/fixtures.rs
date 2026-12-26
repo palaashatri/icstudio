@@ -62,6 +62,7 @@ pub(crate) fn single_cell_layout(
     shapes: Vec<LayoutShape>,
 ) -> Layout {
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes,
         instances: Vec::new(),

@@ -426,7 +426,7 @@ fn encode_path(path: &[String]) -> String {
 
 /// Returns `true` for the reserved SPICE ground net (`"0"` or case-insensitive
 /// `"gnd!"`).
-fn is_global_ground(net: &str) -> bool {
+pub(crate) fn is_global_ground(net: &str) -> bool {
     net == "0" || net.eq_ignore_ascii_case("gnd!")
 }
 

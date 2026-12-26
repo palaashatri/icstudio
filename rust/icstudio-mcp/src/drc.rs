@@ -35,6 +35,7 @@ pub(crate) fn run_identity(layout: &str, deck: &str, layout_bytes: &[u8]) -> Str
     let mut input = Vec::with_capacity(deck.len() + layout_bytes.len());
     input.extend_from_slice(deck.as_bytes());
     input.extend_from_slice(layout_bytes);
+    input.extend_from_slice(icstudio_drc::ENGINE_REVISION.as_bytes());
     let digest = icstudio_platform::evidence::fnv1a64(&input);
     format!("{layout}-drc-{}", &digest[..8])
 }
@@ -303,6 +304,11 @@ impl McpServer {
             Err(error) => return error_response(id, -32001, &error.0),
         };
         let mut persisted = None;
+        // A cancelled job must not leave a report behind, and a job that
+        // starts publishing can no longer be cancelled.
+        if !icstudio_geometry::cancel::commit() {
+            return error_response(id, -32001, icstudio_geometry::cancel::CANCELLED);
+        }
         if persist {
             let run_id = run_identity(&layout_name, &deck_text, &layout_bytes);
             let directory = drc_root(active).join(&run_id);
