@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use icstudio_geometry::{Fraction, PathGeometry, PathSegment, Polygon, intersection_area};
 use icstudio_netlist::DeviceKind;
-use icstudio_project::{Geometry, Layout, Rect, Transform};
+use icstudio_project::{Geometry, Layout, LayoutLabel, Rect, Transform};
 
 use crate::LvsError;
 use crate::deck::{Polarity, Role, RuleDeck};
@@ -344,7 +344,11 @@ struct FlatShape {
 pub fn extract(layout: &Layout, deck: &RuleDeck) -> Result<Extraction, LvsError> {
     layout.validate()?;
     let shapes = flatten(layout, deck)?;
-    build(shapes, deck, layout.dbu_in_meters)
+    let top_labels = layout
+        .cells
+        .get(&layout.top)
+        .map_or(&[][..], |cell| &cell.labels[..]);
+    build(shapes, top_labels, deck, layout.dbu_in_meters)
 }
 
 fn flatten(layout: &Layout, deck: &RuleDeck) -> Result<Vec<FlatShape>, LvsError> {
@@ -1280,22 +1284,28 @@ fn slab_union_minus_cutters(
     Ok(out)
 }
 
-/// Exact positive intersection area and exact rational bounding box
-/// `(min_x, max_x, min_y, max_y)` of the common intersection of `shapes`,
-/// where each shape is a union of rational polygon pieces (rectangles,
-/// polygons, rational trapezoids, or Manhattan/Pythagorean paths).
-///
-/// Returns `Ok(None)` when the common intersection has zero area.
-#[allow(clippy::type_complexity)]
-fn union_intersection_area_and_bounds(
-    shapes: &[&[Vec<(Fraction, Fraction)>]],
-) -> Result<Option<(Fraction, (Fraction, Fraction, Fraction, Fraction))>, LvsError> {
+/// Exact rational bounding box `(min_x, max_x, min_y, max_y)`.
+type FractionBounds = (Fraction, Fraction, Fraction, Fraction);
+
+/// One trapezoid of an intersection: the slab `y0..y1` and its x extent at
+/// each of those two heights.
+struct Part {
+    y0: Fraction,
+    y1: Fraction,
+    bottom: (Fraction, Fraction),
+    top: (Fraction, Fraction),
+    area: Fraction,
+}
+
+/// The common intersection of `shapes` as disjoint trapezoids, where each
+/// shape is a union of rational polygon pieces (rectangles, polygons,
+/// rational trapezoids, or Manhattan/Pythagorean paths).
+fn intersection_parts(shapes: &[&[Vec<(Fraction, Fraction)>]]) -> Result<Vec<Part>, LvsError> {
     if shapes.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let ys: Vec<Fraction> = critical_ys_pieces(shapes)?.into_iter().collect();
-    let mut total_area = Fraction::ZERO;
-    let mut bounds: Option<(Fraction, Fraction, Fraction, Fraction)> = None;
+    let mut parts = Vec::new();
 
     for slab in ys.windows(2) {
         let (y0, y1) = (&slab[0], &slab[1]);
@@ -1361,12 +1371,10 @@ fn union_intersection_area_and_bounds(
         }
         let height = y1.sub(*y0).map_err(geom_err)?;
         for (_, _, iv) in intervals {
-            let x0_l = iv.x_left_at(y0)?;
-            let x0_r = iv.x_right_at(y0)?;
-            let x1_l = iv.x_left_at(y1)?;
-            let x1_r = iv.x_right_at(y1)?;
-            let w0 = x0_r.sub(x0_l).map_err(geom_err)?;
-            let w1 = x1_r.sub(x1_l).map_err(geom_err)?;
+            let bottom = (iv.x_left_at(y0)?, iv.x_right_at(y0)?);
+            let top = (iv.x_left_at(y1)?, iv.x_right_at(y1)?);
+            let w0 = bottom.1.sub(bottom.0).map_err(geom_err)?;
+            let w1 = top.1.sub(top.0).map_err(geom_err)?;
             let area = height
                 .mul(w0.add(w1).map_err(geom_err)?)
                 .map_err(geom_err)?
@@ -1375,22 +1383,76 @@ fn union_intersection_area_and_bounds(
             if area.cmp(&Fraction::ZERO) != Ordering::Greater {
                 continue;
             }
-            total_area = total_area.add(area).map_err(geom_err)?;
-            let seg_min_x = x0_l.min(x1_l);
-            let seg_max_x = x0_r.max(x1_r);
-            bounds = Some(match bounds {
-                None => (seg_min_x, seg_max_x, *y0, *y1),
-                Some((min_x, max_x, min_y, max_y)) => (
-                    min_x.min(seg_min_x),
-                    max_x.max(seg_max_x),
-                    min_y.min(*y0),
-                    max_y.max(*y1),
-                ),
+            parts.push(Part {
+                y0: *y0,
+                y1: *y1,
+                bottom,
+                top,
+                area,
             });
         }
     }
+    Ok(parts)
+}
 
-    Ok(bounds.map(|b| (total_area, b)))
+/// Total area and bounding box of some trapezoids, `None` when there are none.
+fn parts_area_and_bounds<'a>(
+    parts: impl IntoIterator<Item = &'a Part>,
+) -> Result<Option<(Fraction, FractionBounds)>, LvsError> {
+    let mut total: Option<(Fraction, FractionBounds)> = None;
+    for part in parts {
+        let min_x = part.bottom.0.min(part.top.0);
+        let max_x = part.bottom.1.max(part.top.1);
+        total = Some(match total {
+            None => (part.area, (min_x, max_x, part.y0, part.y1)),
+            Some((area, b)) => (
+                area.add(part.area).map_err(geom_err)?,
+                (
+                    b.0.min(min_x),
+                    b.1.max(max_x),
+                    b.2.min(part.y0),
+                    b.3.max(part.y1),
+                ),
+            ),
+        });
+    }
+    Ok(total)
+}
+
+/// Exact positive intersection area and exact rational bounding box of the
+/// common intersection of `shapes`, `None` when it has zero area.
+fn union_intersection_area_and_bounds(
+    shapes: &[&[Vec<(Fraction, Fraction)>]],
+) -> Result<Option<(Fraction, FractionBounds)>, LvsError> {
+    parts_area_and_bounds(&intersection_parts(shapes)?)
+}
+
+/// The area and bounds of each separate region of the common intersection:
+/// trapezoids that share a stretch of edge are one region. A U-shaped gate
+/// crossing a diffusion twice gives two channels.
+fn intersection_regions(
+    shapes: &[&[Vec<(Fraction, Fraction)>]],
+) -> Result<Vec<(Fraction, FractionBounds)>, LvsError> {
+    let parts = intersection_parts(shapes)?;
+    let mut regions = UnionFind::new(parts.len());
+    for (first, a) in parts.iter().enumerate() {
+        for (second, b) in parts.iter().enumerate() {
+            if a.y1 == b.y0
+                && a.top.0.max(b.bottom.0).cmp(&a.top.1.min(b.bottom.1)) == Ordering::Less
+            {
+                regions.union(first, second);
+            }
+        }
+    }
+    let mut grouped: BTreeMap<usize, Vec<&Part>> = BTreeMap::new();
+    for (index, part) in parts.iter().enumerate() {
+        grouped.entry(regions.find(index)).or_default().push(part);
+    }
+    let mut out = Vec::with_capacity(grouped.len());
+    for group in grouped.into_values() {
+        out.extend(parts_area_and_bounds(group)?);
+    }
+    Ok(out)
 }
 
 /// Nearest integer to a non-negative exact rational, ties rounding up,
@@ -1541,6 +1603,7 @@ struct TwoTerminalSeed {
 
 fn build(
     shapes: Vec<FlatShape>,
+    top_labels: &[LayoutLabel],
     deck: &RuleDeck,
     dbu_in_meters: f64,
 ) -> Result<Extraction, LvsError> {
@@ -1711,6 +1774,7 @@ fn build(
         }
         for second in 0..nodes.len() {
             if first != second
+                && deck.contact_joins(nodes[first].spec, nodes[second].spec)
                 && touches(nodes[first].rect, nodes[second].rect)
                 && touches_exact(&nodes[first].geom, &nodes[second].geom)?
             {
@@ -1787,6 +1851,53 @@ fn build(
         net_labels[net].insert(label.name.clone());
     }
 
+    // GDSII text labels of the top cell (sub-cell pin names would repeat in
+    // every placement). Each names the nets of its conductor under it.
+    for text in deck.texts() {
+        for label in top_labels
+            .iter()
+            .filter(|label| (label.layer, label.texttype) == (text.layer, text.texttype))
+        {
+            let (x, y) = label.position;
+            let point = Rect {
+                min_x: x,
+                min_y: y,
+                max_x: x,
+                max_y: y,
+            };
+            let mut roots: BTreeSet<usize> = BTreeSet::new();
+            for (node, entry) in nodes.iter().enumerate() {
+                if entry.spec == text.conductor
+                    && touches(point, entry.rect)
+                    && touches_exact(&ExactGeom::Rect(point), &entry.geom)?
+                {
+                    roots.insert(union_find.find(node));
+                }
+            }
+            if roots.len() != 1 {
+                conflicts.push(Mismatch::new(
+                    MismatchKind::LabelConflict,
+                    format!(
+                        "text '{}' at ({x}, {y}) is on {} {} nets; expected 1",
+                        label.text,
+                        roots.len(),
+                        deck.layers()[text.conductor].name
+                    ),
+                    None,
+                    Some(format!(
+                        "{{\"label\":\"{}\"}}",
+                        crate::report::escape(&label.text)
+                    )),
+                ));
+                continue;
+            }
+            let net = *root_to_net
+                .get(roots.first().expect("one root"))
+                .expect("net");
+            net_labels[net].insert(label.text.clone());
+        }
+    }
+
     let mut nets = Vec::with_capacity(net_shapes.len());
     for (id, labels) in net_labels.iter().enumerate() {
         let (name, labelled) = match labels.len() {
@@ -1830,11 +1941,21 @@ fn build(
     // irrational diagonal path pair uses bounding-box channel extent, and even
     // then only after `touches_exact` confirms true contact.
     let mut seeds: Vec<DeviceSeed> = Vec::new();
-    for &gate in &gates {
-        for &diff in &diffs {
+    let gate_groups = merged_shapes(&gates, &shapes)?;
+    let diff_groups = merged_shapes(&diffs, &shapes)?;
+    for gate_group in &gate_groups {
+        for diff_group in &diff_groups {
+            // Members of a group share a layer and a net.
+            let (gate, diff) = (gate_group[0], diff_group[0]);
             let gate_shape = &shapes[gate];
             let diff_shape = &shapes[diff];
-            let both_rect = matches!(gate_shape.geom, ExactGeom::Rect(_))
+            let pieces: Vec<usize> = diff_group
+                .iter()
+                .flat_map(|&member| diff_pieces[member].iter().copied())
+                .collect();
+            let single = gate_group.len() == 1 && diff_group.len() == 1;
+            let both_rect = single
+                && matches!(gate_shape.geom, ExactGeom::Rect(_))
                 && matches!(diff_shape.geom, ExactGeom::Rect(_));
             if both_rect {
                 let Some(channel) = overlap(gate_shape.rect, diff_shape.rect) else {
@@ -1842,35 +1963,21 @@ fn build(
                 };
                 let extent_x = channel.max_x - channel.min_x;
                 let extent_y = channel.max_y - channel.min_y;
-                let split_x = extent_x <= extent_y;
+                let ends = channel_ends(extent_x <= extent_y, |split_x, side| {
+                    Ok(side_net(&pieces, &nodes, channel, split_x, side))
+                })?;
+                let Some((split_x, first, second)) = ends else {
+                    continue;
+                };
                 let (length, width) = if split_x {
                     (extent_x, extent_y)
                 } else {
                     (extent_y, extent_x)
                 };
-                let Some(first) = side_net(
-                    &diff_pieces[diff],
-                    &nodes,
-                    &net_of_node,
-                    channel,
-                    split_x,
-                    0,
-                ) else {
-                    continue;
-                };
-                let Some(second) = side_net(
-                    &diff_pieces[diff],
-                    &nodes,
-                    &net_of_node,
-                    channel,
-                    split_x,
-                    1,
-                ) else {
-                    continue;
-                };
-                if first == second {
+                if joined_by_diffusion(&pieces, &nodes, first, second)? {
                     continue;
                 }
+                let (first, second) = (net_of_node[first], net_of_node[second]);
                 let gate_net = net_of_node[shape_node[gate].expect("gate has a node")];
                 seeds.push(DeviceSeed {
                     channel,
@@ -1883,76 +1990,66 @@ fn build(
                     length,
                 });
             } else if let (Some(gate_pieces), Some(diff_rat_pieces)) = (
-                gate_shape.geom.as_rational_pieces(),
-                diff_shape.geom.as_rational_pieces(),
+                union_pieces(gate_group, &shapes),
+                union_pieces(diff_group, &shapes),
             ) {
                 // Prefilter: a positive-area intersection requires overlapping
                 // bounds and exact geometric contact.
-                if overlap(gate_shape.rect, diff_shape.rect).is_none()
-                    || !touches_exact(&gate_shape.geom, &diff_shape.geom)?
+                let mut contact = false;
+                for &g in gate_group {
+                    for &d in diff_group {
+                        contact = contact
+                            || (overlap(shapes[g].rect, shapes[d].rect).is_some()
+                                && touches_exact(&shapes[g].geom, &shapes[d].geom)?);
+                    }
+                }
+                if !contact {
+                    continue;
+                }
+                for (area_fraction, bounds) in
+                    intersection_regions(&[&gate_pieces, &diff_rat_pieces])?
                 {
-                    continue;
+                    let (min_x, max_x, min_y, max_y) = bounds;
+                    let extent_x = max_x.sub(min_x).map_err(geom_err)?;
+                    let extent_y = max_y.sub(min_y).map_err(geom_err)?;
+                    if extent_x.cmp(&Fraction::ZERO) != Ordering::Greater
+                        || extent_y.cmp(&Fraction::ZERO) != Ordering::Greater
+                    {
+                        continue;
+                    }
+                    let preferred = extent_x.cmp(&extent_y) != Ordering::Greater;
+                    let ends = channel_ends(preferred, |split_x, side| {
+                        side_net_exact(&pieces, &nodes, &bounds, split_x, side)
+                    })?;
+                    let Some((split_x, first, second)) = ends else {
+                        continue;
+                    };
+                    let thick = if split_x { extent_y } else { extent_x };
+                    let length_fraction = area_fraction.div(thick).map_err(geom_err)?;
+                    let width = fraction_round_to_i64(&thick).max(1);
+                    let length = fraction_round_to_i64(&length_fraction).max(1);
+                    let channel = Rect {
+                        min_x: min_x.floor(),
+                        min_y: min_y.floor(),
+                        max_x: max_x.ceil(),
+                        max_y: max_y.ceil(),
+                    };
+                    if joined_by_diffusion(&pieces, &nodes, first, second)? {
+                        continue;
+                    }
+                    let (first, second) = (net_of_node[first], net_of_node[second]);
+                    let gate_net = net_of_node[shape_node[gate].expect("gate has a node")];
+                    seeds.push(DeviceSeed {
+                        channel,
+                        gate,
+                        diff,
+                        first,
+                        second,
+                        gate_net,
+                        width,
+                        length,
+                    });
                 }
-                let Some((area_fraction, bounds)) =
-                    union_intersection_area_and_bounds(&[&gate_pieces, &diff_rat_pieces])?
-                else {
-                    continue;
-                };
-                let (min_x, max_x, min_y, max_y) = bounds;
-                let extent_x = max_x.sub(min_x).map_err(geom_err)?;
-                let extent_y = max_y.sub(min_y).map_err(geom_err)?;
-                if extent_x.cmp(&Fraction::ZERO) != Ordering::Greater
-                    || extent_y.cmp(&Fraction::ZERO) != Ordering::Greater
-                {
-                    continue;
-                }
-                let split_x = extent_x.cmp(&extent_y) != Ordering::Greater;
-                let thick = if split_x { extent_y } else { extent_x };
-                let length_fraction = area_fraction.div(thick).map_err(geom_err)?;
-                let width = fraction_round_to_i64(&thick).max(1);
-                let length = fraction_round_to_i64(&length_fraction).max(1);
-                let channel = Rect {
-                    min_x: min_x.floor(),
-                    min_y: min_y.floor(),
-                    max_x: max_x.ceil(),
-                    max_y: max_y.ceil(),
-                };
-                let Some(first) = side_net_exact(
-                    &diff_pieces[diff],
-                    &nodes,
-                    &net_of_node,
-                    &bounds,
-                    split_x,
-                    0,
-                )?
-                else {
-                    continue;
-                };
-                let Some(second) = side_net_exact(
-                    &diff_pieces[diff],
-                    &nodes,
-                    &net_of_node,
-                    &bounds,
-                    split_x,
-                    1,
-                )?
-                else {
-                    continue;
-                };
-                if first == second {
-                    continue;
-                }
-                let gate_net = net_of_node[shape_node[gate].expect("gate has a node")];
-                seeds.push(DeviceSeed {
-                    channel,
-                    gate,
-                    diff,
-                    first,
-                    second,
-                    gate_net,
-                    width,
-                    length,
-                });
             } else {
                 // Irrational non-Pythagorean diagonal path pair: require exact
                 // geometric touching before forming a channel from bounds.
@@ -1964,35 +2061,21 @@ fn build(
                 }
                 let extent_x = channel.max_x - channel.min_x;
                 let extent_y = channel.max_y - channel.min_y;
-                let split_x = extent_x <= extent_y;
+                let ends = channel_ends(extent_x <= extent_y, |split_x, side| {
+                    Ok(side_net(&pieces, &nodes, channel, split_x, side))
+                })?;
+                let Some((split_x, first, second)) = ends else {
+                    continue;
+                };
                 let (length, width) = if split_x {
                     (extent_x, extent_y)
                 } else {
                     (extent_y, extent_x)
                 };
-                let Some(first) = side_net(
-                    &diff_pieces[diff],
-                    &nodes,
-                    &net_of_node,
-                    channel,
-                    split_x,
-                    0,
-                ) else {
-                    continue;
-                };
-                let Some(second) = side_net(
-                    &diff_pieces[diff],
-                    &nodes,
-                    &net_of_node,
-                    channel,
-                    split_x,
-                    1,
-                ) else {
-                    continue;
-                };
-                if first == second {
+                if joined_by_diffusion(&pieces, &nodes, first, second)? {
                     continue;
                 }
+                let (first, second) = (net_of_node[first], net_of_node[second]);
                 let gate_net = net_of_node[shape_node[gate].expect("gate has a node")];
                 seeds.push(DeviceSeed {
                     channel,
@@ -2537,7 +2620,6 @@ fn exclusive_net(
 fn side_net(
     pieces: &[usize],
     nodes: &[Node],
-    net_of_node: &[usize],
     channel: Rect,
     split_x: bool,
     side: usize,
@@ -2545,6 +2627,15 @@ fn side_net(
     let mut best: Option<(i64, usize)> = None;
     for &piece in pieces {
         let rect = nodes[piece].rect;
+        // A source or drain faces its channel across the other axis.
+        let faces = if split_x {
+            rect.min_y.max(channel.min_y) < rect.max_y.min(channel.max_y)
+        } else {
+            rect.min_x.max(channel.min_x) < rect.max_x.min(channel.max_x)
+        };
+        if !faces {
+            continue;
+        }
         let (eligible, key) = if split_x {
             if side == 0 {
                 (rect.max_x <= channel.min_x, rect.max_x)
@@ -2560,10 +2651,10 @@ fn side_net(
             continue;
         }
         if best.is_none_or(|(best_key, _)| key > best_key) {
-            best = Some((key, net_of_node[piece]));
+            best = Some((key, piece));
         }
     }
-    best.map(|(_, net)| net)
+    best.map(|(_, piece)| piece)
 }
 
 /// Net of the diffusion piece nearest the channel on one side of it, for a
@@ -2577,7 +2668,6 @@ fn side_net(
 fn side_net_exact(
     pieces: &[usize],
     nodes: &[Node],
-    net_of_node: &[usize],
     channel_bounds: &(Fraction, Fraction, Fraction, Fraction),
     split_x: bool,
     side: usize,
@@ -2591,10 +2681,17 @@ fn side_net_exact(
     let mut best: Option<(Fraction, usize)> = None;
     for &piece in pieces {
         let entry = &nodes[piece];
-        let (min_a, max_a) = {
-            let b = geom_bounds_fraction(&entry.geom, entry.rect);
-            if split_x { (b.0, b.1) } else { (b.2, b.3) }
+        let b = geom_bounds_fraction(&entry.geom, entry.rect);
+        let (min_a, max_a) = if split_x { (b.0, b.1) } else { (b.2, b.3) };
+        // A source or drain faces its channel across the other axis.
+        let faces = if split_x {
+            b.2.max(channel_bounds.2).cmp(&b.3.min(channel_bounds.3)) == Ordering::Less
+        } else {
+            b.0.max(channel_bounds.0).cmp(&b.1.min(channel_bounds.1)) == Ordering::Less
         };
+        if !faces {
+            continue;
+        }
         // Compare doubled centres to stay exact without division.
         let centre2 = min_a.add(max_a).map_err(geom_err)?;
         let eligible = if side == 0 {
@@ -2602,9 +2699,9 @@ fn side_net_exact(
         } else {
             centre2.cmp(&chan_centre2) == Ordering::Greater
         };
-        // Nearer is the larger centre2 on the low side and the smaller on
-        // the high side; the comparison below branches on `side`.
-        let nearer = centre2;
+        // The nearest piece is the one whose edge facing the channel reaches
+        // furthest towards it; a wide piece's centre says nothing about that.
+        let nearer = if side == 0 { max_a } else { min_a };
         if !eligible {
             continue;
         }
@@ -2619,10 +2716,96 @@ fn side_net_exact(
             }
         };
         if replace {
-            best = Some((nearer, net_of_node[piece]));
+            best = Some((nearer, piece));
         }
     }
-    Ok(best.map(|(_, net)| net))
+    Ok(best.map(|(_, piece)| piece))
+}
+
+/// Groups the shapes of each layer that touch: a gate or a diffusion may be
+/// drawn as several overlapping or abutting shapes, and a channel over two of
+/// them is one transistor. Shapes without an exact rational outline stay
+/// alone.
+fn merged_shapes(members: &[usize], shapes: &[FlatShape]) -> Result<Vec<Vec<usize>>, LvsError> {
+    let mut joined = UnionFind::new(members.len());
+    let exact: Vec<bool> = members
+        .iter()
+        .map(|&m| shapes[m].geom.as_rational_pieces().is_some())
+        .collect();
+    for a in 0..members.len() {
+        for b in a + 1..members.len() {
+            let (first, second) = (&shapes[members[a]], &shapes[members[b]]);
+            if exact[a]
+                && exact[b]
+                && first.spec == second.spec
+                && touches(first.rect, second.rect)
+                && touches_exact(&first.geom, &second.geom)?
+            {
+                joined.union(a, b);
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, &member) in members.iter().enumerate() {
+        groups.entry(joined.find(index)).or_default().push(member);
+    }
+    let mut groups: Vec<Vec<usize>> = groups.into_values().collect();
+    groups.sort_by_key(|group| group[0]);
+    Ok(groups)
+}
+
+/// The rational pieces of all the shapes in a group.
+fn union_pieces(group: &[usize], shapes: &[FlatShape]) -> Option<Vec<Vec<(Fraction, Fraction)>>> {
+    let mut pieces = Vec::new();
+    for &member in group {
+        pieces.extend(shapes[member].geom.as_rational_pieces()?);
+    }
+    Some(pieces)
+}
+
+/// The source and drain pieces of a channel and the axis the current takes:
+/// the one with diffusion on both sides, the `preferred` one (across the
+/// shorter extent) when both have it. A transistor longer than it is wide
+/// has its diffusion only along the longer extent.
+fn channel_ends(
+    preferred: bool,
+    side: impl Fn(bool, usize) -> Result<Option<usize>, LvsError>,
+) -> Result<Option<(bool, usize, usize)>, LvsError> {
+    for split_x in [preferred, !preferred] {
+        if let (Some(first), Some(second)) = (side(split_x, 0)?, side(split_x, 1)?) {
+            return Ok(Some((split_x, first, second)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether two diffusion pieces are still joined through diffusion, as they
+/// are when a gate does not cross all of it: then they are not a source and a
+/// drain. Two separate pieces may well share a net, as in decoupling cells.
+fn joined_by_diffusion(
+    pieces: &[usize],
+    nodes: &[Node],
+    first: usize,
+    second: usize,
+) -> Result<bool, LvsError> {
+    let mut reached = vec![first];
+    let mut next = 0;
+    while next < reached.len() {
+        let from = reached[next];
+        next += 1;
+        for &piece in pieces {
+            if !reached.contains(&piece)
+                && touches(nodes[from].rect, nodes[piece].rect)
+                && touches_exact(&nodes[from].geom, &nodes[piece].geom)?
+            {
+                if piece == second {
+                    return Ok(true);
+                }
+                reached.push(piece);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn rect_text(rect: &Rect) -> String {

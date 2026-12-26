@@ -26,7 +26,8 @@
 //! notch of an L, does not join that polygon's net. Rectangles stay on the
 //! exact rectangle predicates. Connectivity is a union-find: shapes on the
 //! same layer/datatype merge when they touch or overlap, and a contact
-//! merges every shape it touches. Diffusion is cut by every gate before the
+//! merges every shape it touches, or only the layers the deck lists for it.
+//! Diffusion is cut by every gate before the
 //! union — by rectangle subtraction for rectangle pairs, and by an exact
 //! y-slab decomposition into rational trapezoids when shapes are polygons or
 //! Manhattan/Pythagorean paths — because the channel under a gate is not a
@@ -40,18 +41,21 @@
 //! to neither conducting piece and each shape's exclusive remainder keeps
 //! its own net.
 //!
-//! A MOSFET is one gate overlapping one diffusion shape. For rectangles the
-//! overlap is the channel: `L = min(extent_x, extent_y)` and
-//! `W = max(extent_x, extent_y)` in database units. When either shape is a
-//! polygon or Manhattan/Pythagorean path, the channel is the exact intersection
-//! region: `W` is its exact
-//! extent along the wide axis and `L` its exact intersection area divided
-//! by `W`, quantized to the nearest database unit (identical to the
-//! rectangle extents for a rectangular overlap). The diffusion is split
-//! along the thin axis; the lower-coordinate side is reported as `drain`
-//! and the higher as `source` (matching accepts the symmetric swap). The
-//! `bulk` terminal is not extracted (no body-contact geometry is modelled);
-//! the netlist's bulk net is left unconstrained during matching.
+//! A MOSFET is one connected region where gate material overlaps diffusion;
+//! shapes of one layer that touch count as one, and a gate crossing a
+//! diffusion twice gives two transistors. Current flows between the two sides
+//! that have diffusion (across the shorter extent when both do): `W` is the
+//! channel's extent across the current and `L` its exact area divided by `W`,
+//! quantized to the nearest database unit. The lower-coordinate side is
+//! reported as `drain` and the higher as `source` (matching accepts the
+//! symmetric swap); they may share a net, but must not still be joined
+//! through diffusion. The `bulk` terminal is not extracted (no body-contact
+//! geometry is modelled), so the netlist's bulk net is left unconstrained.
+//!
+//! Matching first looks for an exact correspondence by colour refinement,
+//! also with the internal nodes of split series stacks joined, and verifies
+//! every connection, label, port and parameter. Failing that, a scored search
+//! produces the diagnosis.
 //!
 //! When the deck declares an `nwell` layer, a channel the wells cover is
 //! PMOS, one they miss is NMOS, one they partly cover is a mismatch, and a
@@ -161,11 +165,14 @@
 
 mod deck;
 mod extract;
+mod iso;
 mod matcher;
 mod netlist;
 mod report;
 
-pub use deck::{HEADER, LayerSpec, Polarity, Role, RuleDeck, VERSION, lvs_deck_text_from_calma};
+pub use deck::{
+    HEADER, LayerSpec, Polarity, Role, RuleDeck, TextBinding, VERSION, lvs_deck_text_from_calma,
+};
 pub use extract::{ExtractedDevice, ExtractedNet, Extraction, TerminalRole, extract};
 pub use matcher::PARAMETER_TOLERANCE;
 pub use netlist::{ExpectedDevice, ExpectedGraph, parse_si};
@@ -202,8 +209,24 @@ impl From<LayoutError> for LvsError {
 
 /// Runs LVS: extract the layout, convert the netlist top circuit, and match.
 pub fn run(layout: &Layout, netlist: &Netlist, deck: &RuleDeck) -> Result<LvsReport, LvsError> {
+    run_scaled(layout, netlist, deck, 1.0)
+}
+
+/// [`run`] for a netlist whose transistor `w` and `l` are in units of `scale`
+/// metres, as foundry netlists written in micrometres are (SPICE
+/// `.option scale`).
+pub fn run_scaled(
+    layout: &Layout,
+    netlist: &Netlist,
+    deck: &RuleDeck,
+    scale: f64,
+) -> Result<LvsReport, LvsError> {
     let extraction = extract(layout, deck)?;
     let mut expected = ExpectedGraph::from_netlist(netlist)?;
+    for device in &mut expected.devices {
+        device.width = device.width.map(|width| width * scale);
+        device.length = device.length.map(|length| length * scale);
+    }
     let mut unknown = Vec::new();
     if !deck.indices(Role::Nwell).is_empty() {
         for device in &mut expected.devices {

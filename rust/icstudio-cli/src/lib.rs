@@ -115,7 +115,7 @@ Commands:\n\
 \x20 technology canonicalize --path PATH --name NAME [--force]\n\
 \x20 pdk symbols --path PATH [--pdk-registry DIR --pack NAME]\n\
 \x20 drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]\n\
-\x20 lvs run --path PATH --layout NAME --schematic NAME (--rules FILE | --rules-from-cifintech FILE) [--persist]\n\
+\x20 lvs run --path PATH --layout NAME (--schematic NAME | --netlist FILE [--netlist-scale METRES]) (--rules FILE | --rules-from-cifintech FILE) [--persist]\n\
 \x20 pex run --path PATH --layout NAME (--rules FILE | --rules-from-extracttech FILE --calma-file FILE) [--schematic NAME] [--persist]\n\
 \x20 schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
 \x20 layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
@@ -21369,6 +21369,14 @@ fn drc_run_identity(layout: &str, deck: &str, layout_bytes: &[u8]) -> String {
 /// and `--persist` hashes the generated deck text exactly as an
 /// explicit deck (so a generated run and an explicit run over the
 /// identical deck text share a deterministic run id).
+/// # Netlist input (`--netlist`)
+///
+/// Instead of a stored schematic, `--netlist FILE` compares against a
+/// netlist file: CDL when the name ends in `.cdl`, SPICE otherwise,
+/// resolved like `simulate --netlist`. `--netlist-scale METRES` is the unit
+/// of its transistor `w` and `l` (`1e-6` for foundry files written in
+/// micrometres); it defaults to metres. The run id covers the file's bytes
+/// and the scale.
 fn lvs_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Result<(), CliError> {
     if args.is_empty() {
         return Err(usage("lvs requires a subcommand"));
@@ -21381,8 +21389,29 @@ fn lvs_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
         "run" => {
             let layout_name =
                 take_option(args, "--layout")?.ok_or_else(|| usage("lvs run requires --layout"))?;
-            let schematic_name = take_option(args, "--schematic")?
-                .ok_or_else(|| usage("lvs run requires --schematic"))?;
+            let schematic_name = take_option(args, "--schematic")?;
+            let netlist_file = take_option(args, "--netlist")?;
+            let scale_text = take_option(args, "--netlist-scale")?;
+            match (&schematic_name, &netlist_file) {
+                (None, None) => return Err(usage("lvs run requires --schematic")),
+                (Some(_), Some(_)) => {
+                    return Err(usage(
+                        "lvs run requires exactly one of --schematic or --netlist",
+                    ));
+                }
+                _ => {}
+            }
+            if scale_text.is_some() && netlist_file.is_none() {
+                return Err(usage("--netlist-scale requires --netlist"));
+            }
+            let scale = match &scale_text {
+                None => 1.0,
+                Some(text) => text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|scale| scale.is_finite() && *scale > 0.0)
+                    .ok_or_else(|| usage("--netlist-scale must be a positive number of metres"))?,
+            };
             let rules = take_option(args, "--rules")?;
             let rules_from_cifintech = take_option(args, "--rules-from-cifintech")?;
             if rules.is_some() && rules_from_cifintech.is_some() {
@@ -21396,12 +21425,23 @@ fn lvs_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
             let persist = take_flag(args, "--persist");
             require_empty(args)?;
             let (layout, layout_bytes) = load_stored_layout(&path, &layout_name)?;
-            let schematic = open_stored_schematic(&path, &schematic_name)?;
-            let schematic_bytes = icstudio_schematic::SchematicCodec::serialize(&schematic)
-                .map_err(|error| CliError::Failure(error.0))?
-                .into_bytes();
-            let library = icstudio_spice::schematic_library(&path)?;
-            let netlist = icstudio_schematic::netlist(&schematic, &library)?;
+            let (source_name, source_bytes, netlist) = match (&schematic_name, &netlist_file) {
+                (Some(name), _) => {
+                    let schematic = open_stored_schematic(&path, name)?;
+                    let bytes = icstudio_schematic::SchematicCodec::serialize(&schematic)
+                        .map_err(|error| CliError::Failure(error.0))?
+                        .into_bytes();
+                    let library = icstudio_spice::schematic_library(&path)?;
+                    let netlist = icstudio_schematic::netlist(&schematic, &library)?;
+                    (name.clone(), bytes, netlist)
+                }
+                (None, Some(spec)) => {
+                    let (name, mut bytes, netlist) = load_lvs_netlist(root, &path, spec)?;
+                    bytes.extend_from_slice(&scale.to_le_bytes());
+                    (name, bytes, netlist)
+                }
+                (None, None) => unreachable!("one netlist source is checked above"),
+            };
             let deck_text = match &rules {
                 Some(rules) => read_input_text(root, &path, rules, "rules")?,
                 None => {
@@ -21421,14 +21461,14 @@ fn lvs_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
                     }
                     None => CliError::Failure(format!("invalid generated rules: {}", error.0)),
                 })?;
-            let report = icstudio_lvs::run(&layout, &netlist, &deck)?;
+            let report = icstudio_lvs::run_scaled(&layout, &netlist, &deck, scale)?;
             let mut body = report.summary_json_with(icstudio_lvs::MAX_SUMMARY_MISMATCHES);
             if persist {
                 let run_id = lvs_run_identity(
                     &layout_name,
-                    &schematic_name,
+                    &source_name,
                     &layout_bytes,
-                    &schematic_bytes,
+                    &source_bytes,
                     &deck_text,
                 );
                 persist_report(&path, "lvs", &run_id, &report.to_json())?;
@@ -21442,6 +21482,32 @@ fn lvs_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
 }
 
 /// Deterministic LVS run id, as in the MCP gateway.
+/// A netlist file for `lvs run`: its stem, bytes, and structure.
+fn load_lvs_netlist(
+    root: &Path,
+    project: &Path,
+    spec: &str,
+) -> Result<(String, Vec<u8>, icstudio_netlist::Netlist), CliError> {
+    let resolved = resolve_netlist_path(root, project, spec);
+    let text = std::fs::read_to_string(&resolved)
+        .map_err(|error| CliError::Failure(format!("cannot read netlist '{spec}': {error}")))?;
+    let is_cdl = resolved
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("cdl"));
+    let netlist = if is_cdl {
+        icstudio_netlist::parse_cdl(&text)
+    } else {
+        parse_netlist_text(&text)
+    }
+    .map_err(|error| CliError::Failure(format!("invalid netlist '{spec}': {error}")))?;
+    let name = resolved
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("netlist")
+        .to_string();
+    Ok((name, text.into_bytes(), netlist))
+}
+
 fn lvs_run_identity(
     layout: &str,
     schematic: &str,
@@ -24481,7 +24547,7 @@ mod tests {
             "results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst] [--analog]",
             "results import --path PATH --input FILE [--format vcd|fst]",
             "drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]",
-            "lvs run --path PATH --layout NAME --schematic NAME (--rules FILE | --rules-from-cifintech FILE) [--persist]",
+            "lvs run --path PATH --layout NAME (--schematic NAME | --netlist FILE [--netlist-scale METRES]) (--rules FILE | --rules-from-cifintech FILE) [--persist]",
             "pex run --path PATH --layout NAME (--rules FILE | --rules-from-extracttech FILE --calma-file FILE) [--schematic NAME] [--persist]",
             "schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]",
             "layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]",
@@ -63628,6 +63694,77 @@ END LIBRARY
     }
 
     #[test]
+    fn lvs_run_compares_against_a_cdl_netlist_file() {
+        let root = lvs_inverter_project("lvscdl");
+        let path = root.to_string_lossy().to_string();
+        let deck = write_text_file(&root, "lvs.deck", LVS_DECK);
+        let cdl = write_text_file(
+            &root,
+            "inv.cdl",
+            ".SUBCKT inv in out vdd vss\n*.PININFO in:I out:O vdd:B vss:B\n\
+             MP out in vdd vdd pmos\nMN out in vss vss nmos\n.ENDS inv\n",
+        );
+        let arguments = [
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--netlist",
+            &cdl,
+            "--netlist-scale",
+            "1e-6",
+            "--rules",
+            &deck,
+            "--persist",
+        ];
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("matched"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true)),
+            "{out}"
+        );
+        assert!(out.contains("inv_layout-inv-lvs-"), "{out}");
+
+        for (extra, message) in [
+            (vec!["--schematic", "inv"], "exactly one of"),
+            (vec![], "--netlist-scale requires --netlist"),
+        ] {
+            let mut bad = vec!["lvs", "run", "--path", &path, "--layout", "inv_layout"];
+            if extra.is_empty() {
+                bad.extend(["--schematic", "inv", "--netlist-scale", "1e-6"]);
+            } else {
+                bad.extend(extra);
+                bad.extend(["--netlist", &cdl]);
+            }
+            bad.extend(["--rules", &deck]);
+            let (status, _, err) = run_capture(&bad);
+            assert_eq!(status, 1);
+            assert!(err.contains(message), "{err}");
+        }
+        let (status, _, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--netlist",
+            &cdl,
+            "--netlist-scale",
+            "0",
+            "--rules",
+            &deck,
+        ]);
+        assert_eq!(status, 1);
+        assert!(err.contains("positive number"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn lvs_run_rejects_missing_and_malformed_inputs() {
         let root = lvs_inverter_project("lvserr");
         let path = root.to_string_lossy().to_string();
@@ -63979,7 +64116,7 @@ END LIBRARY
         );
         assert!(
             err.contains(
-                "lvs run --path PATH --layout NAME --schematic NAME (--rules FILE | --rules-from-cifintech FILE) [--persist]"
+                "lvs run --path PATH --layout NAME (--schematic NAME | --netlist FILE [--netlist-scale METRES]) (--rules FILE | --rules-from-cifintech FILE) [--persist]"
             ),
             "{err}"
         );

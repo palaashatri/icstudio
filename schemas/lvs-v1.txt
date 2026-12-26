@@ -13,18 +13,23 @@ Grammar
 -------
 ICSTUDIO_LVS<TAB>1
 conductor<TAB>NAME<TAB>LAYER<TAB>DATATYPE
-contact<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+contact<TAB>NAME<TAB>LAYER<TAB>DATATYPE[<TAB>JOINS]
 gate<TAB>NAME<TAB>LAYER<TAB>DATATYPE
 diff<TAB>NAME<TAB>LAYER<TAB>DATATYPE
 label<TAB>NAME<TAB>LAYER<TAB>DATATYPE
 nwell<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+text<TAB>CONDUCTOR<TAB>LAYER<TAB>TEXTTYPE
 model<TAB>NAME<TAB>nmos|pmos
 
 - The header must be the first non-blank line, with exactly 2 fields; the
   version is a decimal u32 and must be 1. A second header line is an explicit
   error.
-- Every layer directive above has exactly 4 fields. LAYER / DATATYPE are
-  decimal 0..=65535.
+- Every layer directive above has exactly 4 fields, except that contact may
+  add a fifth: a comma-separated list of earlier binding names it joins.
+  Without it a contact joins every layer it touches, including wires that only
+  pass over it. LAYER / DATATYPE are decimal 0..=65535.
+- text names the CONDUCTOR net under a top-cell GDSII text label on that
+  layer/texttype. CONDUCTOR is an earlier conductor binding.
 - nwell is optional. With it, a MOSFET channel wholly inside the well is PMOS,
   one wholly outside is NMOS, one across its edge is a mismatch, and each
   netlist MOSFET must have the same type. A netlist model's type comes from a
@@ -46,7 +51,7 @@ Documented deck errors
 - `invalid deck version '{value}'; expected 1`
 - `unsupported deck version {n}; expected 1`
 - `unknown directive '{directive}'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label,
-  resistor, capacitor, nwell, or model`
+  resistor, capacitor, nwell, text, or model`
 - `{role} directive must have 4 fields, found {n}`
 - `{role} name must not be empty`
 - `{role} name '{name}' must be printable ASCII without whitespace`
@@ -54,6 +59,10 @@ Documented deck errors
 - `model directive must have 3 fields, found {n}`
 - `model polarity must be nmos or pmos, found '{text}'`
 - `duplicate model '{name}'`
+- `contact joins '{name}', which is not an earlier layer`
+- `text directive must have 4 fields, found {n}`
+- `text names '{name}', which is not an earlier conductor`
+- `text layer/texttype {layer}/{texttype} is already bound`
 - `layer/datatype {layer}/{datatype} is already bound to {role} '{name}'`
 - `invalid layer number '{text}'; expected 0..=65535`
 - `invalid datatype '{text}'; expected 0..=65535`
@@ -79,6 +88,18 @@ LVS report reader). The bounded summary form (used by the MCP tool, at most
 {"layout":"...","schematic":"...","matched":true|false,
  "extractedDevices":N,"matchedDevices":N,"mismatchCount":N,
  "mismatches":[...]}
+
+Part C - netlist comparison
+---------------------------
+
+- `lvs run --netlist FILE` reads CDL (`.cdl`) or SPICE; `--netlist-scale`
+  gives the unit of transistor w and l in metres. `m=N` is N parallel
+  transistors.
+- Bulk is not extracted: a port that only connects transistor bodies needs no
+  layout net.
+- Source and drain are interchangeable. Internal nodes of split series stacks
+  (only transistor channels, with the same transistors in the same ratio
+  leading to the same places) compare as one node.
 
 History: v1, 2026-12-08 - new contract documented from
 rust/icstudio-lvs/src/deck.rs, report.rs, and lib.rs.

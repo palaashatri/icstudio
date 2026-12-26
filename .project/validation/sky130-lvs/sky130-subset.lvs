@@ -1,0 +1,12 @@
+ICSTUDIO_LVS	1
+conductor	li1	67	20
+conductor	met1	68	20
+gate	poly	66	20
+diff	diff	65	20
+nwell	nwell	64	20
+contact	licon	66	44	li1,poly,diff
+contact	mcon	67	44	li1,met1
+text	li1	67	5
+text	met1	68	5
+model	nfet_01v8	nmos
+model	pfet_01v8_hvt	pmos

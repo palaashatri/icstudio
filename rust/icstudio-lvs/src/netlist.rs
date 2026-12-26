@@ -132,18 +132,26 @@ impl ExpectedGraph {
                     }
                     let (width, width_unparseable) = parameter_meters(&instance.parameters, "w");
                     let (length, length_unparseable) = parameter_meters(&instance.parameters, "l");
-                    devices.push(ExpectedDevice {
-                        name: instance.name.clone(),
-                        kind: instance.kind,
-                        model: instance.model_or_value.clone(),
-                        polarity: None,
-                        terminals: instance.terminals.clone(),
-                        width,
-                        length,
-                        width_unparseable,
-                        length_unparseable,
-                        value: None,
-                    });
+                    // `m=N` is N identical transistors in parallel.
+                    let count = multiplicity(&instance.name, &instance.parameters)?;
+                    for copy in 1..=count {
+                        devices.push(ExpectedDevice {
+                            name: if count == 1 {
+                                instance.name.clone()
+                            } else {
+                                format!("{}#{copy}", instance.name)
+                            },
+                            kind: instance.kind,
+                            model: instance.model_or_value.clone(),
+                            polarity: None,
+                            terminals: instance.terminals.clone(),
+                            width,
+                            length,
+                            width_unparseable,
+                            length_unparseable,
+                            value: None,
+                        });
+                    }
                 }
                 DeviceKind::Resistor | DeviceKind::Capacitor => {
                     if instance.terminals.len() != 2 {
@@ -210,6 +218,27 @@ impl ExpectedGraph {
 /// Returns `(value, unparseable)`: the second flag is true when the parameter
 /// is present but is not a SPICE value, which the matcher reports as a
 /// mismatch rather than silently skipping the comparison.
+/// Parallel copies allowed for one netlist transistor.
+const MAX_MULTIPLICITY: u32 = 4096;
+
+fn multiplicity(name: &str, parameters: &BTreeMap<String, String>) -> Result<u32, LvsError> {
+    let Some((_, value)) = parameters
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("m"))
+    else {
+        return Ok(1);
+    };
+    value
+        .parse()
+        .ok()
+        .filter(|count| (1..=MAX_MULTIPLICITY).contains(count))
+        .ok_or_else(|| {
+            LvsError(format!(
+                "MOSFET '{name}' has m={value}; expected a whole number from 1 to {MAX_MULTIPLICITY}"
+            ))
+        })
+}
+
 fn parameter_meters(parameters: &BTreeMap<String, String>, name: &str) -> (Option<f64>, bool) {
     match parameters
         .iter()

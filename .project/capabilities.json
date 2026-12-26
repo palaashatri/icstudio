@@ -467,10 +467,12 @@
       "evidence": [
         "rust/icstudio-lvs: exact orthogonal polygon net/device extraction, SI suffix parsing (#19), graph matching, mutation diagnosis, and JSON report round-trip (26c3e40)",
         "icstudio-lvs/tests/engine.rs, polygon.rs, qualification.rs; GUI LVS inspector (#55) and MCP lvs.run (6/6 exercise harness)",
-        "icstudio-lvs/tests/polarity.rs: with an nwell layer in the deck, swapped or wrong-well transistors fail"
+        "icstudio-lvs/tests/polarity.rs: with an nwell layer in the deck, swapped or wrong-well transistors fail",
+        "icstudio-lvs/tests/foundry_netlist.rs and layout_styles.rs: CDL netlists, multiplied and split-stack transistors, multi-shape gates, contact layer lists",
+        ".project/validation/sky130-lvs: 420 of 437 sky130_fd_sc_hd cell layouts match their published CDL netlists; 415 of those stop matching when one transistor is widened, dropped or rewired, and 376 when two non-parallel gates are swapped (every such mutation that applies)"
       ],
       "limitations": [
-        "Generic extraction rules over orthogonal geometry; transistor type is checked only when the deck declares nwell; bulk is not extracted; no foundry SVRF decks or KLayout/Netgen cross-check"
+        "Generic extraction rules; transistor type is checked only when the deck declares nwell; bulk is not extracted, so well and substrate ties are not verified; no resistor-short, diode or multi-voltage-well handling for the 17 sky130 cells that do not match; transistor models are compared by type only, not flavour; no foundry SVRF decks or KLayout/Netgen cross-check"
       ]
     },
     {

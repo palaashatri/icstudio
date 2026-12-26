@@ -104,6 +104,40 @@ pub(crate) fn match_graphs(
         .enumerate()
         .map(|(index, name)| (name.as_str(), index))
         .collect();
+    let typed = |extracted: &ExtractedDevice, expected: &ExpectedDevice| {
+        compatible(extracted, expected)
+            && parameter_mismatch(extracted, expected, dbu_in_meters).is_none()
+    };
+    let parameters = crate::iso::Parameters {
+        width: &|device| extracted_width(device, dbu_in_meters),
+        length: &|device| extracted_length(device, dbu_in_meters),
+        close,
+        agrees: &typed,
+    };
+    // As drawn first, then with split series stacks joined.
+    let exact = [false, true].into_iter().find_map(|split| {
+        crate::iso::isomorphism(extraction, expected, &parameters, split)
+            .filter(|found| ports_reached(expected, found, &x_index))
+    });
+    if let Some(found) = exact {
+        return MatchOutcome {
+            matched: true,
+            matched_devices: e_devices.len(),
+            net_correspondence: found
+                .nets
+                .iter()
+                .map(|(&e, &x)| (e_nets[e].name.clone(), x_nets[x].clone()))
+                .collect(),
+            device_correspondence: found
+                .devices
+                .iter()
+                .enumerate()
+                .map(|(e, &x)| (e_devices[e].id.clone(), x_devices[x].name.clone()))
+                .collect(),
+            mismatches: Vec::new(),
+        };
+    }
+
     let mut mismatches = Mismatches::default();
     let mut map = NetMap::new(e_nets.len(), x_nets.len());
 
@@ -328,7 +362,9 @@ pub(crate) fn match_graphs(
         let Some(&x) = x_index.get(port.as_str()) else {
             continue;
         };
-        if map.x_to_e[x].is_none() {
+        // Bodies are not extracted, so a port that only biases them (a
+        // foundry cell's well and substrate pins) has no net to match.
+        if map.x_to_e[x].is_none() && !bulk_only(x_devices, port) {
             mismatches.push(Mismatch::new(
                 MismatchKind::NetMismatch,
                 format!("netlist port '{port}' has no corresponding extracted net"),
@@ -382,6 +418,36 @@ pub(crate) fn match_graphs(
         }
     }
 
+    // Votes can tie, and a label then wins silently: hold every paired
+    // device to the final correspondence before anything passes.
+    if mismatches.entries.is_empty() {
+        for (e, x) in pairing.iter().enumerate() {
+            let Some(x) = x else {
+                continue;
+            };
+            let wired = alignments(&e_devices[e], &x_devices[*x])
+                .into_iter()
+                .any(|alignment| {
+                    alignment.into_iter().all(|(e_terminal, x_terminal)| {
+                        let e_net = e_devices[e].terminals[e_terminal].1;
+                        let x_net = x_index[x_devices[*x].terminals[x_terminal].as_str()];
+                        map.e_to_x[e_net] == Some(x_net)
+                    })
+                });
+            if !wired {
+                mismatches.push(Mismatch::new(
+                    MismatchKind::NetMismatch,
+                    format!(
+                        "device '{}' is not connected as netlist device '{}'",
+                        e_devices[e].id, x_devices[*x].name
+                    ),
+                    Some(e_devices[e].to_json(e_nets)),
+                    Some(x_devices[*x].to_json()),
+                ));
+            }
+        }
+    }
+
     let all_paired = pairing.iter().all(Option::is_some)
         && x_devices
             .iter()
@@ -408,6 +474,35 @@ pub(crate) fn match_graphs(
         device_correspondence,
         mismatches: mismatches.entries,
     }
+}
+
+/// Whether every netlist port that needs a layout net has one.
+fn ports_reached(
+    expected: &ExpectedGraph,
+    found: &crate::iso::Isomorphism,
+    x_index: &BTreeMap<&str, usize>,
+) -> bool {
+    expected.ports.iter().all(|port| {
+        x_index.get(port.as_str()).is_none_or(|x| {
+            found.nets.values().any(|paired| paired == x) || bulk_only(&expected.devices, port)
+        })
+    })
+}
+
+/// Whether `net` connects to transistor bodies and to nothing else.
+fn bulk_only(devices: &[ExpectedDevice], net: &str) -> bool {
+    let mut bulk = false;
+    for device in devices {
+        for (index, terminal) in device.terminals.iter().enumerate() {
+            if terminal == net {
+                if device.kind != DeviceKind::Mosfet || index != 3 {
+                    return false;
+                }
+                bulk = true;
+            }
+        }
+    }
+    bulk
 }
 
 /// Whether two devices may be paired: the same class, and for a transistor
