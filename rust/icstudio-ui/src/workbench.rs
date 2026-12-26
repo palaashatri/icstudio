@@ -59473,10 +59473,12 @@ fn waveform_plot(
                 let color = waveform_family_color(
                     run_color_index.get(run_id.as_str()).copied().unwrap_or(0),
                 );
-                let screen_points: Vec<WaveformPoint> = points
-                    .iter()
-                    .map(|point| screen(point.0, point.1))
-                    .collect();
+                let screen_points = crate::waveform_view::decimate(
+                    points
+                        .iter()
+                        .map(|point| screen(point.0, point.1))
+                        .collect(),
+                );
                 if let [point] = screen_points.as_slice() {
                     plot = plot.child(
                         div()
