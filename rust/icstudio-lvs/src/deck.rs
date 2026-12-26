@@ -12,11 +12,15 @@
 //! - `label<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (a shape on this layer names a net)
 //! - `resistor<TAB>NAME<TAB>LAYER<TAB>DATATYPE<TAB>SHEET_OHMS`
 //! - `capacitor<TAB>NAME<TAB>LAYER<TAB>DATATYPE<TAB>FF_PER_UM2`
+//! - `nwell<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (a MOSFET channel inside it is
+//!   PMOS, outside it NMOS; without this line polarity is not checked)
+//! - `model<TAB>NAME<TAB>nmos|pmos` (the type of a netlist model; models
+//!   named `nmos` or `pmos` need no line)
 //!
 //! Blank lines are ignored. Names must be unique across all directives, and a
 //! layer/datatype pair may be bound to only one directive: a flattened shape is
 //! exactly one of conductor, contact, gate, diff, pdiffusion, ndiffusion,
-//! label, resistor, or capacitor. The two diffusion directives are optional
+//! label, resistor, capacitor, or nwell. The two diffusion directives are optional
 //! and additive: a deck without them compiles and extracts exactly as before
 //! (no diode devices), and a layer bound to one of them is diode material
 //! only, never MOSFET `diff`.
@@ -49,6 +53,33 @@ pub enum Role {
     Resistor,
     /// Capacitor marker: two-terminal device with areal capacitance.
     Capacitor,
+    /// N-well: a MOSFET channel inside it is PMOS, outside it NMOS.
+    Nwell,
+}
+
+/// Transistor type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Polarity {
+    Nmos,
+    Pmos,
+}
+
+impl Polarity {
+    /// Canonical spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Polarity::Nmos => "nmos",
+            Polarity::Pmos => "pmos",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "nmos" => Some(Polarity::Nmos),
+            "pmos" => Some(Polarity::Pmos),
+            _ => None,
+        }
+    }
 }
 
 impl Role {
@@ -64,6 +95,7 @@ impl Role {
             Role::Label => "label",
             Role::Resistor => "resistor",
             Role::Capacitor => "capacitor",
+            Role::Nwell => "nwell",
         }
     }
 }
@@ -237,6 +269,7 @@ pub struct LayerSpec {
 /// Compiled extraction deck: bindings in source order plus a geometry index.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RuleDeck {
+    models: BTreeMap<String, Polarity>,
     layers: Vec<LayerSpec>,
     index: BTreeMap<(u16, u16), usize>,
 }
@@ -297,11 +330,16 @@ impl RuleDeck {
                 "label" => Role::Label,
                 "resistor" => Role::Resistor,
                 "capacitor" => Role::Capacitor,
+                "nwell" => Role::Nwell,
+                "model" => {
+                    deck.compile_model(&fields, line_number)?;
+                    continue;
+                }
                 other => {
                     return Err(LvsError::line(
                         line_number,
                         format!(
-                            "unknown directive '{other}'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label, resistor, or capacitor"
+                            "unknown directive '{other}'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label, resistor, capacitor, nwell, or model"
                         ),
                     ));
                 }
@@ -312,6 +350,39 @@ impl RuleDeck {
             return Err(LvsError::line(1, format!("missing {HEADER} header")));
         }
         Ok(deck)
+    }
+
+    fn compile_model(&mut self, fields: &[&str], line: usize) -> Result<(), LvsError> {
+        if fields.len() != 3 {
+            return Err(LvsError::line(
+                line,
+                format!("model directive must have 3 fields, found {}", fields.len()),
+            ));
+        }
+        validate_name(fields[1], "model", line)?;
+        let polarity = Polarity::parse(fields[2]).ok_or_else(|| {
+            LvsError::line(
+                line,
+                format!("model polarity must be nmos or pmos, found '{}'", fields[2]),
+            )
+        })?;
+        // SPICE names are case-insensitive.
+        let name = fields[1].to_ascii_lowercase();
+        if self.models.insert(name, polarity).is_some() {
+            return Err(LvsError::line(
+                line,
+                format!("duplicate model '{}'", fields[1]),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The declared or self-describing (`nmos`/`pmos`) type of a model.
+    pub fn polarity(&self, model: &str) -> Option<Polarity> {
+        self.models
+            .get(&model.to_ascii_lowercase())
+            .copied()
+            .or_else(|| Polarity::parse(model))
     }
 
     fn compile_binding(
@@ -509,7 +580,7 @@ gate\tPOLY\t3\t0\ndiff\tNDIFF\t4\t0\nlabel\tPIN\t5\t0\n"
         let text = format!("{HEADER_LINE}\nfrobnicate\tM1\t1\t0\n");
         assert_eq!(
             RuleDeck::compile(&text).unwrap_err().0,
-            "line 2: unknown directive 'frobnicate'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label, resistor, or capacitor"
+            "line 2: unknown directive 'frobnicate'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label, resistor, capacitor, nwell, or model"
         );
         let text = format!("{HEADER_LINE}\nconductor\tM1\tx\t0\n");
         assert_eq!(

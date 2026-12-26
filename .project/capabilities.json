@@ -466,10 +466,11 @@
       "milestone": "M3",
       "evidence": [
         "rust/icstudio-lvs: exact orthogonal polygon net/device extraction, SI suffix parsing (#19), graph matching, mutation diagnosis, and JSON report round-trip (26c3e40)",
-        "icstudio-lvs/tests/engine.rs, polygon.rs, qualification.rs; GUI LVS inspector (#55) and MCP lvs.run (6/6 exercise harness)"
+        "icstudio-lvs/tests/engine.rs, polygon.rs, qualification.rs; GUI LVS inspector (#55) and MCP lvs.run (6/6 exercise harness)",
+        "icstudio-lvs/tests/polarity.rs: with an nwell layer in the deck, swapped or wrong-well transistors fail"
       ],
       "limitations": [
-        "Generic extraction rules over orthogonal geometry; no foundry SVRF decks or KLayout/Netgen cross-check"
+        "Generic extraction rules over orthogonal geometry; transistor type is checked only when the deck declares nwell; bulk is not extracted; no foundry SVRF decks or KLayout/Netgen cross-check"
       ]
     },
     {

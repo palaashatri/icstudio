@@ -48,6 +48,8 @@ pub struct ExpectedDevice {
     /// Model name (MOSFET, diode) or value text (R/C). Reported, never
     /// compared (see the module doc).
     pub model: String,
+    /// Transistor type, filled in when the deck checks polarity.
+    pub polarity: Option<crate::Polarity>,
     /// Terminal net names in SPICE order.
     pub terminals: Vec<String>,
     /// Channel width in meters, when `w` is given and parses.
@@ -134,6 +136,7 @@ impl ExpectedGraph {
                         name: instance.name.clone(),
                         kind: instance.kind,
                         model: instance.model_or_value.clone(),
+                        polarity: None,
                         terminals: instance.terminals.clone(),
                         width,
                         length,
@@ -155,6 +158,7 @@ impl ExpectedGraph {
                         name: instance.name.clone(),
                         kind: instance.kind,
                         model: instance.model_or_value.clone(),
+                        polarity: None,
                         terminals: instance.terminals.clone(),
                         width: None,
                         length: None,
@@ -178,6 +182,7 @@ impl ExpectedGraph {
                         name: instance.name.clone(),
                         kind: instance.kind,
                         model: instance.model_or_value.clone(),
+                        polarity: None,
                         terminals: instance.terminals.clone(),
                         width: None,
                         length: None,

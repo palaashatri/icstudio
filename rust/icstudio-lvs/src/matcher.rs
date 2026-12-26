@@ -182,7 +182,7 @@ pub(crate) fn match_graphs(
     order.sort_by_key(|&e| {
         let candidates = x_devices
             .iter()
-            .filter(|x| x.kind == e_devices[e].kind)
+            .filter(|x| compatible(&e_devices[e], x))
             .count();
         (candidates, e_devices[e].id.clone())
     });
@@ -410,6 +410,16 @@ pub(crate) fn match_graphs(
     }
 }
 
+/// Whether two devices may be paired: the same class, and for a transistor
+/// whose layout type is known, the same type.
+fn compatible(extracted: &ExtractedDevice, expected: &ExpectedDevice) -> bool {
+    extracted.kind == expected.kind
+        && (extracted.kind != DeviceKind::Mosfet
+            || extracted.model.as_deref().is_none_or(|layout| {
+                expected.polarity.map(crate::Polarity::as_str) == Some(layout)
+            }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search(
     e_devices: &[ExtractedDevice],
@@ -446,7 +456,7 @@ fn search(
     }
     let e = order[depth];
     for (x, candidate) in x_devices.iter().enumerate() {
-        if used[x] || candidate.kind != e_devices[e].kind {
+        if used[x] || !compatible(&e_devices[e], candidate) {
             continue;
         }
         let pair = pair_score(&e_devices[e], candidate, x_index, map, dbu_in_meters);
@@ -804,6 +814,7 @@ mod tests {
                 name: "D1".to_string(),
                 kind: DeviceKind::Diode,
                 model: "dmod".to_string(),
+                polarity: None,
                 terminals: vec!["a".to_string(), "k".to_string()],
                 width: None,
                 length: None,
@@ -897,6 +908,7 @@ mod tests {
                 name: "R1".to_string(),
                 kind: DeviceKind::Resistor,
                 model: "1k".to_string(),
+                polarity: None,
                 terminals: vec!["x".to_string(), "y".to_string()],
                 width: None,
                 length: None,
@@ -946,6 +958,7 @@ mod tests {
             name: "M1".to_string(),
             kind: DeviceKind::Mosfet,
             model: "nmos".to_string(),
+            polarity: None,
             terminals: vec![
                 "d".to_string(),
                 "g".to_string(),
@@ -980,6 +993,7 @@ mod tests {
             name: "R1".to_string(),
             kind: DeviceKind::Resistor,
             model: "1k".to_string(),
+            polarity: None,
             terminals: vec!["a".to_string(), "b".to_string()],
             width: None,
             length: None,

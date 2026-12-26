@@ -36,7 +36,7 @@ use icstudio_netlist::DeviceKind;
 use icstudio_project::{Geometry, Layout, Rect, Transform};
 
 use crate::LvsError;
-use crate::deck::{Role, RuleDeck};
+use crate::deck::{Polarity, Role, RuleDeck};
 use crate::report::{Mismatch, MismatchKind};
 
 /// Length of one micrometre in metres, the unit of deck densities.
@@ -1584,7 +1584,7 @@ fn build(
     let mut shape_node: Vec<Option<usize>> = vec![None; shapes.len()];
     for (index, shape) in shapes.iter().enumerate() {
         match role_of(index) {
-            Role::Label | Role::Resistor | Role::Capacitor => {}
+            Role::Label | Role::Resistor | Role::Capacitor | Role::Nwell => {}
             Role::Diff | Role::PDiffusion | Role::NDiffusion => {
                 // MOSFET diffusion is cut by gates; diode material is cut by
                 // the opposite material, leaving only its exclusive region
@@ -2015,7 +2015,29 @@ fn build(
             b.diff,
         ))
     });
+    let wells: Vec<&ExactGeom> = (0..shapes.len())
+        .filter(|index| role_of(*index) == Role::Nwell)
+        .map(|index| &shapes[index].geom)
+        .collect();
+    let checks_polarity = !deck.indices(Role::Nwell).is_empty();
     for (index, seed) in seeds.into_iter().enumerate() {
+        let polarity = if checks_polarity {
+            let polarity = channel_polarity(seed.channel, &wells)?;
+            if polarity.is_none() {
+                conflicts.push(Mismatch::new(
+                    MismatchKind::ParameterMismatch,
+                    format!(
+                        "transistor M{index} at {} lies across the n-well edge",
+                        rect_text(&seed.channel)
+                    ),
+                    Some(format!("{{\"channel\":{}}}", rect_json(&seed.channel))),
+                    None,
+                ));
+            }
+            polarity
+        } else {
+            None
+        };
         devices.push(ExtractedDevice {
             id: format!("M{index}"),
             kind: DeviceKind::Mosfet,
@@ -2028,7 +2050,7 @@ fn build(
             ],
             width_dbu: Some(seed.width),
             length_dbu: Some(seed.length),
-            model: None,
+            model: polarity.map(|polarity| polarity.as_str().to_string()),
             value: None,
         });
     }
@@ -2449,6 +2471,34 @@ fn shape_area_fraction(geom: &ExactGeom, bounds: Rect) -> Result<Fraction, LvsEr
             abs_doubled.div(Fraction::TWO).map_err(geom_err)
         }
     }
+}
+
+/// PMOS when the n-wells cover the whole channel, NMOS when they cover none
+/// of it, `None` when they cover part.
+fn channel_polarity(channel: Rect, wells: &[&ExactGeom]) -> Result<Option<Polarity>, LvsError> {
+    let pieces = |geom: &ExactGeom| {
+        geom.as_rational_pieces().ok_or_else(|| {
+            LvsError("an n-well drawn as a slanted path cannot be measured".to_string())
+        })
+    };
+    let mut well_pieces = Vec::new();
+    for well in wells {
+        well_pieces.extend(pieces(well)?);
+    }
+    if well_pieces.is_empty() {
+        return Ok(Some(Polarity::Nmos));
+    }
+    let channel_pieces = pieces(&ExactGeom::Rect(channel))?;
+    Ok(
+        match union_intersection_area_and_bounds(&[&channel_pieces, &well_pieces])? {
+            None => Some(Polarity::Nmos),
+            Some((area, _)) if area.is_zero() => Some(Polarity::Nmos),
+            Some((area, _)) if area == Fraction::from_i128(rect_area(channel)) => {
+                Some(Polarity::Pmos)
+            }
+            Some(_) => None,
+        },
+    )
 }
 
 /// Length of the closed-interval intersection of two 1-D extents.

@@ -17,16 +17,24 @@ contact<TAB>NAME<TAB>LAYER<TAB>DATATYPE
 gate<TAB>NAME<TAB>LAYER<TAB>DATATYPE
 diff<TAB>NAME<TAB>LAYER<TAB>DATATYPE
 label<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+nwell<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+model<TAB>NAME<TAB>nmos|pmos
 
 - The header must be the first non-blank line, with exactly 2 fields; the
   version is a decimal u32 and must be 1. A second header line is an explicit
   error.
-- Every directive has exactly 4 fields. LAYER / DATATYPE are decimal
-  0..=65535.
+- Every layer directive above has exactly 4 fields. LAYER / DATATYPE are
+  decimal 0..=65535.
+- nwell is optional. With it, a MOSFET channel wholly inside the well is PMOS,
+  one wholly outside is NMOS, one across its edge is a mismatch, and each
+  netlist MOSFET must have the same type. A netlist model's type comes from a
+  `model` line (3 fields, names compared case-insensitively) or from being
+  named `nmos` or `pmos`; any other model is a mismatch. Without nwell,
+  transistor type is not checked.
 - Names are non-empty printable ASCII without whitespace (every byte in
   0x21..=0x7E) and are unique across all directives.
 - A layer/datatype pair may be bound to only one directive: a flattened shape
-  is exactly one of conductor, contact, gate, diff, or label.
+  is exactly one of conductor, contact, gate, diff, label, or nwell.
 
 Ordering: bindings keep source order; a (layer, datatype) index resolves them.
 
@@ -37,11 +45,15 @@ Documented deck errors
 - `ICSTUDIO_LVS header must have 2 fields, found {n}`
 - `invalid deck version '{value}'; expected 1`
 - `unsupported deck version {n}; expected 1`
-- `unknown directive '{directive}'; expected conductor, contact, gate, diff, or label`
+- `unknown directive '{directive}'; expected conductor, contact, gate, diff, pdiffusion, ndiffusion, label,
+  resistor, capacitor, nwell, or model`
 - `{role} directive must have 4 fields, found {n}`
 - `{role} name must not be empty`
 - `{role} name '{name}' must be printable ASCII without whitespace`
 - `duplicate layer name '{name}'`
+- `model directive must have 3 fields, found {n}`
+- `model polarity must be nmos or pmos, found '{text}'`
+- `duplicate model '{name}'`
 - `layer/datatype {layer}/{datatype} is already bound to {role} '{name}'`
 - `invalid layer number '{text}'; expected 0..=65535`
 - `invalid datatype '{text}'; expected 0..=65535`

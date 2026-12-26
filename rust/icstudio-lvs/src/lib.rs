@@ -53,6 +53,13 @@
 //! `bulk` terminal is not extracted (no body-contact geometry is modelled);
 //! the netlist's bulk net is left unconstrained during matching.
 //!
+//! When the deck declares an `nwell` layer, a channel the wells cover is
+//! PMOS, one they miss is NMOS, one they partly cover is a mismatch, and a
+//! netlist transistor only pairs with a layout transistor of its type. The
+//! netlist type comes from a deck `model` line or a model named `nmos` or
+//! `pmos`; any other model is a mismatch. Without `nwell`, type is not
+//! checked.
+//!
 //! A resistor is one shape on a `resistor` layer. Its longer axis is the
 //! length `L` and the shorter axis the width `W` (ties along X). The two end
 //! terminals are the nearest touching shapes at or beyond each end edge, and
@@ -158,7 +165,7 @@ mod matcher;
 mod netlist;
 mod report;
 
-pub use deck::{HEADER, LayerSpec, Role, RuleDeck, VERSION, lvs_deck_text_from_calma};
+pub use deck::{HEADER, LayerSpec, Polarity, Role, RuleDeck, VERSION, lvs_deck_text_from_calma};
 pub use extract::{ExtractedDevice, ExtractedNet, Extraction, TerminalRole, extract};
 pub use matcher::PARAMETER_TOLERANCE;
 pub use netlist::{ExpectedDevice, ExpectedGraph, parse_si};
@@ -196,9 +203,30 @@ impl From<LayoutError> for LvsError {
 /// Runs LVS: extract the layout, convert the netlist top circuit, and match.
 pub fn run(layout: &Layout, netlist: &Netlist, deck: &RuleDeck) -> Result<LvsReport, LvsError> {
     let extraction = extract(layout, deck)?;
-    let expected = ExpectedGraph::from_netlist(netlist)?;
+    let mut expected = ExpectedGraph::from_netlist(netlist)?;
+    let mut unknown = Vec::new();
+    if !deck.indices(Role::Nwell).is_empty() {
+        for device in &mut expected.devices {
+            if device.kind != icstudio_netlist::DeviceKind::Mosfet {
+                continue;
+            }
+            device.polarity = deck.polarity(&device.model);
+            if device.polarity.is_none() {
+                unknown.push(Mismatch::new(
+                    MismatchKind::ParameterMismatch,
+                    format!(
+                        "netlist device '{}': model '{}' has no declared polarity; add a deck line 'model<TAB>{}<TAB>nmos|pmos'",
+                        device.name, device.model, device.model
+                    ),
+                    None,
+                    Some(device.to_json()),
+                ));
+            }
+        }
+    }
     let outcome = matcher::match_graphs(&extraction, &expected, layout.dbu_in_meters);
     let mut mismatches = extraction.conflicts;
+    mismatches.extend(unknown);
     mismatches.extend(outcome.mismatches);
     Ok(LvsReport {
         layout: layout.name.clone(),
