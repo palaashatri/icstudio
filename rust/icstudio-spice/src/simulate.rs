@@ -1765,8 +1765,8 @@ impl SimulationRequest {
 ///
 /// - the initial step is the requested transient `time_step` (clamped by the
 ///   adaptive controller to `[min_step, max_step]` below);
-/// - `max_step` is the whole `stop_time`, so the controller may coarsen up to
-///   (but never past) the end of the run;
+/// - `max_step` is the smaller of `time_step` and a fiftieth of `stop_time`
+///   (SPICE's default `tmax`), so error control only ever refines;
 /// - `min_step` is one millionth of the smaller of `time_step` and
 ///   `stop_time`, which bounds how far below the requested resolution the
 ///   controller can refine before it reports exhaustion instead of looping;
@@ -1788,7 +1788,10 @@ pub fn adaptive_options_for_accuracy(
         // Loosened by 1e5 and clamped to [1e-4, 1e-3] A: see the doc above.
         abstol: (settings.abstol * 1e5).clamp(1e-4, 1e-3),
         min_step: time_step.min(stop_time) * 1e-6,
-        max_step: stop_time,
+        // SPICE's default `tmax`. Longer steps over a quiet stretch damp an
+        // instability (an oscillator leaving its balance point) out of
+        // existence, since the integrator is stable where the circuit is not.
+        max_step: time_step.min(stop_time / 50.0),
         max_steps: defaults.max_steps,
     }
 }

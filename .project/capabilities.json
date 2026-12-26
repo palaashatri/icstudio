@@ -324,6 +324,7 @@
       "tier": 0,
       "milestone": "M3",
       "evidence": [
+        "2026-12-26: a five-stage ring oscillator from a hierarchical netlist file oscillates rail to rail (icstudio-spice/tests/solver_adaptive.rs); adaptive steps are now capped at min(tstep, tstop/50)",
         "icstudio-spice Analysis::Tran with LTE-controlled adaptive timestep default, step-cutting Newton recovery, SparseLU default, and pulse/pwl/sine sources (7ecf9da)",
         "icstudio-spice/tests/adaptive.rs, waveform_source.rs, robustness.rs (clocked NAND DFF & 9-NAND full adder), and exercise-harness 6/6 pass at 0a5807d"
       ],

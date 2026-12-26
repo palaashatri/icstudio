@@ -177,3 +177,25 @@ fn a_bad_multiplier_is_an_error() {
     .unwrap_err();
     assert!(error.0.contains("m=0"), "{}", error.0);
 }
+
+#[test]
+fn a_hierarchical_netlist_is_flattened_and_unknown_blocks_are_refused() {
+    let deck = RuleDeck::compile(DECK).unwrap();
+    let netlist = parse_cdl(
+        ".SUBCKT TOP A Y VGND\nXa Y A VGND / finger\nXb Y A VGND / finger\n.ENDS TOP\n\
+         .SUBCKT finger d g s\nMM1 d g s s nfet w=0.1 l=0.01\n.ENDS finger\n",
+    )
+    .unwrap();
+    let report = run_scaled(&layout(named()), &netlist, &deck, 1e-6).unwrap();
+    assert!(report.matched, "{report:?}");
+    assert_eq!(report.expected_devices, 2);
+
+    // A block with no definition must not be skipped.
+    let netlist = parse_cdl(
+        ".SUBCKT top A Y VGND\nMM1 Y A VGND VGND nfet m=2 w=0.1 l=0.01\n\
+         XI Y A VGND / missing\n.ENDS top\n",
+    )
+    .unwrap();
+    let error = run_scaled(&layout(named()), &netlist, &deck, 1e-6).unwrap_err();
+    assert!(error.0.contains("unknown subcircuit 'missing'"), "{error}");
+}

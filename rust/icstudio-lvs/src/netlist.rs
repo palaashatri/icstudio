@@ -111,14 +111,23 @@ pub struct ExpectedGraph {
 }
 
 impl ExpectedGraph {
-    /// Builds the comparison graph of the netlist's top circuit.
+    /// Builds the comparison graph of the netlist's top circuit, with its
+    /// subcircuits flattened.
     pub fn from_netlist(netlist: &Netlist) -> Result<Self, LvsError> {
-        let circuit = netlist.circuits().get(netlist.top()).ok_or_else(|| {
-            LvsError(format!(
-                "netlist top circuit '{}' does not exist",
-                netlist.top()
-            ))
-        })?;
+        Self::from_circuit(netlist, netlist.top())
+    }
+
+    /// [`ExpectedGraph::from_netlist`] for the circuit named `top`.
+    pub fn from_circuit(netlist: &Netlist, top: &str) -> Result<Self, LvsError> {
+        if !netlist.circuits().contains_key(top) {
+            return Err(LvsError(format!(
+                "netlist top circuit '{top}' does not exist"
+            )));
+        }
+        let flat = netlist
+            .flatten_from(top)
+            .map_err(|error| LvsError(error.to_string()))?;
+        let circuit = &flat.circuits()[top];
         let mut devices = Vec::new();
         for instance in circuit.instances().values() {
             match instance.kind {
@@ -199,9 +208,15 @@ impl ExpectedGraph {
                         value: None,
                     });
                 }
-                // Sources are stimuli and subcircuits must be flattened
-                // already.
-                DeviceKind::VoltageSource | DeviceKind::CurrentSource | DeviceKind::Subcircuit => {}
+                // Sources are stimuli.
+                DeviceKind::VoltageSource | DeviceKind::CurrentSource => {}
+                // Silently dropping a block would let a layout without it pass.
+                DeviceKind::Subcircuit => {
+                    return Err(LvsError(format!(
+                        "instance '{}' calls unknown subcircuit '{}'",
+                        instance.name, instance.model_or_value
+                    )));
+                }
             }
         }
         Ok(ExpectedGraph {

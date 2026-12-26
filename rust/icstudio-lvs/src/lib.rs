@@ -222,7 +222,13 @@ pub fn run_scaled(
     scale: f64,
 ) -> Result<LvsReport, LvsError> {
     let extraction = extract(layout, deck)?;
-    let mut expected = ExpectedGraph::from_netlist(netlist)?;
+    // As foundry netlist files do, prefer the circuit named like the cell.
+    let top = if netlist.circuits().contains_key(&layout.top) {
+        &layout.top
+    } else {
+        netlist.top()
+    };
+    let mut expected = ExpectedGraph::from_circuit(netlist, top)?;
     for device in &mut expected.devices {
         device.width = device.width.map(|width| width * scale);
         device.length = device.length.map(|length| length * scale);

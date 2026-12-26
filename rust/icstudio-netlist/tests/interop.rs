@@ -425,3 +425,31 @@ fn spectre_malformed_inputs_name_the_line() {
         "{outside}"
     );
 }
+
+#[test]
+fn flattening_prefixes_inner_names_and_rejects_recursion_and_port_errors() {
+    let netlist = icstudio_netlist::SpiceParser::parse(
+        "t\n.subckt top a\nX1 a 0 pair\n.ends\n\
+         .subckt pair p q\nR1 p mid 1k\nR2 mid q 1k\n.ends\n",
+    )
+    .unwrap();
+    let flat = netlist.flatten().unwrap();
+    let top = &flat.circuits()["top"];
+    assert_eq!(top.instances()["X1.R1"].terminals, ["a", "X1.mid"]);
+    assert_eq!(top.instances()["X1.R2"].terminals, ["X1.mid", "0"]);
+    assert_eq!(flat.circuits().len(), 1);
+
+    for (text, message) in [
+        ("t\n.subckt top a b\nX1 a b top\n.ends\n", "nest deeper"),
+        (
+            "t\n.subckt top a\nX1 a a a one\n.ends\n.subckt one p\nR1 p 0 1k\n.ends\n",
+            "has 1 ports",
+        ),
+    ] {
+        let error = icstudio_netlist::SpiceParser::parse(text)
+            .unwrap()
+            .flatten()
+            .unwrap_err();
+        assert!(error.0.contains(message), "{error}");
+    }
+}

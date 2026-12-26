@@ -417,6 +417,9 @@ fn build_circuit(
     netlist
         .validate()
         .map_err(|error| SimError(error.to_string()))?;
+    let netlist = netlist
+        .flatten()
+        .map_err(|error| SimError(error.to_string()))?;
     let top = netlist
         .circuits()
         .get(netlist.top())
