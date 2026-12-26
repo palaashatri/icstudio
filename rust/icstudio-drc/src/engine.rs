@@ -66,6 +66,7 @@
 //! never wrapped.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use icstudio_geometry::{
     Fraction, PathGeometry, Polygon, Rect as ExactRect, SquaredDistance,
@@ -73,7 +74,8 @@ use icstudio_geometry::{
 };
 use icstudio_project::{Geometry, Layout, Rect, Transform};
 
-use crate::deck::{LayerSpec, Rule, RuleDeck, RuleKind};
+use crate::deck::{DERIVED_LAYER, DeriveOp, LayerSpec, Rule, RuleDeck, RuleKind};
+use crate::derived;
 use crate::{DrcError, DrcReport, Violation};
 
 /// One boundary edge as its two endpoints.
@@ -150,7 +152,9 @@ struct FlatShape {
 /// are sorted deterministically by rule, marker coordinates, then cell.
 pub fn run(layout: &Layout, deck: &RuleDeck) -> Result<DrcReport, DrcError> {
     layout.validate()?;
-    let shapes = flatten(layout)?;
+    let mut shapes = flatten(layout)?;
+    let drawn_shapes = shapes.len();
+    derive_layers(layout, deck, &mut shapes)?;
     let mut violations = Vec::new();
     // Spacing-table cells are looked up together per unordered layer pair,
     // so the group is checked once (at its first cell) rather than once
@@ -163,6 +167,7 @@ pub fn run(layout: &Layout, deck: &RuleDeck) -> Result<DrcReport, DrcError> {
             RuleKind::MinSpacing => check_min_spacing(rule, &shapes, &mut violations)?,
             RuleKind::Enclosure => check_enclosure(rule, &shapes, &mut violations)?,
             RuleKind::MinArea => check_min_area(rule, &shapes, &mut violations)?,
+            RuleKind::Empty => check_empty(rule, &shapes, &mut violations)?,
             RuleKind::SpacingTable => {
                 let group = spacing_table_group_key(rule);
                 if !spacing_table_groups_done.insert(group.clone()) {
@@ -185,8 +190,95 @@ pub fn run(layout: &Layout, deck: &RuleDeck) -> Result<DrcReport, DrcError> {
         layout: layout.name.clone(),
         violations,
         checked_rules: deck.rules.len(),
-        checked_shapes: shapes.len(),
+        checked_shapes: drawn_shapes,
     })
+}
+
+/// Appends the geometry of every derived layer, in deck order.
+fn derive_layers(
+    layout: &Layout,
+    deck: &RuleDeck,
+    shapes: &mut Vec<FlatShape>,
+) -> Result<(), DrcError> {
+    if !deck.derived.is_empty() && shapes.iter().any(|shape| shape.layer == DERIVED_LAYER) {
+        return Err(DrcError(format!(
+            "layout uses layer {DERIVED_LAYER}, which is reserved for derived layers"
+        )));
+    }
+    for derivation in &deck.derived {
+        let mut inputs = Vec::new();
+        for spec in &derivation.inputs {
+            let mut rects = Vec::new();
+            for shape in shapes.iter().filter(|shape| on(shape, spec)) {
+                // Set operations would silently drop it, hiding the shape
+                // from every rule on the derived layer.
+                let bounds = shape.geometry.bounds()?;
+                if bounds.min_x == bounds.max_x || bounds.min_y == bounds.max_y {
+                    return Err(DrcError(format!(
+                        "derived layer '{}' needs geometry with area; cell '{}' has a \
+                         zero-area shape on layer '{}'",
+                        derivation.layer.name, shape.cell, spec.name
+                    )));
+                }
+                let pieces = decompose_shape_scaled(&shape.geometry, 1)?.ok_or_else(|| {
+                    DrcError(format!(
+                        "derived layer '{}' needs orthogonal geometry with even path widths; \
+                         cell '{}' has other geometry on layer '{}'",
+                        derivation.layer.name, shape.cell, spec.name
+                    ))
+                })?;
+                rects.extend(pieces);
+            }
+            inputs.push(rects);
+        }
+        let a = inputs.first().ok_or_else(|| {
+            DrcError(format!(
+                "derived layer '{}' has no input layer",
+                derivation.layer.name
+            ))
+        })?;
+        let b = inputs.get(1).map(Vec::as_slice).unwrap_or(&[]);
+        let result = match derivation.op {
+            DeriveOp::And => derived::combine(a, b, |a, b| a && b),
+            DeriveOp::Or => derived::combine(a, b, |a, b| a || b),
+            DeriveOp::Not => derived::combine(a, b, |a, b| a && !b),
+            DeriveOp::Xor => derived::combine(a, b, |a, b| a != b),
+            DeriveOp::Size(by) => derived::size(a, by)?,
+        };
+        shapes.extend(result.into_iter().map(|rect| FlatShape {
+            layer: derivation.layer.layer,
+            datatype: derivation.layer.datatype,
+            geometry: ShapeGeometry::Rect(rect),
+            cell: layout.top.clone(),
+        }));
+    }
+    Ok(())
+}
+
+/// Reports every connected region on a layer that must stay empty.
+fn check_empty(
+    rule: &Rule,
+    shapes: &[FlatShape],
+    out: &mut Vec<Violation>,
+) -> Result<(), DrcError> {
+    let spec = &rule.layers[0];
+    let members: Vec<usize> = shapes
+        .iter()
+        .enumerate()
+        .filter(|(_, shape)| on(shape, spec))
+        .map(|(index, _)| index)
+        .collect();
+    for component in connected_components(shapes, &members)? {
+        out.push(Violation {
+            rule: rule.name.clone(),
+            kind: rule.kind,
+            layers: vec![spec.clone()],
+            marker: component_bounds(shapes, &component)?,
+            cell: shapes[component[0]].cell.clone(),
+            message: format!("empty: geometry on layer {} is not allowed", spec.name),
+        });
+    }
+    Ok(())
 }
 
 fn flatten(layout: &Layout) -> Result<Vec<FlatShape>, DrcError> {
@@ -1332,6 +1424,8 @@ fn check_min_spacing(
             component_of.insert(index, id);
         }
     }
+    // Merged cover of each component, built once when a notch first needs it.
+    let mut covers: BTreeMap<usize, Option<(Vec<Rect>, i64)>> = BTreeMap::new();
     for (index, a) in shapes.iter().enumerate() {
         for (offset, b) in shapes[index + 1..].iter().enumerate() {
             let other = index + 1 + offset;
@@ -1349,6 +1443,21 @@ fn check_min_spacing(
                 && component_of.get(&index) == component_of.get(&other);
             if merged && distance_is_zero(&distance)? {
                 continue;
+            }
+            // Two pieces of one region are only a notch when something
+            // between them is actually empty.
+            if merged {
+                let id = component_of[&index];
+                let cover = match covers.entry(id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(
+                        decompose_orthogonal_component(shapes, &components[id])?
+                            .map(|(rects, scale)| (derived::combine(&rects, &[], |a, _| a), scale)),
+                    ),
+                };
+                if gap_is_filled(cover.as_ref(), a, b, rule.value)? {
+                    continue;
+                }
             }
             let marker = spacing_marker(a.geometry.bounds()?, b.geometry.bounds()?, rule.value);
             out.push(Violation {
@@ -1372,6 +1481,49 @@ fn check_min_spacing(
         }
     }
     Ok(())
+}
+
+/// Whether two shapes of one merged orthogonal region have only that region
+/// between them wherever they come within `value` of each other.
+fn gap_is_filled(
+    cover: Option<&(Vec<Rect>, i64)>,
+    a: &FlatShape,
+    b: &FlatShape,
+    value: i64,
+) -> Result<bool, DrcError> {
+    let Some((rects, scale)) = cover else {
+        return Ok(false);
+    };
+    let (Some(a), Some(b)) = (
+        decompose_shape_scaled(&a.geometry, *scale)?,
+        decompose_shape_scaled(&b.geometry, *scale)?,
+    ) else {
+        return Ok(false);
+    };
+    // The gap between two intervals, or their overlap when they have one.
+    let between = |a: (i64, i64), b: (i64, i64)| {
+        let (x, y) = (a.0.max(b.0), a.1.min(b.1));
+        (x.min(y), x.max(y), (i128::from(x) - i128::from(y)).max(0))
+    };
+    let limit = i128::from(value).saturating_mul(i128::from(*scale));
+    let limit = limit.saturating_mul(limit);
+    Ok(a.iter().all(|a| {
+        b.iter().all(|b| {
+            let (min_x, max_x, dx) = between((a.min_x, a.max_x), (b.min_x, b.max_x));
+            let (min_y, max_y, dy) = between((a.min_y, a.max_y), (b.min_y, b.max_y));
+            let apart = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+            apart >= limit
+                || rect_union_covers(
+                    rects,
+                    Rect {
+                        min_x,
+                        min_y,
+                        max_x,
+                        max_y,
+                    },
+                )
+        })
+    }))
 }
 
 /// Unordered layer-pair key of a `spacing_table` cell, for grouping the

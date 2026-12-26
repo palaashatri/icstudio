@@ -10,6 +10,9 @@
 //! rule<TAB>M1.ENCLOSE<TAB>enclosure<TAB>M2<TAB>M1<TAB>10
 //! rule<TAB>M1.SPACE_TABLE.0.1<TAB>spacing_table<TAB>M1<TAB>M1<TAB>0<TAB>3000<TAB>280
 //! rule<TAB>M1.MINAREA<TAB>min_area<TAB>M1<TAB>14400
+//! derive<TAB>GATE<TAB>and<TAB>POLY<TAB>DIFF
+//! derive<TAB>WIDE<TAB>size<TAB>M1<TAB>-50
+//! rule<TAB>NO.BARE.DIFF<TAB>empty<TAB>BARE
 //! ```
 //!
 //! The engine flattens the hierarchy into absolute shapes, applying every
@@ -24,10 +27,11 @@
 //! geometric checks over public GDSII concepts.
 
 mod deck;
+mod derived;
 mod engine;
 mod report;
 
-pub use deck::{LayerSpec, Rule, RuleDeck, RuleKind};
+pub use deck::{DERIVED_LAYER, Derivation, DeriveOp, LayerSpec, Rule, RuleDeck, RuleKind};
 pub use engine::run;
 pub use report::{DrcReport, Violation};
 
