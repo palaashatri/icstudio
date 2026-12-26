@@ -554,3 +554,19 @@ fn enclosure_of_a_degenerate_via_is_not_vacuously_true() {
         "a via segment outside the metal must be reported"
     );
 }
+
+#[test]
+fn a_zero_width_rule_ignores_corner_contact() {
+    let squares = vec![
+        rect_shape(1, 0, 0, 0, 10, 10),
+        rect_shape(1, 0, 10, 10, 20, 20),
+    ];
+    let layout = layout("PINCH", "TOP", vec![cell("TOP", squares, vec![])]);
+    let deck = RuleDeck::compile(&format!(
+        "{}layer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t0\n",
+        header()
+    ))
+    .unwrap();
+    let report = run(&layout, &deck).unwrap();
+    assert!(report.violations.is_empty(), "{:?}", report.violations);
+}

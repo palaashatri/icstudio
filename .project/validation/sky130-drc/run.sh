@@ -6,7 +6,9 @@ set -eu
 CLI=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$2
-for source in $(find "$WORK/pdk/cells" -name '*.gds' | sort); do
+find "$WORK/pdk/cells" -name '*.gds' | sort >"$WORK/cells.list"
+while IFS= read -r source; do
     "$CLI" drc run --path "$WORK/project" --layout "$(basename "$source" .gds)" --rules "$HERE/sky130-subset.drc"
     echo
-done | python3 -I "$HERE/tally.py"
+done <"$WORK/cells.list" >"$WORK/drc.out"
+python3 -I "$HERE/tally.py" <"$WORK/drc.out"

@@ -4,13 +4,14 @@ ICStudio layout format, version 1
 Scope: the hierarchical layout model and its GDSII stream encoding, plus the
 durable layout store files.
 Non-scope: schematic, project metadata, DRC/LVS/PEX results, and GDSII
-records outside the documented subset (TEXT, NODE, AREF, BOX, properties on
+records outside the documented subset (NODE, AREF, BOX, properties on
 shapes, ...). The reader rejects unknown records instead of ignoring them.
 
 Model
 -----
 Layout        { name, dbu_in_meters: f64, top, cells: BTreeMap<name, LayoutCell> }
-LayoutCell    { name, shapes: [LayoutShape], instances: [Instance] }
+LayoutCell    { name, shapes: [LayoutShape], instances: [Instance], labels: [LayoutLabel] }
+LayoutLabel   { layer, texttype, position, text }  # TEXT: one XY point; STRING 1..512 printable bytes
 LayoutShape   { layer: u16, datatype: u16, geometry }
 Geometry      = Rectangle(Rect) | Path { points: [(i64,i64)], width: i64 }
               | Polygon([(i64,i64)])

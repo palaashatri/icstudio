@@ -21500,12 +21500,16 @@ fn load_lvs_netlist(
         parse_netlist_text(&text)
     }
     .map_err(|error| CliError::Failure(format!("invalid netlist '{spec}': {error}")))?;
+    // The same bytes mean different circuits to the two parsers.
+    let dialect: &[u8] = if is_cdl { b"\0cdl" } else { b"\0spice" };
     let name = resolved
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("netlist")
         .to_string();
-    Ok((name, text.into_bytes(), netlist))
+    let mut identity = text.into_bytes();
+    identity.extend_from_slice(dialect);
+    Ok((name, identity, netlist))
 }
 
 fn lvs_run_identity(

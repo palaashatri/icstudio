@@ -13,11 +13,18 @@ if [ ! -d "$WORK/pdk/.git" ]; then
     git -C "$WORK/pdk" fetch -q --depth 1 "$REPO" "$COMMIT"
     git -C "$WORK/pdk" checkout -q FETCH_HEAD
 fi
+# A reused directory must hold exactly the pinned corpus.
+[ "$(git -C "$WORK/pdk" rev-parse HEAD)" = "$COMMIT" ] &&
+    [ -z "$(git -C "$WORK/pdk" status --porcelain -- cells)" ] || {
+    echo "$WORK/pdk is not a clean checkout of $COMMIT" >&2
+    exit 1
+}
 rm -rf "$WORK/project"
 "$CLI" project create --path "$WORK/project" --name sky130 >/dev/null
 ok=0
 bad=0
-for source in $(find "$WORK/pdk/cells" -name '*.gds' | sort); do
+find "$WORK/pdk/cells" -name '*.gds' | sort >"$WORK/cells.list"
+while IFS= read -r source; do
     name=$(basename "$source" .gds)
     rm -f "$WORK/out.gds"
     if "$CLI" layout import --path "$WORK/project" --name "$name" --input "$source" --format gds >/dev/null &&
@@ -28,6 +35,6 @@ for source in $(find "$WORK/pdk/cells" -name '*.gds' | sort); do
         bad=$((bad + 1))
         echo "FAIL $name"
     fi
-done
+done <"$WORK/cells.list"
 echo "identical=$ok failed=$bad"
 [ "$bad" -eq 0 ] && [ "$ok" -gt 0 ]

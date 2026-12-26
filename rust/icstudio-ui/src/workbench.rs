@@ -9918,7 +9918,8 @@ fn console_params_with_argv(params_json: &str, argv: &[String]) -> String {
 /// same recovery [`parse_simulate_corners_temperature`] documents;
 /// subtracting 273.15 from kelvin would drift values such as
 /// `20.1` and desynchronise the replayed run identity). The GUI
-/// offers only Op/Tran (no DC/AC/noise controls, no persist), so
+/// offers only Op/Tran (no DC/AC/noise controls; the caller appends
+/// `--persist`), so
 /// those forms are the whole argv; the transient stop/step tokens
 /// are the shared tran fields' validated trimmed texts (see
 /// [`tran_replay_token`]: this test-only wrapper passes blanks, so
@@ -27015,43 +27016,48 @@ impl Workbench {
             .or_else(|| pxf_fields.as_ref().map(|fields| fields.7))
             .or_else(|| pnoise_fields.as_ref().map(|fields| fields.9))
             .unwrap_or(false);
-        let console_params = console_params_with_argv(
-            &console_params,
-            &simulate_replay_argv_with_dc_ac_noise_and_autonomous(
-                &root,
-                &name,
-                &controls,
-                &overrides,
-                temperature_k,
-                &temperature_text,
-                &pss_period_text,
-                &pss_time_step_text,
-                &hb_harmonics_text,
-                &dc_source_text,
-                &dc_start_text,
-                &dc_stop_text,
-                &dc_step_text,
-                &ac_start_text,
-                &ac_stop_text,
-                &ac_points_text,
-                &noise_start_text,
-                &noise_stop_text,
-                &noise_points_text,
-                &noise_output_text,
-                &noise_input_text,
-                &structural_registry_text,
-                &structural_pack_text,
-                &tran_stop_text,
-                &tran_step_text,
-                &pac_input_text,
-                &pxf_inputs_text,
-                &trajectory_steps_text,
-                &pnoise_output_text,
-                &pnoise_input_text,
-                &pnoise_sideband_text,
-                replay_autonomous,
-            ),
+        let persist = self
+            .schematic
+            .as_ref()
+            .is_some_and(|canvas| canvas.simulation_persist);
+        let mut argv = simulate_replay_argv_with_dc_ac_noise_and_autonomous(
+            &root,
+            &name,
+            &controls,
+            &overrides,
+            temperature_k,
+            &temperature_text,
+            &pss_period_text,
+            &pss_time_step_text,
+            &hb_harmonics_text,
+            &dc_source_text,
+            &dc_start_text,
+            &dc_stop_text,
+            &dc_step_text,
+            &ac_start_text,
+            &ac_stop_text,
+            &ac_points_text,
+            &noise_start_text,
+            &noise_stop_text,
+            &noise_points_text,
+            &noise_output_text,
+            &noise_input_text,
+            &structural_registry_text,
+            &structural_pack_text,
+            &tran_stop_text,
+            &tran_step_text,
+            &pac_input_text,
+            &pxf_inputs_text,
+            &trajectory_steps_text,
+            &pnoise_output_text,
+            &pnoise_input_text,
+            &pnoise_sideband_text,
+            replay_autonomous,
         );
+        if persist {
+            argv.push("--persist".to_string());
+        }
+        let console_params = console_params_with_argv(&console_params, &argv);
         let request = if let Some((stop, step)) = tran_stop_step {
             controls.tran_request(&name, stop, step)
         } else if let Some((source, start, stop, step)) = dc_sweep {
@@ -27149,11 +27155,7 @@ impl Workbench {
             }
         }
         .with_temperature_k(temperature_k)
-        .with_persist(
-            self.schematic
-                .as_ref()
-                .is_some_and(|canvas| canvas.simulation_persist),
-        );
+        .with_persist(persist);
         let result = if overrides.is_empty() && !run_session_for_resolved_source {
             // The package-aware stored-schematic entry: the
             // request's named scaffold (the controls chip) still
@@ -27185,6 +27187,9 @@ impl Workbench {
                 &structural_devices,
             )
         };
+        if persist && result.is_ok() {
+            self.refresh_stored();
+        }
         match result {
             Ok(summary) => {
                 let console_summary = format!("run: {}", summary.run_id());

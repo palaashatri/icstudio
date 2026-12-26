@@ -1576,9 +1576,15 @@ struct Node {
     rect: Rect,
 }
 
+/// The gate pieces and the diffusion pieces whose overlap is a channel.
+type ChannelRegion = [Vec<Vec<(Fraction, Fraction)>>; 2];
+
 /// One recognised MOSFET before ids are assigned.
 struct DeviceSeed {
     channel: Rect,
+    /// Gate and diffusion pieces whose overlap inside `channel` is the
+    /// channel itself; `None` when they cannot be measured exactly.
+    region: Option<ChannelRegion>,
     gate: usize,
     diff: usize,
     first: usize,
@@ -1991,6 +1997,7 @@ fn build(
                 let gate_net = net_of_node[shape_node[gate].expect("gate has a node")];
                 seeds.push(DeviceSeed {
                     channel,
+                    region: None,
                     gate,
                     diff,
                     first,
@@ -2051,6 +2058,7 @@ fn build(
                     let gate_net = net_of_node[shape_node[gate].expect("gate has a node")];
                     seeds.push(DeviceSeed {
                         channel,
+                        region: Some([gate_pieces.clone(), diff_rat_pieces.clone()]),
                         gate,
                         diff,
                         first,
@@ -2089,6 +2097,7 @@ fn build(
                 let gate_net = net_of_node[shape_node[gate].expect("gate has a node")];
                 seeds.push(DeviceSeed {
                     channel,
+                    region: None,
                     gate,
                     diff,
                     first,
@@ -2115,7 +2124,7 @@ fn build(
     let checks_polarity = !deck.indices(Role::Nwell).is_empty();
     for (index, seed) in seeds.into_iter().enumerate() {
         let polarity = if checks_polarity {
-            let polarity = channel_polarity(seed.channel, &wells)?;
+            let polarity = channel_polarity(seed.channel, seed.region.as_ref(), &wells)?;
             if polarity.is_none() {
                 conflicts.push(Mismatch::new(
                     MismatchKind::ParameterMismatch,
@@ -2568,7 +2577,11 @@ fn shape_area_fraction(geom: &ExactGeom, bounds: Rect) -> Result<Fraction, LvsEr
 
 /// PMOS when the n-wells cover the whole channel, NMOS when they cover none
 /// of it, `None` when they cover part.
-fn channel_polarity(channel: Rect, wells: &[&ExactGeom]) -> Result<Option<Polarity>, LvsError> {
+fn channel_polarity(
+    channel: Rect,
+    region: Option<&ChannelRegion>,
+    wells: &[&ExactGeom],
+) -> Result<Option<Polarity>, LvsError> {
     let pieces = |geom: &ExactGeom| {
         geom.as_rational_pieces().ok_or_else(|| {
             LvsError("an n-well drawn as a slanted path cannot be measured".to_string())
@@ -2582,16 +2595,23 @@ fn channel_polarity(channel: Rect, wells: &[&ExactGeom]) -> Result<Option<Polari
         return Ok(Some(Polarity::Nmos));
     }
     let channel_pieces = pieces(&ExactGeom::Rect(channel))?;
-    Ok(
-        match union_intersection_area_and_bounds(&[&channel_pieces, &well_pieces])? {
-            None => Some(Polarity::Nmos),
-            Some((area, _)) if area.is_zero() => Some(Polarity::Nmos),
-            Some((area, _)) if area == Fraction::from_i128(rect_area(channel)) => {
-                Some(Polarity::Pmos)
-            }
-            Some(_) => None,
-        },
-    )
+    let mut shape: Vec<&[Vec<(Fraction, Fraction)>]> = vec![&channel_pieces];
+    if let Some([gate, diff]) = region {
+        shape.extend([gate.as_slice(), diff.as_slice()]);
+    }
+    let area = |layers: &[&[Vec<(Fraction, Fraction)>]]| -> Result<Fraction, LvsError> {
+        Ok(union_intersection_area_and_bounds(layers)?.map_or(Fraction::ZERO, |found| found.0))
+    };
+    let whole = area(&shape)?;
+    shape.push(&well_pieces);
+    let covered = area(&shape)?;
+    Ok(if covered.is_zero() {
+        Some(Polarity::Nmos)
+    } else if covered == whole {
+        Some(Polarity::Pmos)
+    } else {
+        None
+    })
 }
 
 /// Length of the closed-interval intersection of two 1-D extents.
@@ -2830,4 +2850,47 @@ fn rect_json(rect: &Rect) -> String {
         "{{\"minX\":{},\"minY\":{},\"maxX\":{},\"maxY\":{}}}",
         rect.min_x, rect.min_y, rect.max_x, rect.max_y
     )
+}
+
+#[cfg(test)]
+mod polarity_tests {
+    use super::*;
+
+    #[test]
+    fn a_bent_channel_inside_its_well_is_pmos() {
+        let square = |x0, y0, x1, y1| {
+            let at =
+                |x: i64, y: i64| (Fraction::from_i128(x.into()), Fraction::from_i128(y.into()));
+            vec![at(x0, y0), at(x1, y0), at(x1, y1), at(x0, y1)]
+        };
+        // An L-shaped gate: its bounding box is larger than the channel.
+        let gate = vec![
+            square(30, 0, 40, 50),
+            square(30, 50, 50, 60),
+            square(40, 60, 50, 100),
+        ];
+        let diff = vec![square(0, 0, 100, 100)];
+        let channel = Rect {
+            min_x: 30,
+            min_y: 0,
+            max_x: 50,
+            max_y: 100,
+        };
+        let well = ExactGeom::Polygon(
+            Polygon::new(vec![
+                (30, 0),
+                (40, 0),
+                (40, 50),
+                (50, 50),
+                (50, 100),
+                (40, 100),
+                (40, 60),
+                (30, 60),
+            ])
+            .unwrap(),
+        );
+        let region = [gate, diff];
+        let polarity = channel_polarity(channel, Some(&region), &[&well]).unwrap();
+        assert_eq!(polarity, Some(Polarity::Pmos));
+    }
 }

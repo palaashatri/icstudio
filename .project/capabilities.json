@@ -227,7 +227,7 @@
       ],
       "limitations": [
         "GDSII support is bounded to BOUNDARY, PATH, SREF, and TEXT; no AREF, BOX, or NODE; text presentation and orientation are dropped; no OASIS (CAP-IO-OASIS)",
-        "The OASIS writer refuses layouts with text labels; LVS does not yet name nets from them"
+        "The OASIS writer refuses layouts with text labels; LVS names nets from top-cell labels only, on the layers a deck's text directive names"
       ]
     },
     {

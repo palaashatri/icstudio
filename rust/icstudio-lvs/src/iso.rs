@@ -42,6 +42,8 @@ fn role(kind: DeviceKind, terminal: usize) -> u8 {
 struct Graph {
     nets: Vec<String>,
     devices: Vec<String>,
+    /// Each device's exact kind and size, for proofs colours are too loose for.
+    exact: Vec<String>,
     edges: Vec<Vec<(u8, usize)>>,
 }
 
@@ -249,7 +251,7 @@ fn split_gates(graph: &Graph, mosfet: &[bool], fixed: &[bool]) -> Vec<usize> {
                         .map(|&(role, end)| (role, colour[end]))
                         .collect();
                     ends.sort_unstable();
-                    (graph.devices[device].as_str(), ends)
+                    (graph.exact[device].as_str(), ends)
                 })
                 .collect();
             around.sort();
@@ -384,6 +386,13 @@ pub(crate) fn isomorphism(
                 )
             })
             .collect(),
+        exact: e_devices
+            .iter()
+            .map(|d| {
+                let size = ((parameters.width)(d), (parameters.length)(d));
+                format!("{:?}|{:?}|{size:?}", d.kind, d.model)
+            })
+            .collect(),
         edges: e_devices
             .iter()
             .map(|d| {
@@ -406,6 +415,13 @@ pub(crate) fn isomorphism(
                     d.width,
                     d.length,
                 )
+            })
+            .collect(),
+        exact: x_devices
+            .iter()
+            .map(|d| {
+                let size = (d.width, d.length);
+                format!("{:?}|{:?}|{size:?}", d.kind, d.polarity)
             })
             .collect(),
         edges: x_devices

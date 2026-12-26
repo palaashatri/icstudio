@@ -236,6 +236,16 @@ impl Netlist {
     /// resolve or refuse. Fails on a port count that differs, recursion, or
     /// parameters on a subcircuit or its instance, which are not evaluated.
     pub fn flatten_from(&self, top: &str) -> Result<Netlist, NetlistError> {
+        self.flatten_except(top, &BTreeSet::new())
+    }
+
+    /// [`Netlist::flatten_from`], leaving calls to `opaque` names as they are
+    /// even when a subcircuit of that name is defined.
+    pub fn flatten_except(
+        &self,
+        top: &str,
+        opaque: &BTreeSet<&str>,
+    ) -> Result<Netlist, NetlistError> {
         let root = self
             .circuits
             .get(top)
@@ -243,8 +253,12 @@ impl Netlist {
         let mut flat = Circuit::new(root.name.clone(), root.ports.clone());
         flat.parameters = root.parameters.clone();
         // Internal names must stay distinct from the top circuit's own nets.
-        let taken = root.nets.clone();
-        self.flatten_into(&mut flat, root, "", &BTreeMap::new(), &taken, 0)?;
+        let mut walk = Walk {
+            opaque,
+            taken: root.nets.clone(),
+            calls: 0,
+        };
+        self.flatten_into(&mut flat, root, "", &BTreeMap::new(), &mut walk, 0)?;
         let mut netlist = Netlist::new(self.title.clone(), top.to_string());
         netlist.globals = self.globals.clone();
         netlist.put_circuit(flat);
@@ -263,22 +277,29 @@ impl Netlist {
         circuit: &Circuit,
         path: &str,
         ports: &BTreeMap<&str, String>,
-        taken: &BTreeSet<String>,
+        walk: &mut Walk<'_>,
         depth: usize,
     ) -> Result<(), NetlistError> {
-        let net = |name: &str| -> Result<String, NetlistError> {
-            if let Some(outer) = ports.get(name) {
-                Ok(outer.clone())
-            } else if path.is_empty() || name == "0" || self.globals.contains(name) {
-                Ok(name.to_string())
-            } else {
-                let inner = format!("{path}{name}");
-                if taken.contains(&inner) {
-                    return Err(invalid(format!(
-                        "net '{inner}' is both a top-level net and a subcircuit's internal net"
-                    )));
-                }
-                Ok(inner)
+        let is_internal = |name: &str| {
+            !(path.is_empty()
+                || ports.contains_key(name)
+                || name == "0"
+                || self.globals.contains(name))
+        };
+        // Dots are legal in names, so two different nets can spell the same.
+        for name in circuit.nets.iter().filter(|name| is_internal(name)) {
+            let inner = format!("{path}{name}");
+            if !walk.taken.insert(inner.clone()) {
+                return Err(invalid(format!(
+                    "two different nets would both be named '{inner}' when flattened"
+                )));
+            }
+        }
+        let net = |name: &str| -> String {
+            match ports.get(name) {
+                Some(outer) => outer.clone(),
+                None if is_internal(name) => format!("{path}{name}"),
+                None => name.to_string(),
             }
         };
         for instance in circuit.instances.values() {
@@ -287,10 +308,11 @@ impl Netlist {
                 .terminals
                 .iter()
                 .map(|terminal| net(terminal))
-                .collect::<Result<Vec<_>, _>>()?;
-            let child = (instance.kind == DeviceKind::Subcircuit)
-                .then(|| self.circuits.get(&instance.model_or_value))
-                .flatten();
+                .collect::<Vec<_>>();
+            let child = (instance.kind == DeviceKind::Subcircuit
+                && !walk.opaque.contains(instance.model_or_value.as_str()))
+            .then(|| self.circuits.get(&instance.model_or_value))
+            .flatten();
             let Some(child) = child else {
                 if flat.instances.len() >= MAX_FLAT_INSTANCES {
                     return Err(invalid(format!(
@@ -306,6 +328,12 @@ impl Netlist {
                 }
                 continue;
             };
+            walk.calls += 1;
+            if walk.calls > MAX_FLAT_INSTANCES {
+                return Err(invalid(format!(
+                    "flattening expands more than {MAX_FLAT_INSTANCES} subcircuit calls"
+                )));
+            }
             if depth >= MAX_DEPTH {
                 return Err(invalid(format!(
                     "subcircuits nest deeper than {MAX_DEPTH} at '{name}' (recursion?)"
@@ -326,7 +354,7 @@ impl Netlist {
             }
             let inner: BTreeMap<&str, String> =
                 child.ports.iter().map(String::as_str).zip(outer).collect();
-            self.flatten_into(flat, child, &format!("{name}."), &inner, taken, depth + 1)?;
+            self.flatten_into(flat, child, &format!("{name}."), &inner, walk, depth + 1)?;
         }
         Ok(())
     }
@@ -352,6 +380,15 @@ impl Netlist {
         }
         Ok(())
     }
+}
+
+/// State shared by every level of one flattening.
+struct Walk<'a> {
+    opaque: &'a BTreeSet<&'a str>,
+    /// Net names already in use in the flat circuit.
+    taken: BTreeSet<String>,
+    /// Subcircuit calls expanded so far.
+    calls: usize,
 }
 
 /// Deepest subcircuit nesting [`Netlist::flatten`] follows.

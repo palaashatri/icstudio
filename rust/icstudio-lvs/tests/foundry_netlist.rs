@@ -199,3 +199,19 @@ fn a_hierarchical_netlist_is_flattened_and_unknown_blocks_are_refused() {
     let error = run_scaled(&layout(named()), &netlist, &deck, 1e-6).unwrap_err();
     assert!(error.0.contains("unknown subcircuit 'missing'"), "{error}");
 }
+
+#[test]
+fn whole_decimal_multiplicity_is_accepted_and_overflowing_scale_refused() {
+    let deck = RuleDeck::compile(DECK).unwrap();
+    let netlist =
+        parse_cdl(".SUBCKT top A Y VGND\nMM1 Y A VGND VGND nfet m=2.0 w=0.1 l=0.01\n.ENDS top\n")
+            .unwrap();
+    let report = run_scaled(&layout(named()), &netlist, &deck, 1e-6).unwrap();
+    assert!(report.matched, "{report:?}");
+    let error = run_scaled(&layout(named()), &netlist, &deck, f64::INFINITY).unwrap_err();
+    assert!(error.0.contains("not positive"), "{error}");
+    let big =
+        parse_cdl(".SUBCKT top A Y VGND\nMM1 Y A VGND VGND nfet w=20 l=20\n.ENDS top\n").unwrap();
+    let error = run_scaled(&layout(named()), &big, &deck, 1e308).unwrap_err();
+    assert!(error.0.contains("not finite"), "{error}");
+}

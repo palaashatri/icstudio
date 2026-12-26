@@ -655,6 +655,17 @@ fn gds_layer(value: u16, name: &str) -> Result<i16, LayoutError> {
 /// balanced structure/element records, and a final `ENDLIB`. The last
 /// structure is taken as the top cell (GDSII has no explicit top marker).
 pub fn read_gds(bytes: &[u8]) -> Result<Layout, LayoutError> {
+    decode_gds(bytes, false)
+}
+
+/// [`read_gds`] for a project's own snapshots. Earlier releases wrote square
+/// ended paths as `PATHTYPE` 4 with no extensions; the store has not written
+/// that since, so there it still means square.
+pub(crate) fn read_stored_gds(bytes: &[u8]) -> Result<Layout, LayoutError> {
+    decode_gds(bytes, true)
+}
+
+fn decode_gds(bytes: &[u8], stored: bool) -> Result<Layout, LayoutError> {
     let records = gds::parse(bytes)?;
     let mut index = 0usize;
 
@@ -723,7 +734,7 @@ pub fn read_gds(bytes: &[u8]) -> Result<Layout, LayoutError> {
         let record = take(&records, &mut index, "ENDLIB")?;
         match record.record_type {
             record::BGNSTR => {
-                top = Some(read_structure(&records, &mut index, &mut cells)?);
+                top = Some(read_structure(&records, &mut index, &mut cells, stored)?);
             }
             record::ENDLIB => {
                 if record.data_type != DATA_NODATA || !record.payload.is_empty() {
@@ -761,6 +772,7 @@ fn read_structure(
     records: &[gds::Record],
     index: &mut usize,
     cells: &mut BTreeMap<String, LayoutCell>,
+    stored: bool,
 ) -> Result<String, LayoutError> {
     let strname = take(records, index, "STRNAME")?;
     if strname.record_type != record::STRNAME || strname.data_type != DATA_ASCII {
@@ -788,7 +800,7 @@ fn read_structure(
         let record = take(records, index, "ENDSTR")?;
         match record.record_type {
             record::BOUNDARY => read_boundary(records, index, &mut cell.shapes)?,
-            record::PATH => read_path(records, index, &mut cell.shapes)?,
+            record::PATH => read_path(records, index, &mut cell.shapes, stored)?,
             record::SREF => read_sref(records, index, &mut cell.instances)?,
             record::TEXT => read_text(records, index, &mut cell.labels)?,
             record::ENDSTR => break,
@@ -910,6 +922,7 @@ fn read_path(
     records: &[gds::Record],
     index: &mut usize,
     shapes: &mut Vec<LayoutShape>,
+    stored: bool,
 ) -> Result<(), LayoutError> {
     let mut layer: Option<u16> = None;
     let mut datatype: Option<u16> = None;
@@ -975,6 +988,7 @@ fn read_path(
     // Absent means type 0, flush. Round ends (1) are read as square.
     let (begin, end) = match path_type.unwrap_or(0) {
         0 => (0, 0),
+        4 if stored && begin_extension == 0 && end_extension == 0 => (width / 2, width / 2),
         4 => (begin_extension, end_extension),
         _ => (width / 2, width / 2),
     };
@@ -2026,5 +2040,45 @@ mod tests {
             error.0.contains("DATATYPE") && error.0.contains("signed 16-bit"),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod stored_path_tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_type_4_path_without_extensions_stays_square_ended() {
+        let path = Geometry::Path {
+            points: vec![(0, 0), (100, 0)],
+            width: 20,
+        };
+        let cell = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![LayoutShape {
+                layer: 1,
+                datatype: 0,
+                geometry: path.clone(),
+            }],
+            instances: Vec::new(),
+            labels: Vec::new(),
+        };
+        let layout = Layout {
+            name: "old".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells: BTreeMap::from([("TOP".to_string(), cell)]),
+        };
+        let mut bytes = write_gds(&layout).unwrap();
+        // What earlier releases wrote: the PATHTYPE record with value 4.
+        let record = [0, 6, record::PATHTYPE, 2, 0, 2];
+        let at = bytes
+            .windows(6)
+            .position(|window| window == record)
+            .unwrap();
+        bytes[at + 5] = 4;
+        let geometry = |layout: Layout| layout.cells["TOP"].shapes[0].geometry.clone();
+        assert_eq!(geometry(read_stored_gds(&bytes).unwrap()), path);
+        assert_ne!(geometry(read_gds(&bytes).unwrap()), path);
     }
 }

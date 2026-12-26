@@ -1242,6 +1242,11 @@ fn layout_bounds_with_cap(
                 }
             }
         }
+        // Labels are drawn, so Fit must reach them.
+        for label in &cell.labels {
+            let (x, y) = transform.apply(label.position.0, label.position.1);
+            include(x, y, x, y);
+        }
         if depth >= MAX_DEPTH {
             return;
         }
@@ -2094,6 +2099,19 @@ mod tests {
         assert!(scene.visible_layers().is_empty());
         assert_eq!(scene.bounds(), Rect::ZERO);
         assert!(!scene.truncated());
+    }
+
+    #[test]
+    fn layout_bounds_reach_a_cell_holding_only_labels() {
+        let mut only = cell("TOP", Vec::new(), Vec::new());
+        only.labels.push(icstudio_project::LayoutLabel {
+            layer: 1,
+            texttype: 5,
+            position: (10_000, 20_000),
+            text: "out".to_string(),
+        });
+        let bounds = layout_bounds(&layout("TOP", vec![only]), "TOP").unwrap();
+        assert_eq!((bounds.min_x, bounds.max_y), (10_000, 20_000));
     }
 
     #[test]

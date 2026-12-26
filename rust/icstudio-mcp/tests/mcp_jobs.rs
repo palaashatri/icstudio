@@ -120,6 +120,6 @@ fn a_run_that_fails_records_why() {
     );
     let status = JobRegistry::status(&root, "drc-1").unwrap();
     assert_eq!(status.state, JobState::Failed);
-    assert!(status.detail.contains("No such file"), "{status:?}");
+    assert!(status.detail.starts_with("layout file error"), "{status:?}");
     let _ = std::fs::remove_dir_all(root);
 }

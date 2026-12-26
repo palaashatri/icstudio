@@ -190,6 +190,11 @@ pub fn run(layout: &Layout, deck: &RuleDeck) -> Result<DrcReport, DrcError> {
     })
 }
 
+fn has_area(geometry: &ShapeGeometry) -> Result<bool, DrcError> {
+    let bounds = geometry.bounds()?;
+    Ok(bounds.min_x != bounds.max_x && bounds.min_y != bounds.max_y)
+}
+
 fn stop_if_cancelled() -> Result<(), DrcError> {
     if icstudio_geometry::cancel::requested() {
         return Err(DrcError(icstudio_geometry::cancel::CANCELLED.to_string()));
@@ -951,6 +956,9 @@ fn union_notch(rects: &[Rect], spacing: i128) -> Option<Rect> {
 /// meeting at a single point, which has no width at all. Distances across
 /// empty space are spacing, not width, and are not measured here.
 fn union_is_narrower(rects: &[Rect], width: i128) -> bool {
+    if width <= 0 {
+        return false;
+    }
     let transposed: Vec<Rect> = rects
         .iter()
         .map(|rect| Rect {
@@ -1449,7 +1457,10 @@ fn check_min_spacing(
                 && (distance_is_zero(&distance)?
                     || component_of
                         .get(&index)
-                        .is_some_and(|id| outlined.contains(id)))
+                        .is_some_and(|id| outlined.contains(id))
+                        // The outline leaves out geometry with no area.
+                        && has_area(&a.geometry)?
+                        && has_area(&b.geometry)?)
             {
                 continue;
             }

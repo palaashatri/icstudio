@@ -7,11 +7,13 @@ set -eu
 CLI=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$2
-for source in $(find "$WORK/pdk/cells" -name '*.gds' | sort); do
+find "$WORK/pdk/cells" -name '*.gds' | sort >"$WORK/cells.list"
+while IFS= read -r source; do
     cell=$(basename "$source" .gds)
     netlist=${source%.gds}.cdl
     [ -f "$netlist" ] || continue
     report=$("$CLI" lvs run --path "$WORK/project" --layout "$cell" --netlist "$netlist" \
         --netlist-scale 1e-6 --rules "$HERE/sky130-subset.lvs" 2>&1) || true
     printf '%s\t%s\n' "$cell" "$report"
-done | python3 -I "$HERE/tally.py"
+done <"$WORK/cells.list" >"$WORK/lvs.out"
+python3 -I "$HERE/tally.py" <"$WORK/lvs.out"

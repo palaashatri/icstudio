@@ -244,9 +244,11 @@ fn multiplicity(name: &str, parameters: &BTreeMap<String, String>) -> Result<u32
         return Ok(1);
     };
     value
-        .parse()
+        .parse::<f64>()
         .ok()
-        .filter(|count| (1..=MAX_MULTIPLICITY).contains(count))
+        .filter(|count| count.fract() == 0.0)
+        .filter(|count| (1.0..=f64::from(MAX_MULTIPLICITY)).contains(count))
+        .map(|count| count as u32)
         .ok_or_else(|| {
             LvsError(format!(
                 "MOSFET '{name}' has m={value}; expected a whole number from 1 to {MAX_MULTIPLICITY}"

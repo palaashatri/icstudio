@@ -105,8 +105,9 @@
 //!
 //! # Labels
 //!
-//! The layout model stores imported GDSII text labels, but extraction does
-//! not read them yet. Instead the `label` directive declares a net name: every flattened shape on that
+//! A `text<TAB>CONDUCTOR<TAB>LAYER<TAB>TEXTTYPE` line names a net from the
+//! top cell's GDSII text labels on that layer. Separately, the `label`
+//! directive declares a net name: every flattened shape on that
 //! layer/datatype names the net it touches. A label that touches no shape, or
 //! that spans several disconnected nets, is reported as a `label_conflict`
 //! mismatch rather than silently merged.
@@ -229,9 +230,22 @@ pub fn run_scaled(
         netlist.top()
     };
     let mut expected = ExpectedGraph::from_circuit(netlist, top)?;
+    if !(scale.is_finite() && scale > 0.0) {
+        return Err(LvsError(format!("netlist scale {scale} is not positive")));
+    }
     for device in &mut expected.devices {
         device.width = device.width.map(|width| width * scale);
         device.length = device.length.map(|length| length * scale);
+        if [device.width, device.length]
+            .iter()
+            .flatten()
+            .any(|size| !size.is_finite())
+        {
+            return Err(LvsError(format!(
+                "netlist device '{}' is not finite at scale {scale}",
+                device.name
+            )));
+        }
     }
     let mut unknown = Vec::new();
     if !deck.indices(Role::Nwell).is_empty() {
