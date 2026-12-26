@@ -116,7 +116,7 @@ Commands:\n\
 \x20 pdk symbols --path PATH [--pdk-registry DIR --pack NAME]\n\
 \x20 drc run --path PATH --layout NAME (--rules FILE | --rules-from-attached) [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME (--rules FILE | --rules-from-cifintech FILE) [--persist]\n\
-\x20 pex run --path PATH --layout NAME (--rules FILE | --rules-from-extracttech FILE --calma-file FILE) [--schematic NAME] [--persist]\n\
+\x20 pex run --path PATH --layout NAME (--rules FILE | --rules-from-extracttech FILE --calma-file FILE) [--schematic NAME] [--persist] [--spef FILE]\n\
 \x20 schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
 \x20 layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
 \x20 project link-view --path PATH --library LIB --cell CELL --view VIEW --kind schematic|layout|symbol --name NAME\n\
@@ -21532,6 +21532,7 @@ fn pex_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
             }
             let schematic_name = take_option(args, "--schematic")?;
             let persist = take_flag(args, "--persist");
+            let spef = take_option(args, "--spef")?.map(|value| resolve(root, &value));
             require_empty(args)?;
             let (layout, layout_bytes) = load_stored_layout(&path, &layout_name)?;
             let mut schematic_bytes = None;
@@ -21581,6 +21582,10 @@ fn pex_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
                     pex_run_identity(&layout_bytes, &deck_text, schematic_bytes.as_deref());
                 persist_report(&path, "pex", &run_id, &result.to_json())?;
                 body = append_json_member(&body, "persistedRun", &json_string(&run_id));
+                let saved = pex_run_directory(&path, &run_id).join("parasitics.spef");
+                std::fs::write(&saved, icstudio_pex::to_spef(&result)).map_err(|error| {
+                    CliError::Failure(format!("cannot write '{}': {error}", saved.display()))
+                })?;
                 if let Some(netlist) = &netlist {
                     let annotated = icstudio_pex::back_annotate(netlist, &result)?;
                     let text = icstudio_netlist::SpiceWriter::canonical_text(&annotated)
@@ -21601,6 +21606,11 @@ fn pex_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
                         &json_string(&annotated_path),
                     );
                 }
+            }
+            if let Some(spef) = &spef {
+                std::fs::write(spef, icstudio_pex::to_spef(&result)).map_err(|error| {
+                    CliError::Failure(format!("cannot write '{}': {error}", spef.display()))
+                })?;
             }
             writeln!(out, "{body}")?;
             Ok(())

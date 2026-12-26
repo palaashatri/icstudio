@@ -138,6 +138,7 @@ mod photonics;
 mod reduce;
 mod reliability;
 mod report;
+mod spef;
 mod thermal;
 
 pub use annotate::back_annotate;
@@ -173,6 +174,7 @@ pub use reliability::{
     from_emir, from_thermal_and_emir, temperature_at,
 };
 pub use report::{MAX_SUMMARY_NETS, NetParasitic, PexReport, PexResult};
+pub use spef::to_spef;
 pub use thermal::{
     HeatSource, MAX_SAMPLED_FIELDS, MAX_THERMAL_NODES, MAX_TRANSIENT_STEPS, ThermalGrid,
     ThermalLayer, ThermalResult, ThermalSolver, ThermalStack, TransientThermalResult,
