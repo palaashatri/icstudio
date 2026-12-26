@@ -639,7 +639,11 @@ impl FlightLine {
             if end > start {
                 dashes.push((at(start), at(end)));
             }
-            start = end + FLIGHT_GAP_LENGTH;
+            let next = end + FLIGHT_GAP_LENGTH;
+            if next <= start {
+                break; // too long for `f32` to advance
+            }
+            start = next;
         }
         dashes
     }
@@ -930,11 +934,13 @@ impl LayoutScene {
         bare.sort_by(|a, b| a.path.cmp(&b.path));
         anchors.extend(bare.iter().map(|row| row.origin));
 
+        // An anchor can lie far outside the canvas; dash only what shows.
         anchors
             .windows(2)
-            .map(|pair| FlightLine {
-                from: pair[0],
-                to: pair[1],
+            .filter_map(|pair| clip_segment(pair[0], pair[1], self.viewport.bounds()))
+            .map(|(from, to)| FlightLine {
+                from,
+                to,
                 net: net.to_string(),
             })
             .collect()
@@ -2288,6 +2294,20 @@ mod tests {
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0].from, Point::new(220.0, 970.0));
         assert_eq!(lines[0].to, Point::new(260.0, 970.0));
+    }
+
+    #[test]
+    fn flight_lines_are_clipped_to_the_canvas() {
+        // The same fixture zoomed until most anchors are far off canvas.
+        let viewport = Viewport::new(900.0, 700.0, 1.0e6, 0.0, 350.0);
+        let scene = LayoutScene::build(&flight_fixture(), "TOP", viewport);
+        for line in scene.flight_lines("out") {
+            for point in [line.from, line.to] {
+                assert!((-1.0..=901.0).contains(&point.x), "{point:?}");
+                assert!((-1.0..=701.0).contains(&point.y), "{point:?}");
+            }
+            assert!(line.dashes().len() < 200);
+        }
     }
 
     #[test]
