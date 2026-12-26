@@ -3209,15 +3209,21 @@ fn foreign_pins(instances: &[SceneInstance], net: &str) -> Vec<Rect> {
         .iter()
         .flat_map(|instance| &instance.pins)
         .filter(|pin| pin.terminal != net)
-        .map(|pin| {
-            Rect::new(
-                pin.position.x - PIN_RADIUS,
-                pin.position.y - PIN_RADIUS,
-                2.0 * PIN_RADIUS,
-                2.0 * PIN_RADIUS,
-            )
-        })
+        .map(|pin| pin_square(instances, pin.position))
         .collect()
+}
+
+/// The blocked square on the pin at `at`. It stays clear of the nearest other
+/// pin, so dense bus pins do not block one another's endpoints.
+fn pin_square(instances: &[SceneInstance], at: Point) -> Rect {
+    let radius = instances
+        .iter()
+        .flat_map(|instance| &instance.pins)
+        .map(|pin| (pin.position.x - at.x).hypot(pin.position.y - at.y))
+        .filter(|&distance| distance > 0.0)
+        .fold(2.0 * PIN_RADIUS, f32::min)
+        / 2.0;
+    Rect::new(at.x - radius, at.y - radius, 2.0 * radius, 2.0 * radius)
 }
 
 /// Whether `point` lies strictly inside `rect` (its boundary does not count).
@@ -3298,19 +3304,22 @@ impl RouteFailure {
 /// clear of every obstacle.
 ///
 /// `excluded` holds the indices of the endpoint instances whose inflated
-/// boxes are excepted (their anchors sit on their box edges). When the
-/// fallback crosses a non-endpoint obstacle, A* searches for a detour; on
+/// boxes are excepted (their anchors sit on their box edges), and `pins` the
+/// pin squares to avoid on those instances. When the
+/// fallback crosses an obstacle, A* searches for a detour; on
 /// failure the fallback is returned unchanged together with a warning
 /// naming `context`.
 fn route_between(
     instances: &[SceneInstance],
+    pins: &[Rect],
     from: Point,
     to: Point,
     excluded: &BTreeSet<usize>,
     fallback: Vec<Point>,
     context: &str,
 ) -> (Vec<Point>, Option<String>) {
-    let obstacles = inflated_obstacles(instances, excluded);
+    let mut obstacles = inflated_obstacles(instances, excluded);
+    obstacles.extend_from_slice(pins);
     route_between_with_congestion(&obstacles, from, to, fallback, &[], context)
 }
 
@@ -3782,9 +3791,9 @@ fn resolve_graphical_wires(
                 Ok((to_index, to_point, to_terminal)),
             ) => {
                 let net = if !from_terminal.is_empty() {
-                    from_terminal
+                    from_terminal.clone()
                 } else if !to_terminal.is_empty() {
-                    to_terminal
+                    to_terminal.clone()
                 } else {
                     // Filled in after sorting: the index in resolved order.
                     String::new()
@@ -3795,8 +3804,20 @@ fn resolve_graphical_wires(
                         "wire '{}' pin {} to '{}' pin {}",
                         wire.from.instance, wire.from.pin, wire.to.instance, wire.to.pin
                     );
+                    // The endpoint boxes are no obstacle, but their other
+                    // pins still are.
+                    let own = [from_point, to_point];
+                    let nets = [from_terminal.as_str(), to_terminal.as_str()];
+                    let pins: Vec<Rect> = endpoints
+                        .iter()
+                        .flat_map(|&index| &instances[index].pins)
+                        .filter(|pin| !own.contains(&pin.position))
+                        .filter(|pin| !nets.contains(&pin.terminal.as_str()))
+                        .map(|pin| pin_square(instances, pin.position))
+                        .collect();
                     let (points, warning) = route_between(
                         instances,
+                        &pins,
                         from_point,
                         to_point,
                         &endpoints,
@@ -4148,6 +4169,72 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dense_bus_pins_do_not_block_one_another() {
+        let terminals: Vec<String> = (0..32).map(|bit| format!("data[{bit}]")).collect();
+        let part = |name: &str| Instance::subcircuit(name, "BUS", terminals.clone()).expect(name);
+        let schematic = Schematic::new("bus")
+            .expect("schematic")
+            .with_instance(part("X1"))
+            .expect("X1")
+            .with_instance(part("X2"))
+            .expect("X2")
+            .with_instance(resistor("R1", &["a", "b"]))
+            .expect("R1")
+            .with_position("X1", (0, 0))
+            .expect("X1")
+            .with_position("R1", (300, 0))
+            .expect("R1")
+            .with_position("X2", (600, 0))
+            .expect("X2");
+        let scene = SchematicScene::layout(&schematic);
+        assert!(
+            !scene
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("endpoint inside")),
+            "{:?}",
+            scene.warnings()
+        );
+    }
+
+    #[test]
+    fn graphical_wire_routes_around_its_instances_other_pins() {
+        // Both ends are left pins, so the straight path runs over R1's right pin.
+        let schematic = Schematic::new("wired")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["", "out"]))
+            .expect("R1")
+            .with_instance(resistor("R2", &["", "far"]))
+            .expect("R2")
+            .with_position("R1", (0, 0))
+            .expect("R1")
+            .with_position("R2", (400, 0))
+            .expect("R2")
+            .with_wire(Wire {
+                from: pin_ref("R1", 0),
+                to: pin_ref("R2", 0),
+                via: Vec::new(),
+            })
+            .expect("wire");
+        let scene = SchematicScene::layout(&schematic);
+        let pin = scene.pin_position("R1", "out").expect("pin");
+        let routed: Vec<(Point, Point)> = scene
+            .wires()
+            .iter()
+            .filter(|wire| wire.graphical_index.is_some())
+            .map(|wire| (wire.from, wire.to))
+            .collect();
+        assert!(!routed.is_empty());
+        for (from, to) in routed {
+            assert!(
+                !segment_crosses_rect_interior(from, to, pin_square(scene.instances(), pin)),
+                "{from:?}-{to:?} runs over {pin:?}; {:?}",
+                scene.warnings()
+            );
         }
     }
 
