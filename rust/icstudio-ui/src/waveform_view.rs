@@ -1248,7 +1248,7 @@ impl WaveformView {
                         y: PLOT_PADDING + (1.0 - point.y) * inner_height,
                     })
                     .collect();
-                (name, mapped)
+                (name, decimate(mapped))
             })
             .collect()
     }
@@ -2950,6 +2950,42 @@ pub const TRACE_COLORS_DARK: [u32; 8] = [
     0xF472B6, // rose pink
     0xE2E8F0, // silver
 ];
+
+/// Width in pixels of one column of [`decimate`].
+const DECIMATION_COLUMN: f32 = 2.0;
+/// Traces no longer than this are painted sample for sample.
+const DECIMATION_THRESHOLD: usize = 2048;
+
+/// Reduces a long trace to the first, lowest, highest and last point of each
+/// pixel column, in sample order. The painted shape is the same, and a run
+/// with millions of samples no longer builds millions of elements.
+pub fn decimate(points: Vec<WaveformPoint>) -> Vec<WaveformPoint> {
+    if points.len() <= DECIMATION_THRESHOLD {
+        return points;
+    }
+    let column = |point: &WaveformPoint| (point.x / DECIMATION_COLUMN).floor();
+    points
+        .chunk_by(|a, b| column(a) == column(b))
+        .flat_map(|chunk| {
+            let (mut low, mut high) = (0, 0);
+            for (index, point) in chunk.iter().enumerate() {
+                if point.y < chunk[low].y {
+                    low = index;
+                }
+                if point.y > chunk[high].y {
+                    high = index;
+                }
+            }
+            let mut kept = [0, low, high, chunk.len() - 1];
+            kept.sort_unstable();
+            kept.iter()
+                .enumerate()
+                .filter(|&(at, index)| at == 0 || kept[at - 1] != *index)
+                .map(|(_, &index)| chunk[index])
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
 
 /// Returns the deterministic crisp trace color for `index` in light or dark mode.
 pub fn trace_color(index: usize, dark: bool) -> u32 {
@@ -5325,5 +5361,27 @@ mod tests {
         let shared_summary = view.cursor_summary();
         assert_eq!(shared_summary.inv_dx, None);
         assert_eq!(shared_summary.inv_dx_text, "--");
+    }
+
+    #[test]
+    fn long_traces_keep_their_extremes_and_ends_per_column() {
+        let points: Vec<WaveformPoint> = (0..200_000)
+            .map(|index| WaveformPoint {
+                x: index as f32 / 1000.0,
+                y: match index {
+                    70_123 => -5.0,
+                    70_456 => 9.0,
+                    _ => (index % 2) as f32,
+                },
+            })
+            .collect();
+        let kept = decimate(points.clone());
+        assert!(kept.len() <= 400, "{}", kept.len());
+        assert_eq!(kept.first(), points.first());
+        assert_eq!(kept.last(), points.last());
+        assert!(kept.iter().any(|point| point.y == -5.0));
+        assert!(kept.iter().any(|point| point.y == 9.0));
+        assert!(kept.windows(2).all(|pair| pair[0].x <= pair[1].x));
+        assert_eq!(decimate(points[..100].to_vec()), points[..100]);
     }
 }

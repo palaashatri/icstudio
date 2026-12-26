@@ -20,12 +20,12 @@ status = "frozen"
 
 [[schema]]
 file = "layout-v1.txt"
-fnv1a64 = "c943b4d5c625ef68"
+fnv1a64 = "6581911bc85e7658"
 status = "frozen"
 
 [[schema]]
 file = "lvs-v1.txt"
-fnv1a64 = "8ee8ea0b5ff589a0"
+fnv1a64 = "51de17ea2e8feabc"
 status = "frozen"
 
 [[schema]]

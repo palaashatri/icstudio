@@ -88,8 +88,16 @@ struct FlatShape {
 pub fn extract(layout: &Layout, deck: &PexRuleDeck) -> Result<PexResult, PexError> {
     layout.validate()?;
     let shapes = flatten(layout, deck)?;
+    stop_if_cancelled()?;
     let um_per_dbu = layout.dbu_in_meters * 1e6;
     build(&shapes, deck, um_per_dbu, &layout.name)
+}
+
+fn stop_if_cancelled() -> Result<(), PexError> {
+    if icstudio_geometry::cancel::requested() {
+        return Err(PexError(icstudio_geometry::cancel::CANCELLED.to_string()));
+    }
+    Ok(())
 }
 
 fn flatten(layout: &Layout, deck: &PexRuleDeck) -> Result<Vec<FlatShape>, PexError> {
@@ -173,6 +181,7 @@ fn visit(
         });
     }
     for instance in &cell.instances {
+        stop_if_cancelled()?;
         chain.push((instance.transform, instance.origin));
         visit(layout, deck, &instance.cell, chain, out)?;
         chain.pop();
@@ -654,6 +663,7 @@ fn build(
     let mut union_find = UnionFind::new(nodes.len());
     // Same layer/datatype shapes that touch connect.
     for first in 0..nodes.len() {
+        stop_if_cancelled()?;
         for second in first + 1..nodes.len() {
             if nodes[first].spec == nodes[second].spec
                 && shapes_touch(&nodes[first].geometry, &nodes[second].geometry)?
@@ -664,6 +674,7 @@ fn build(
     }
     // A contact connects everything it touches.
     for first in 0..nodes.len() {
+        stop_if_cancelled()?;
         if deck.layers()[nodes[first].spec].role != Role::Contact {
             continue;
         }
@@ -762,6 +773,7 @@ fn build(
     let mut pairs: BTreeMap<(usize, usize), f64> = BTreeMap::new();
     for rule in deck.couplings() {
         for (first, a) in nodes.iter().enumerate() {
+            stop_if_cancelled()?;
             if a.spec != rule.layer_a {
                 continue;
             }

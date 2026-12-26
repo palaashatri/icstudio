@@ -46,7 +46,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::layout::{Layout, LayoutError, read_gds, write_gds};
+use crate::layout::{Layout, LayoutError, read_stored_gds, write_gds};
 use crate::names::ProjectNames;
 use crate::store::{STATE_DIRECTORY, replace_atomic};
 
@@ -626,7 +626,7 @@ impl LayoutStore {
     pub fn read(project: &Path, name: &str) -> Result<(Layout, Vec<u8>), LayoutStoreError> {
         let path = Self::path(project, name)?;
         let bytes = std::fs::read(&path)?;
-        let layout = read_gds(&bytes)?;
+        let layout = read_stored_gds(&bytes)?;
         if layout.name != name {
             return Err(LayoutStoreError::InvalidName(format!(
                 "stored layout '{name}' contains GDSII library '{}'",
@@ -852,7 +852,7 @@ impl HistoryEntry {
                 self.revision
             )));
         }
-        let layout = read_gds(&self.gds)?;
+        let layout = read_stored_gds(&self.gds)?;
         if layout.name != name {
             return Err(LayoutStoreError::InvalidHistory(format!(
                 "layout history entry at revision {} holds '{}', expected '{name}'",
@@ -1298,6 +1298,7 @@ mod tests {
 
     fn sample(name: &str) -> Layout {
         let cell = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![LayoutShape {
                 layer: 1,

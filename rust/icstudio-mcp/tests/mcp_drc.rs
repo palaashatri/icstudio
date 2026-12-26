@@ -119,6 +119,7 @@ fn rect_shape(
 
 fn layout(name: &str, shapes: Vec<LayoutShape>) -> Layout {
     let cell = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes,
         instances: Vec::new(),

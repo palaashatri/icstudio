@@ -28,9 +28,9 @@ use icstudio_schematic::{
 
 use crate::{
     AccuracyMode, AdaptiveOptions, AutonomousPssOptions, Circuit, DiodeModel, Element, HbOptions,
-    MosfetKind, MosfetModel, NoiseParameters, NoiseResult, PacOptions, PacSolution, PacTrajectory,
-    PnoiseOptions, PnoiseSolution, PssOptions, PxfOptions, PxfSolution, SimError, SolverKind,
-    TransientSolution, VerilogAModule, from_netlist, from_netlist_with_model_package,
+    MosBias, MosfetKind, MosfetModel, NoiseParameters, NoiseResult, PacOptions, PacSolution,
+    PacTrajectory, PnoiseOptions, PnoiseSolution, PssOptions, PxfOptions, PxfSolution, SimError,
+    SolverKind, TransientSolution, VerilogAModule, from_netlist, from_netlist_with_model_package,
 };
 
 /// Structural primitive-device package used when a request does not name one.
@@ -1765,8 +1765,8 @@ impl SimulationRequest {
 ///
 /// - the initial step is the requested transient `time_step` (clamped by the
 ///   adaptive controller to `[min_step, max_step]` below);
-/// - `max_step` is the whole `stop_time`, so the controller may coarsen up to
-///   (but never past) the end of the run;
+/// - `max_step` is the smaller of `time_step` and a fiftieth of `stop_time`
+///   (SPICE's default `tmax`), so error control only ever refines;
 /// - `min_step` is one millionth of the smaller of `time_step` and
 ///   `stop_time`, which bounds how far below the requested resolution the
 ///   controller can refine before it reports exhaustion instead of looping;
@@ -1788,7 +1788,10 @@ pub fn adaptive_options_for_accuracy(
         // Loosened by 1e5 and clamped to [1e-4, 1e-3] A: see the doc above.
         abstol: (settings.abstol * 1e5).clamp(1e-4, 1e-3),
         min_step: time_step.min(stop_time) * 1e-6,
-        max_step: stop_time,
+        // SPICE's default `tmax`. Longer steps over a quiet stretch damp an
+        // instability (an oscillator leaving its balance point) out of
+        // existence, since the integrator is stable where the circuit is not.
+        max_step: time_step.min(stop_time / 50.0),
         max_steps: defaults.max_steps,
     }
 }
@@ -2286,6 +2289,8 @@ pub struct SimulationSummary {
     converged: bool,
     warning: Option<String>,
     node_voltages: Vec<(String, f64)>,
+    /// MOSFET bias values of an operating point; empty otherwise.
+    devices: Vec<MosBias>,
     dc: Option<DcSummary>,
     sweep: Option<SweepSummary>,
     noise: Option<NoiseSummary>,
@@ -2620,8 +2625,25 @@ impl SimulationSummary {
                         )
                     })
                     .collect::<Vec<_>>();
+                // Emitted only with MOSFETs, so other summaries are unchanged.
+                let devices = if self.devices.is_empty() {
+                    String::new()
+                } else {
+                    let devices: Vec<String> = self
+                        .devices
+                        .iter()
+                        .take(MAX_SUMMARY_NODES)
+                        .map(mos_bias_json)
+                        .collect();
+                    let truncated = if self.devices.len() > devices.len() {
+                        format!(",\"deviceCount\":{}", self.devices.len())
+                    } else {
+                        String::new()
+                    };
+                    format!(",\"devices\":[{}]{truncated}", devices.join(","))
+                };
                 format!(
-                    "{{\"analysis\":\"op\",\"runId\":\"{}\",{accuracy},\"nodeVoltages\":[{}]{persisted}}}",
+                    "{{\"analysis\":\"op\",\"runId\":\"{}\",{accuracy},\"nodeVoltages\":[{}]{devices}{persisted}}}",
                     escape(&self.run_id),
                     entries.join(",")
                 )
@@ -3644,6 +3666,30 @@ fn source_noise_unit(circuit: &Circuit, source: &str) -> &'static str {
         }
     }
     "1/Hz"
+}
+
+fn mos_bias_json(bias: &MosBias) -> String {
+    let values: Vec<String> = [
+        ("id", bias.id),
+        ("vgs", bias.vgs),
+        ("vds", bias.vds),
+        ("vbs", bias.vbs),
+        ("vth", bias.vth),
+        ("vdsat", bias.vdsat),
+        ("gm", bias.gm),
+        ("gds", bias.gds),
+        ("gmb", bias.gmb),
+    ]
+    .iter()
+    .map(|(key, value)| format!("\"{key}\":{}", format_voltage(*value)))
+    .collect();
+    format!(
+        "{{\"name\":\"{}\",\"region\":\"{}\",\"reversed\":{},{}}}",
+        escape(&bias.name),
+        bias.region.name(),
+        bias.reversed,
+        values.join(",")
+    )
 }
 
 fn format_voltage(value: f64) -> String {
@@ -4869,6 +4915,7 @@ fn run_bound_with_extra_identity(
         converged: true,
         warning: None,
         node_voltages: Vec::new(),
+        devices: Vec::new(),
         dc: None,
         sweep: None,
         noise: None,
@@ -4898,6 +4945,7 @@ fn run_bound_with_extra_identity(
                 voltages.push((node.clone(), voltage));
             }
             summary.node_voltages = voltages.iter().take(MAX_SUMMARY_NODES).cloned().collect();
+            summary.devices = circuit.mosfet_bias(&solution);
             if persist {
                 // One sample per node; the operating point has no sweep axis.
                 let signals: Vec<Signal> = voltages
@@ -7581,6 +7629,7 @@ mod tests {
         sweep: Option<SweepSummary>,
     ) -> SimulationSummary {
         SimulationSummary {
+            devices: Vec::new(),
             analysis: analysis.to_string(),
             run_id: "endpoint-test".to_string(),
             persisted_run: None,

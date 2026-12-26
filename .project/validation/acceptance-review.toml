@@ -32,9 +32,9 @@ milestones = ["M6", "M7"]
 constitution = "docs/CONSTITUTION.md section 17"
 scope = "cross-platform repository evidence review (Windows 11, macOS, Linux per docs/CONSTITUTION.md section 7.3) at 0a5807d"
 truth_json_edited_by_this_review = true
-truth_state_at_review = "M0-M1 accepted (8.00/100 at CP-RUST-M0-M1), M2-M7 in-progress (0.0 completion pending cross-platform CI on b55be11..0a5807d and remaining mandatory gates), M8 not-started (.project/truth.json)"
+truth_state_at_review = "M0-M2 accepted (21.00/100; CP-RUST-M0-M1 and CP-RUST-M2-GATES), M3-M7 in-progress (0.0 completion pending remaining mandatory gates), M8 not-started (.project/truth.json)"
 truth_reflects_m7_evidence = true
-capability_matrix_state = "M0-M1 accepted (8 Tier-1 capabilities), M2-M7 in-progress and M8 not-started (35 Tier-0 capabilities) (.project/validation/capability-matrix.toml, generated from truth)"
+capability_matrix_state = "M0-M2 accepted (16 Tier-1 capabilities), M3-M7 in-progress and M8 not-started (27 Tier-0 capabilities) (.project/validation/capability-matrix.toml, generated from truth)"
 evidence_cross_check = "all evidence paths listed in this file exist in the working tree"
 
 [summary]
@@ -320,7 +320,7 @@ justification = "11 engine entries document supported analyses, accuracy limits 
 # ---------------------------------------------------------------------------
 
 [recorded_state_conflicts]
-note = "Reconciled at 0a5807d: truth.json, capabilities.json, capability-matrix.toml, acceptance-review.toml, README.md, and AGENTS.md now agree on 8.00/100 (M0-M1 accepted; M2-M7 in-progress with 0.0 completion credit; M8 not-started; 8 Tier-1 / 35 Tier-0 capabilities)."
+note = "Reconciled at CP-RUST-M2-GATES: truth.json, capabilities.json, capability-matrix.toml, acceptance-review.toml, README.md, and AGENTS.md agree on 21.00/100 (M0-M2 accepted; M3-M7 in-progress with 0.0 completion credit; M8 not-started; 16 Tier-1 / 27 Tier-0 capabilities)."
 items = []
 
 # ---------------------------------------------------------------------------

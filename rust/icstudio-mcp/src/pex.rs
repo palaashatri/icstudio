@@ -230,6 +230,11 @@ impl McpServer {
             Err(error) => return error_response(id, -32001, &error.0),
         };
         let mut persisted = None;
+        // A cancelled job must not leave a report behind, and a job that
+        // starts publishing can no longer be cancelled.
+        if !icstudio_geometry::cancel::commit() {
+            return error_response(id, -32001, icstudio_geometry::cancel::CANCELLED);
+        }
         if persist {
             let run_id = run_identity(&layout_bytes, &deck_text, schematic_bytes.as_deref());
             let directory = pex_root(active).join(&run_id);
@@ -237,6 +242,10 @@ impl McpServer {
                 return error_response(id, -32001, &error.to_string());
             }
             if let Err(error) = std::fs::write(directory.join(REPORT_FILE), result.to_json()) {
+                return error_response(id, -32001, &error.to_string());
+            }
+            let spef = icstudio_pex::to_spef(&result);
+            if let Err(error) = std::fs::write(directory.join("parasitics.spef"), spef) {
                 return error_response(id, -32001, &error.to_string());
             }
             if let Some(netlist) = &netlist {

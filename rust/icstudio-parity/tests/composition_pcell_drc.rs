@@ -85,6 +85,7 @@ fn composed_layout() -> (Layout, i64) {
 
     let offset = height + PLACEMENT_GAP;
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: Vec::new(),
         instances: vec![
