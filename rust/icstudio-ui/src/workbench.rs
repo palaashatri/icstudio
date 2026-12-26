@@ -141951,9 +141951,11 @@ END LIBRARY
         // A clean run clears what the earlier one listed.
         cx.update_window(window, |_, window, cx| {
             window.click("inspector-signoff-rules-input", cx);
-            window.press("ctrl-a", cx);
+            // Ctrl+A, or Cmd+A on macOS.
+            window.press("secondary-a", cx);
             window.input(&clean, cx);
             window.click("inspector-signoff-run-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
         })
         .unwrap();
         content.read_with(cx, |workbench, _| assert!(workbench.markers.is_empty()));
