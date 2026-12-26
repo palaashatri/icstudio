@@ -240,14 +240,15 @@ fn derive_layers(
             ))
         })?;
         let b = inputs.get(1).map(Vec::as_slice).unwrap_or(&[]);
+        let left = MAX_DERIVED_RECTS - produced;
         let result = match derivation.op {
-            DeriveOp::And => derived::combine(a, b, |a, b| a && b),
-            DeriveOp::Or => derived::combine(a, b, |a, b| a || b),
-            DeriveOp::Not => derived::combine(a, b, |a, b| a && !b),
-            DeriveOp::Xor => derived::combine(a, b, |a, b| a != b),
-            DeriveOp::Size(by) => derived::size(a, by)?,
-        };
-        produced = within_budget(produced, result.len())?;
+            DeriveOp::And => derived::combine(a, b, |a, b| a && b, left),
+            DeriveOp::Or => derived::combine(a, b, |a, b| a || b, left),
+            DeriveOp::Not => derived::combine(a, b, |a, b| a && !b, left),
+            DeriveOp::Xor => derived::combine(a, b, |a, b| a != b, left),
+            DeriveOp::Size(by) => derived::size(a, by, left),
+        }?;
+        produced += result.len();
         shapes.extend(result.into_iter().map(|rect| FlatShape {
             layer: derivation.layer.layer,
             datatype: derivation.layer.datatype,
@@ -260,16 +261,6 @@ fn derive_layers(
 
 /// Rectangles all derived layers of one run may hold together.
 const MAX_DERIVED_RECTS: usize = 1_000_000;
-
-fn within_budget(produced: usize, added: usize) -> Result<usize, DrcError> {
-    let total = produced.saturating_add(added);
-    if total > MAX_DERIVED_RECTS {
-        return Err(DrcError(format!(
-            "derived layers need more than {MAX_DERIVED_RECTS} rectangles"
-        )));
-    }
-    Ok(total)
-}
 
 /// Reports every connected region on a layer that must stay empty.
 fn check_empty(
@@ -2499,12 +2490,6 @@ fn marker_key(rect: &Rect) -> (i64, i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn derived_layers_stop_at_the_rectangle_budget() {
-        assert_eq!(within_budget(1, 2).unwrap(), 3);
-        assert!(within_budget(MAX_DERIVED_RECTS, 1).is_err());
-    }
 
     #[test]
     fn a_huge_rule_value_does_not_overflow_the_corner_check() {

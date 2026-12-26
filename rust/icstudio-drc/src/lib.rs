@@ -31,10 +31,6 @@ mod derived;
 mod engine;
 mod report;
 
-/// Revision of the engine's rule semantics. It is part of every DRC run id, so
-/// a rerun after the checks change does not overwrite an earlier report.
-pub const ENGINE_REVISION: &str = "drc-engine-2";
-
 pub use deck::{DERIVED_LAYER, Derivation, DeriveOp, LayerSpec, Rule, RuleDeck, RuleKind};
 pub use engine::run;
 pub use report::{DrcReport, Violation};

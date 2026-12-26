@@ -40661,7 +40661,6 @@ fn drc_signoff_run_id(layout: &str, deck: &str, layout_bytes: &[u8]) -> String {
     let mut input = Vec::with_capacity(deck.len() + layout_bytes.len());
     input.extend_from_slice(deck.as_bytes());
     input.extend_from_slice(layout_bytes);
-    input.extend_from_slice(icstudio_drc::ENGINE_REVISION.as_bytes());
     let digest = icstudio_platform::evidence::fnv1a64(&input);
     format!("{layout}-drc-{}", &digest[..8])
 }
@@ -142484,7 +142483,6 @@ END LIBRARY
         let deck_text = std::fs::read_to_string(&deck).expect("deck text");
         let mut input = deck_text.as_bytes().to_vec();
         input.extend_from_slice(&layout_bytes);
-        input.extend_from_slice(icstudio_drc::ENGINE_REVISION.as_bytes());
         let digest = icstudio_platform::evidence::fnv1a64(&input);
         assert_eq!(run_id, format!("drcchip-drc-{}", &digest[..8]));
 

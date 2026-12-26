@@ -21361,7 +21361,6 @@ fn drc_run_identity(layout: &str, deck: &str, layout_bytes: &[u8]) -> String {
     let mut input = Vec::with_capacity(deck.len() + layout_bytes.len());
     input.extend_from_slice(deck.as_bytes());
     input.extend_from_slice(layout_bytes);
-    input.extend_from_slice(icstudio_drc::ENGINE_REVISION.as_bytes());
     let digest = icstudio_platform::evidence::fnv1a64(&input);
     format!("{layout}-drc-{}", &digest[..8])
 }
