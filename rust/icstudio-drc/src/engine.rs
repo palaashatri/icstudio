@@ -943,7 +943,7 @@ fn union_notch(rects: &[Rect], spacing: i128) -> Option<Rect> {
             );
             // Each corner's metal lies away from the other.
             let facing = away(asx, bsx, dx) && away(asy, bsy, dy);
-            if facing && dy.abs() < spacing && dx * dx + dy * dy < spacing * spacing {
+            if facing && dy.abs() < spacing && closer(dx, dy, spacing) {
                 found.push(Rect {
                     min_x: ax,
                     min_y: ay.min(by),
@@ -954,6 +954,13 @@ fn union_notch(rects: &[Rect], spacing: i128) -> Option<Rect> {
         }
     }
     (!found.is_empty()).then(|| union_bounds(&found))
+}
+
+/// Whether the offset `(dx, dy)` is shorter than `limit`. Saturates, because a
+/// doubled rule value squared does not fit `i128`.
+fn closer(dx: i128, dy: i128, limit: i128) -> bool {
+    let length = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+    length < limit.saturating_mul(limit)
 }
 
 /// Whether a union of axis-aligned rectangles is anywhere narrower than
@@ -1015,7 +1022,7 @@ fn union_is_narrower(rects: &[Rect], width: i128) -> bool {
                     );
                     // Each corner's exterior points away from the other.
                     let apart = away(asx, bsx, dx) && away(asy, bsy, dy);
-                    apart && dy.abs() < width && dx * dx + dy * dy < width * width
+                    apart && dy.abs() < width && closer(dx, dy, width)
                 })
         })
 }
@@ -2384,6 +2391,21 @@ fn marker_key(rect: &Rect) -> (i64, i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_rule_value_does_not_overflow_the_corner_check() {
+        let rect = |x0, y0, x1, y1| Rect {
+            min_x: x0,
+            min_y: y0,
+            max_x: x1,
+            max_y: y1,
+        };
+        let rects = [rect(0, 0, 10, 10), rect(20, 20, 30, 30), rect(0, 20, 5, 30)];
+        let limit = 2 * i128::from(i64::MAX);
+        assert!(!closer(limit, limit, limit));
+        union_notch(&rects, limit);
+        union_is_narrower(&rects, limit);
+    }
 
     #[test]
     fn decompose_orthogonal_path_handles_bends_and_rejects_diagonal_or_odd() {

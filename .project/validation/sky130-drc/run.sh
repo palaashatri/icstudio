@@ -8,8 +8,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$2
 # Tracked files only: a reused checkout may also hold ignored ones.
 git -C "$WORK/pdk" ls-files -- 'cells/*.gds' >"$WORK/cells.tracked"
-sed "s|^|$WORK/pdk/|" "$WORK/cells.tracked" | sort >"$WORK/cells.list"
-while IFS= read -r source; do
+sort "$WORK/cells.tracked" >"$WORK/cells.list"
+while IFS= read -r cell_path; do
+    source="$WORK/pdk/$cell_path"
     "$CLI" drc run --path "$WORK/project" --layout "$(basename "$source" .gds)" --rules "$HERE/sky130-subset.drc"
     echo
 done <"$WORK/cells.list" >"$WORK/drc.out"

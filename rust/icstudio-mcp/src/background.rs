@@ -5,6 +5,7 @@
 //! `job.cancel` raises the flag the engine loops check.
 
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -38,22 +39,30 @@ fn lock(jobs: &Mutex<Vec<Running>>) -> MutexGuard<'_, Vec<Running>> {
 impl Jobs {
     pub(crate) fn cancel(&self, root: &Path, id: &str) -> Result<JobStatus, JobError> {
         let running = lock(&self.0);
-        if JobRegistry::status(root, id)?.state == JobState::Running {
-            match running.iter().find(|job| job.id == id) {
-                Some(job) if !job.cancel.cancel() => {
+        let state = JobRegistry::status(root, id)?.state;
+        // Holding a job's owner lock keeps any other server from starting it.
+        let mut claim = None;
+        match running.iter().find(|job| job.id == id) {
+            Some(job) => {
+                if state == JobState::Running && !job.cancel.cancel() {
                     return Err(JobError::Invalid(format!(
                         "job {id} is already publishing its result"
                     )));
                 }
-                None if JobRegistry::is_owned(root, id)? => {
+            }
+            None => match JobRegistry::own(root, id) {
+                Ok(file) => claim = Some(file),
+                Err(JobError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
                     return Err(JobError::Invalid(format!(
                         "job {id} runs in another server; cancel it there"
                     )));
                 }
-                _ => {}
-            }
+                Err(error) => return Err(error),
+            },
         }
-        JobRegistry::cancel(root, id)
+        let cancelled = JobRegistry::cancel(root, id);
+        drop(claim);
+        cancelled
     }
 
     /// Waits for every job, so none is left `running` when the server exits.
@@ -150,8 +159,7 @@ fn create_job(root: &Path, kind: &str) -> Result<(String, File), JobError> {
         let job = format!("{kind}-{number}");
         match JobRegistry::create(&root, &job, kind, "queued", 0) {
             Ok(_) => {
-                let owner = JobRegistry::own(&root, &job)?;
-                JobRegistry::set_state(&root, &job, JobState::Running, "running")?;
+                let owner = start_queued(&root, &job)?;
                 return Ok((job, owner));
             }
             Err(JobError::AlreadyExists(_)) => {}
@@ -159,6 +167,19 @@ fn create_job(root: &Path, kind: &str) -> Result<(String, File), JobError> {
         }
     }
     unreachable!("job numbers do not run out")
+}
+
+/// Marks a queued job running and returns its owner lock. A job cancelled
+/// before the lock was taken stays cancelled.
+fn start_queued(root: &Path, job: &str) -> Result<File, JobError> {
+    let owner = JobRegistry::own(root, job)?;
+    if JobRegistry::status(root, job)?.state != JobState::Queued {
+        return Err(JobError::Invalid(format!(
+            "job {job} was cancelled before it started"
+        )));
+    }
+    JobRegistry::set_state(root, job, JobState::Running, "running")?;
+    Ok(owner)
 }
 
 /// Reads a tool response into a job's final state and detail.
@@ -184,5 +205,26 @@ fn outcome(response: &str) -> (JobState, String) {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("the run reported no result"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancelled_queued_job_never_starts() {
+        let root = std::env::temp_dir().join(format!("icstudio-queued-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        JobRegistry::create(&root, "drc-1", "drc", "queued", 0).unwrap();
+        let other = JobRegistry::own(&root, "drc-1").unwrap();
+        assert!(Jobs::default().cancel(&root, "drc-1").is_err());
+        drop(other);
+        let cancelled = Jobs::default().cancel(&root, "drc-1").unwrap();
+        assert_eq!(cancelled.state, JobState::Cancelled);
+        assert!(start_queued(&root, "drc-1").is_err());
+        let status = JobRegistry::status(&root, "drc-1").unwrap();
+        assert_eq!(status.state, JobState::Cancelled);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

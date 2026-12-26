@@ -25,8 +25,9 @@ ok=0
 bad=0
 # Tracked files only: a reused checkout may also hold ignored ones.
 git -C "$WORK/pdk" ls-files -- 'cells/*.gds' >"$WORK/cells.tracked"
-sed "s|^|$WORK/pdk/|" "$WORK/cells.tracked" | sort >"$WORK/cells.list"
-while IFS= read -r source; do
+sort "$WORK/cells.tracked" >"$WORK/cells.list"
+while IFS= read -r cell_path; do
+    source="$WORK/pdk/$cell_path"
     name=$(basename "$source" .gds)
     rm -f "$WORK/out.gds"
     if "$CLI" layout import --path "$WORK/project" --name "$name" --input "$source" --format gds >/dev/null &&

@@ -200,14 +200,14 @@ pub struct Viewport {
     /// Canvas pixels per database unit.
     pub scale: f32,
     /// Canvas x of layout coordinate 0.
-    pub offset_x: f32,
+    pub offset_x: f64,
     /// Canvas y of layout coordinate 0.
-    pub offset_y: f32,
+    pub offset_y: f64,
 }
 
 impl Viewport {
     /// Explicit mapping.
-    pub fn new(width: f32, height: f32, scale: f32, offset_x: f32, offset_y: f32) -> Self {
+    pub fn new(width: f32, height: f32, scale: f32, offset_x: f64, offset_y: f64) -> Self {
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
@@ -224,7 +224,7 @@ impl Viewport {
 
     /// One database unit per pixel, layout origin at the bottom-left corner.
     pub fn identity(width: f32, height: f32) -> Self {
-        Viewport::new(width, height, 1.0, 0.0, height)
+        Viewport::new(width, height, 1.0, 0.0, f64::from(height))
     }
 
     /// Fits a layout-space bounding box cleanly centered inside the canvas with `padding`.
@@ -255,13 +255,9 @@ impl Viewport {
         };
         let center_x = (i128::from(bounds.min_x) + i128::from(bounds.max_x)) as f64 * 0.5;
         let center_y = (i128::from(bounds.min_y) + i128::from(bounds.max_y)) as f64 * 0.5;
-        // The offsets are `f32`: zooming so far that they pass 2^20 pixels
-        // would lose the position of something small and far from the origin.
-        let farthest = center_x.abs().max(center_y.abs()).max(1.0);
-        let scale = scale.min((f64::from(1_u32 << 20) / farthest) as f32);
         let scale_f64 = f64::from(scale);
-        let offset_x = (f64::from(width) * 0.5 - center_x * scale_f64) as f32;
-        let offset_y = (f64::from(height) * 0.5 + center_y * scale_f64) as f32;
+        let offset_x = f64::from(width) * 0.5 - center_x * scale_f64;
+        let offset_y = f64::from(height) * 0.5 + center_y * scale_f64;
         Viewport::new(width, height, scale, offset_x, offset_y)
     }
 
@@ -273,8 +269,8 @@ impl Viewport {
     /// Maps exact layout coordinates to canvas coordinates.
     fn screen(&self, x: i128, y: i128) -> Point {
         Point::new(
-            (x as f64 * f64::from(self.scale) + f64::from(self.offset_x)) as f32,
-            (f64::from(self.offset_y) - y as f64 * f64::from(self.scale)) as f32,
+            (x as f64 * f64::from(self.scale) + self.offset_x) as f32,
+            (self.offset_y - y as f64 * f64::from(self.scale)) as f32,
         )
     }
 
@@ -2111,6 +2107,16 @@ mod tests {
         assert!(scene.visible_layers().is_empty());
         assert_eq!(scene.bounds(), Rect::ZERO);
         assert!(!scene.truncated());
+    }
+
+    #[test]
+    fn fit_scale_does_not_depend_on_position() {
+        let square = |x| LayoutRect::new(x, 0, x + 1000, 1000).unwrap();
+        let near = Viewport::fit(square(0), 900.0, 700.0, 24.0);
+        let far = Viewport::fit(square(1_000_000_000), 900.0, 700.0, 24.0);
+        assert_eq!(near.scale, far.scale);
+        let width = far.screen_rect(square(1_000_000_000)).unwrap().width;
+        assert!((width - 652.0).abs() < 1.0, "{width}");
     }
 
     #[test]

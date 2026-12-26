@@ -20388,8 +20388,10 @@ impl Workbench {
                 .clamp(ds::zoom::MIN, ds::zoom::MAX);
         } else {
             let (center_x, center_y) = geometry.center();
-            layout.viewport.offset_x = size.0 / 2.0 - center_x as f32 * layout.viewport.scale;
-            layout.viewport.offset_y = size.1 / 2.0 + center_y as f32 * layout.viewport.scale;
+            layout.viewport.offset_x =
+                f64::from(size.0) / 2.0 - center_x * f64::from(layout.viewport.scale);
+            layout.viewport.offset_y =
+                f64::from(size.1) / 2.0 + center_y * f64::from(layout.viewport.scale);
         }
         layout.is_fitted = false;
         if let Some(session) = layout.session.as_ref() {
@@ -22174,11 +22176,11 @@ impl Workbench {
         let viewport = self.layout.as_ref()?.viewport;
         Some((
             snap_dbu(
-                ((px.0 - viewport.offset_x) / viewport.scale).round() as i64,
+                ((f64::from(px.0) - viewport.offset_x) / f64::from(viewport.scale)).round() as i64,
                 ds::draw::SNAP_DBU,
             ),
             snap_dbu(
-                ((viewport.offset_y - px.1) / viewport.scale).round() as i64,
+                ((viewport.offset_y - f64::from(px.1)) / f64::from(viewport.scale)).round() as i64,
                 ds::draw::SNAP_DBU,
             ),
         ))
@@ -34384,8 +34386,8 @@ impl Workbench {
 
     fn pan_layout(layout: &mut LayoutCanvas, dx: f32, dy: f32) {
         layout.is_fitted = false;
-        layout.viewport.offset_x += dx;
-        layout.viewport.offset_y += dy;
+        layout.viewport.offset_x += f64::from(dx);
+        layout.viewport.offset_y += f64::from(dy);
         if let Some(session) = layout.session.as_ref() {
             layout.scene = LayoutScene::build_in_cell(
                 &session.layout,
@@ -34411,11 +34413,13 @@ impl Workbench {
         layout.zoom = zoom;
         let center_x = layout.viewport.width / 2.0;
         let center_y = layout.viewport.height / 2.0;
-        let world_x = (center_x - layout.viewport.offset_x) / layout.viewport.scale;
-        let world_y = (layout.viewport.offset_y - center_y) / layout.viewport.scale;
+        let world_x =
+            (f64::from(center_x) - layout.viewport.offset_x) / f64::from(layout.viewport.scale);
+        let world_y =
+            (layout.viewport.offset_y - f64::from(center_y)) / f64::from(layout.viewport.scale);
         layout.viewport.scale *= factor;
-        layout.viewport.offset_x = center_x - world_x * layout.viewport.scale;
-        layout.viewport.offset_y = center_y + world_y * layout.viewport.scale;
+        layout.viewport.offset_x = f64::from(center_x) - world_x * f64::from(layout.viewport.scale);
+        layout.viewport.offset_y = f64::from(center_y) + world_y * f64::from(layout.viewport.scale);
         if let Some(session) = layout.session.as_ref() {
             layout.scene = LayoutScene::build_in_cell(
                 &session.layout,
@@ -35252,8 +35256,9 @@ impl Workbench {
                     let viewport = layout.viewport;
                     let local_x = x - self.layout_canvas_left();
                     (
-                        (local_x - viewport.offset_x) / viewport.scale,
-                        (viewport.offset_y - y) / viewport.scale,
+                        ((f64::from(local_x) - viewport.offset_x) / f64::from(viewport.scale))
+                            as f32,
+                        ((viewport.offset_y - f64::from(y)) / f64::from(viewport.scale)) as f32,
                     )
                 }
                 None => (x, y),
@@ -57665,8 +57670,8 @@ fn pcell_preview_rect(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> Opt
 /// (the inverse of the draw tools' pointer conversion).
 fn layout_screen_point(viewport: Viewport, dbu: (i64, i64)) -> (f32, f32) {
     (
-        dbu.0 as f32 * viewport.scale + viewport.offset_x,
-        viewport.offset_y - dbu.1 as f32 * viewport.scale,
+        (dbu.0 as f64 * f64::from(viewport.scale) + viewport.offset_x) as f32,
+        (viewport.offset_y - dbu.1 as f64 * f64::from(viewport.scale)) as f32,
     )
 }
 
@@ -125776,8 +125781,8 @@ END LIBRARY
             (f32::from(size.width), f32::from(size.height)),
         );
         (
-            dbu.0 as f32 * viewport.scale + viewport.offset_x,
-            viewport.offset_y - dbu.1 as f32 * viewport.scale,
+            (dbu.0 as f64 * f64::from(viewport.scale) + viewport.offset_x) as f32,
+            (viewport.offset_y - dbu.1 as f64 * f64::from(viewport.scale)) as f32,
         )
     }
 
@@ -138977,8 +138982,8 @@ END LIBRARY
             );
             let origin = canvas_bounds.origin;
             let at = point(
-                origin.x + px(15.0 * viewport.scale + viewport.offset_x),
-                origin.y + px(viewport.offset_y - 42.0 * viewport.scale),
+                origin.x + px(15.0 * viewport.scale + viewport.offset_x as f32),
+                origin.y + px(viewport.offset_y as f32 - 42.0 * viewport.scale),
             );
             mouse_down_at(window, cx, at, 1);
             assert!(window.try_find("inspector-error").is_none());
