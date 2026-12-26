@@ -956,11 +956,12 @@ fn union_notch(rects: &[Rect], spacing: i128) -> Option<Rect> {
     (!found.is_empty()).then(|| union_bounds(&found))
 }
 
-/// Whether the offset `(dx, dy)` is shorter than `limit`. Saturates, because a
-/// doubled rule value squared does not fit `i128`.
+/// Whether the offset `(dx, dy)` is shorter than `limit`, exactly. A doubled
+/// rule value squared fits `u128` but not `i128`.
 fn closer(dx: i128, dy: i128, limit: i128) -> bool {
-    let length = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
-    length < limit.saturating_mul(limit)
+    let limit = u128::try_from(limit).unwrap_or(0);
+    let (dx, dy) = (dx.unsigned_abs(), dy.unsigned_abs());
+    dx < limit && dy < limit && dx * dx < limit * limit - dy * dy
 }
 
 /// Whether a union of axis-aligned rectangles is anywhere narrower than
@@ -2403,6 +2404,10 @@ mod tests {
         let rects = [rect(0, 0, 10, 10), rect(20, 20, 30, 30), rect(0, 20, 5, 30)];
         let limit = 2 * i128::from(i64::MAX);
         assert!(!closer(limit, limit, limit));
+        let side = 10_000_000_000_000_000_000;
+        assert!(closer(side, side, 15_000_000_000_000_000_000));
+        assert!(!closer(side, side, 14_000_000_000_000_000_000));
+        assert!(closer(3, 4, 6) && !closer(3, 4, 5));
         union_notch(&rects, limit);
         union_is_narrower(&rects, limit);
     }
