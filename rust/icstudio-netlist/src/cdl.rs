@@ -10,6 +10,12 @@
 //! *.ENDS [<name>]                        (name, when present, must match)
 //! ```
 //!
+//! `.SUBCKT` and `.ENDS`, as foundry CDL files write them, are read the same
+//! way; the writer emits the `*.` form.
+//!
+//! `*.PININFO` lines are ignored, and the `/` before a subcircuit name in an
+//! `X` line is accepted.
+//!
 //! Device lines follow SPICE within this IR: `R`/`C`/`V`/`I` take two terminals
 //! plus a value, `M` takes four terminals plus a model, and `X` takes two or
 //! more terminals plus the subcircuit name. Trailing instance tokens must be
@@ -23,7 +29,7 @@
 //! first line's number. The first leading comment line, when present, becomes
 //! the netlist title; other comments are discarded.
 //!
-//! Anything else — unknown directives such as `*.MODEL` or `*.PININFO`,
+//! Anything else — unknown directives such as `*.MODEL`,
 //! unknown device designators, instances outside a subckt, a mismatched
 //! `*.ENDS` name, or a subckt left open at end of input — is rejected with a
 //! line-numbered [`NetlistError`]. The first subckt is the top circuit, as in
@@ -55,10 +61,22 @@ impl CdlParser {
             if trimmed.is_empty() {
                 continue;
             }
-            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            let mut tokens: Vec<&str> = trimmed.split_whitespace().collect();
             let head = tokens[0];
+            // Pin directions carry nothing this structural IR holds.
+            if head.eq_ignore_ascii_case("*.PININFO") {
+                continue;
+            }
+            // `X... nets / cell` is CDL's subcircuit call; the slash only
+            // separates the nets from the cell name.
+            if head.starts_with(['X', 'x']) {
+                tokens.retain(|token| *token != "/");
+            }
             if let Some(directive) = head.strip_prefix("*.") {
                 parse_directive(&mut builder, directive, head, &tokens, line_number)?;
+            } else if head.eq_ignore_ascii_case(".SUBCKT") || head.eq_ignore_ascii_case(".ENDS") {
+                // Foundry CDL writes these two without the `*` pragma.
+                parse_directive(&mut builder, &head[1..], head, &tokens, line_number)?;
             } else if head.starts_with('.') {
                 return Err(invalid(format!(
                     "unsupported CDL directive '{head}' at line {line_number}"

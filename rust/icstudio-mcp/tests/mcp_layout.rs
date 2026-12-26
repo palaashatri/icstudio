@@ -86,6 +86,7 @@ fn rect_shape(layer: u16, datatype: u16, rect: Rect) -> LayoutShape {
 /// TOP holds two rectangles and one LEAF instance; LEAF holds one rectangle.
 fn chip_layout() -> Layout {
     let leaf = LayoutCell {
+        labels: Vec::new(),
         name: "LEAF".to_string(),
         shapes: vec![rect_shape(
             10,
@@ -95,6 +96,7 @@ fn chip_layout() -> Layout {
         instances: Vec::new(),
     };
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: vec![
             rect_shape(1, 0, Rect::new(0, 0, 100, 50).expect("top rectangle")),
@@ -184,6 +186,7 @@ fn layout_inspect_is_bounded() {
         layout.cells.insert(
             name.clone(),
             LayoutCell {
+                labels: Vec::new(),
                 name,
                 shapes: Vec::new(),
                 instances: Vec::new(),
@@ -1932,6 +1935,7 @@ fn route_rectangle(min_x: i64, min_y: i64, max_x: i64, max_y: i64) -> LayoutShap
 
 fn route_single_layout() -> Layout {
     let leaf = LayoutCell {
+        labels: Vec::new(),
         name: "LEAF".to_string(),
         shapes: vec![
             route_rectangle(0, 0, 100, 100),
@@ -1940,6 +1944,7 @@ fn route_single_layout() -> Layout {
         instances: Vec::new(),
     };
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: vec![route_rectangle(200, -100, 300, 200)],
         instances: vec![Instance {
@@ -1966,6 +1971,7 @@ fn route_single_layout() -> Layout {
 /// selecting layer 1 puts the obstacle on `stack[0]`.
 fn route_layer_layout() -> Layout {
     let leaf = LayoutCell {
+        labels: Vec::new(),
         name: "LEAF".to_string(),
         shapes: vec![
             rect_shape(10, 0, Rect::new(0, 0, 100, 100).unwrap()),
@@ -1974,6 +1980,7 @@ fn route_layer_layout() -> Layout {
         instances: Vec::new(),
     };
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: vec![rect_shape(1, 0, Rect::new(200, -100, 300, 200).unwrap())],
         instances: vec![Instance {
@@ -2022,6 +2029,7 @@ fn route_single_schematic() -> icstudio_schematic::Schematic {
 /// leaf. Pad centres are exact multiples of the 50-DBU routing grid.
 fn route_all_layout() -> Layout {
     let leaf_a = LayoutCell {
+        labels: Vec::new(),
         name: "LEAF_A".to_string(),
         shapes: vec![
             route_rectangle(-250, -50, -150, 50),
@@ -2030,6 +2038,7 @@ fn route_all_layout() -> Layout {
         instances: Vec::new(),
     };
     let leaf_b = LayoutCell {
+        labels: Vec::new(),
         name: "LEAF_B".to_string(),
         shapes: vec![
             route_rectangle(200, -450, 300, -350),
@@ -2038,11 +2047,13 @@ fn route_all_layout() -> Layout {
         instances: Vec::new(),
     };
     let leaf_solo = LayoutCell {
+        labels: Vec::new(),
         name: "LEAF_SOLO".to_string(),
         shapes: vec![route_rectangle(950, -450, 1050, -350)],
         instances: Vec::new(),
     };
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: vec![
             route_rectangle(-300, -550, -250, 550),
@@ -3524,6 +3535,7 @@ fn route_pair_layout(
     top_extra: Vec<LayoutShape>,
 ) -> Layout {
     let leaf = LayoutCell {
+        labels: Vec::new(),
         name: "LEAF".to_string(),
         shapes: pads
             .into_iter()
@@ -3538,6 +3550,7 @@ fn route_pair_layout(
         Rect::new(2000, 2000, 2100, 2100).unwrap(),
     ));
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: top_shapes,
         instances: vec![Instance {
@@ -4242,6 +4255,7 @@ fn write_canonical_route_technology(
 /// committed route starts at index 2.
 fn route_canonical_widths_layout() -> Layout {
     let leaf = LayoutCell {
+        labels: Vec::new(),
         name: "LEAF".to_string(),
         shapes: vec![
             rect_shape(1, 0, Rect::new(0, 0, 500, 500).unwrap()),
@@ -4250,6 +4264,7 @@ fn route_canonical_widths_layout() -> Layout {
         instances: Vec::new(),
     };
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: vec![
             rect_shape(1, 0, Rect::new(1000, -5000, 1500, 5000).unwrap()),

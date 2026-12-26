@@ -38,6 +38,7 @@ fn path_shape(layer: u16, datatype: u16, points: &[(i64, i64)], width: i64) -> L
 
 fn cell(name: &str, shapes: Vec<LayoutShape>) -> LayoutCell {
     LayoutCell {
+        labels: Vec::new(),
         name: name.to_string(),
         shapes,
         instances: Vec::new(),
@@ -214,6 +215,7 @@ fn path_vertices_are_transformed_through_instances() {
 
     let leaf = cell("LEAF", vec![path_shape(1, 0, &[(0, 0), (10, 0)], 2)]);
     let top = LayoutCell {
+        labels: Vec::new(),
         name: "TOP".to_string(),
         shapes: Vec::new(),
         instances: vec![Instance {

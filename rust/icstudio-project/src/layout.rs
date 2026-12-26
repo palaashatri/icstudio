@@ -21,8 +21,13 @@
 //! - `BOUNDARY` elements: `LAYER`, `DATATYPE`, `XY` terminated by `ENDEL`.
 //!   A rectangle becomes its 4 corners; a polygon gets its first point
 //!   repeated at the end, per spec (`XY` first point == last point).
-//! - `PATH` elements: `LAYER`, `DATATYPE`, `PATHTYPE` 4, `WIDTH` (int32 DBU),
-//!   `BGNEXTN`/`ENDEXTN` 0 (flush ends), `XY`, `ENDEL`.
+//! - `PATH` elements: `LAYER`, `DATATYPE`, `PATHTYPE` 2 (square ends, half
+//!   the width past each end), `WIDTH` (int32 DBU), `XY`, `ENDEL`. Flush
+//!   (type 0) and custom-ended (type 4) paths read as rectangles with their
+//!   exact extent; see `path_geometry` for what stays a path.
+//! - `TEXT` elements: `LAYER`, `TEXTTYPE`, `XY`, `STRING` (at most 512
+//!   bytes). `PRESENTATION`, `STRANS`, `MAG`, `ANGLE`, `PATHTYPE`, and
+//!   `WIDTH` are accepted on read and dropped: they only affect drawing.
 //! - `SREF` elements: `SNAME`, `STRANS` (mirror bit only), `MAG` 1.0,
 //!   `ANGLE`, `XY` origin, `ENDEL`. The model carries only the eight
 //!   `STRANS`/`ANGLE` transform combinations, so no arbitrary angle or
@@ -52,7 +57,7 @@
 //!
 //! # Not supported (never emitted; the reader rejects them by name)
 //!
-//! `AREF` (the model has no placement arrays), `NODE`, `TEXT`/`TEXTTYPE`,
+//! `AREF` (the model has no placement arrays), `NODE`,
 //! `BOX`, `FORMAT`/`MASK`/`ENDMASKS`, and any other record outside the
 //! supported list above. Shape properties are not emitted either (only the
 //! `SREF` name property described above).
@@ -60,8 +65,8 @@
 //! # Names and limits
 //!
 //! Per spec, ASCII payloads are padded with one trailing NUL byte when odd
-//! length. The writer never truncates: `LIBNAME` is at most 44 bytes,
-//! `STRNAME`/`SNAME` at most 32, `PROPVALUE` at most 128, printable ASCII
+//! length. The writer never truncates: `LIBNAME`, `STRNAME`,
+//! and `SNAME` are at most 127 bytes, `PROPVALUE` at most 128, printable ASCII
 //! only, and every violation is a named [`LayoutError`]. One `XY` record
 //! holds at most 8191 points (4 + 8*8191 = 65532 bytes fits the 16-bit
 //! length field); coordinates and path widths must fit signed 32-bit DBU.
@@ -89,10 +94,11 @@ const GDS_VERSION: i16 = 600;
 pub const GDS_DEFAULT_USER_UNIT_METERS: f64 = 1e-6;
 /// One record holds at most 65535 bytes: 4 framing bytes + 8 per XY point.
 const MAX_XY_POINTS: usize = 8191;
-/// GDSII `LIBNAME` limit.
-const LIBNAME_MAX_BYTES: usize = 44;
-/// GDSII `STRNAME`/`SNAME` limit.
-const STRNAME_MAX_BYTES: usize = 32;
+/// `LIBNAME` limit. The original stream format stopped at 44 bytes; current
+/// tools and open PDKs (sky130 reaches 49) write longer names.
+const LIBNAME_MAX_BYTES: usize = 127;
+/// `STRNAME`/`SNAME` limit. Raised from the original 32 bytes likewise.
+const STRNAME_MAX_BYTES: usize = 127;
 /// GDSII `PROPVALUE` limit.
 const PROPVALUE_MAX_BYTES: usize = 128;
 
@@ -103,6 +109,8 @@ const DATA_INT2: u8 = 0x02;
 const DATA_INT4: u8 = 0x03;
 const DATA_REAL8: u8 = 0x05;
 const DATA_ASCII: u8 = 0x06;
+/// Longest label text, the GDSII `STRING` limit.
+const LABEL_MAX_BYTES: usize = 512;
 
 /// GDSII record types used by the layout reader and writer.
 mod record {
@@ -117,6 +125,10 @@ mod record {
     pub const BOUNDARY: u8 = 0x08;
     pub const PATH: u8 = 0x09;
     pub const SREF: u8 = 0x0A;
+    pub const TEXT: u8 = 0x0C;
+    pub const TEXTTYPE: u8 = 0x16;
+    pub const PRESENTATION: u8 = 0x17;
+    pub const STRING: u8 = 0x19;
     pub const LAYER: u8 = 0x0D;
     pub const DATATYPE: u8 = 0x0E;
     pub const WIDTH: u8 = 0x0F;
@@ -316,12 +328,23 @@ pub struct Instance {
     pub transform: Transform,
 }
 
-/// One layout cell: drawn shapes plus instances of other cells.
+/// A text annotation anchored at a point, as GDSII `TEXT` carries it. It
+/// names pins and nets and is not geometry: rule checks ignore it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutLabel {
+    pub layer: u16,
+    pub texttype: u16,
+    pub position: (i64, i64),
+    pub text: String,
+}
+
+/// One layout cell: drawn shapes, labels, and instances of other cells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutCell {
     pub name: String,
     pub shapes: Vec<LayoutShape>,
     pub instances: Vec<Instance>,
+    pub labels: Vec<LayoutLabel>,
 }
 
 /// Hierarchical layout library.
@@ -390,6 +413,9 @@ impl Layout {
             }
             for shape in &cell.shapes {
                 shape.validate()?;
+            }
+            for label in &cell.labels {
+                check_gds_name(&label.text, "label", LABEL_MAX_BYTES)?;
             }
         }
         self.check_acyclic()
@@ -509,6 +535,9 @@ fn write_cell(out: &mut Vec<u8>, cell: &LayoutCell) -> Result<(), LayoutError> {
     for instance in &cell.instances {
         write_instance(out, instance)?;
     }
+    for label in &cell.labels {
+        write_label(out, label)?;
+    }
     push_empty(out, record::ENDSTR);
     Ok(())
 }
@@ -546,19 +575,32 @@ fn write_shape(out: &mut Vec<u8>, shape: &LayoutShape) -> Result<(), LayoutError
             push_empty(out, record::PATH);
             push_int2(out, record::LAYER, layer);
             push_int2(out, record::DATATYPE, datatype);
-            push_int2(out, record::PATHTYPE, 4);
+            // Square ends: the model path overshoots by half its width.
+            push_int2(out, record::PATHTYPE, 2);
             let width = i32::try_from(*width).map_err(|_| {
                 LayoutError::new(format!(
                     "GDSII path width {width} does not fit signed 32-bit"
                 ))
             })?;
             push_int4(out, record::WIDTH, width);
-            push_int4(out, record::BGNEXTN, 0);
-            push_int4(out, record::ENDEXTN, 0);
             push_xy(out, points)?;
             push_empty(out, record::ENDEL);
         }
     }
+    Ok(())
+}
+
+fn write_label(out: &mut Vec<u8>, label: &LayoutLabel) -> Result<(), LayoutError> {
+    push_empty(out, record::TEXT);
+    push_int2(out, record::LAYER, gds_layer(label.layer, "LAYER")?);
+    push_int2(
+        out,
+        record::TEXTTYPE,
+        gds_layer(label.texttype, "TEXTTYPE")?,
+    );
+    push_xy(out, &[label.position])?;
+    push_ascii(out, record::STRING, &label.text);
+    push_empty(out, record::ENDEL);
     Ok(())
 }
 
@@ -613,6 +655,17 @@ fn gds_layer(value: u16, name: &str) -> Result<i16, LayoutError> {
 /// balanced structure/element records, and a final `ENDLIB`. The last
 /// structure is taken as the top cell (GDSII has no explicit top marker).
 pub fn read_gds(bytes: &[u8]) -> Result<Layout, LayoutError> {
+    decode_gds(bytes, false)
+}
+
+/// [`read_gds`] for a project's own snapshots. Earlier releases wrote square
+/// ended paths as `PATHTYPE` 4 with no extensions; the store has not written
+/// that since, so there it still means square.
+pub(crate) fn read_stored_gds(bytes: &[u8]) -> Result<Layout, LayoutError> {
+    decode_gds(bytes, true)
+}
+
+fn decode_gds(bytes: &[u8], stored: bool) -> Result<Layout, LayoutError> {
     let records = gds::parse(bytes)?;
     let mut index = 0usize;
 
@@ -681,7 +734,7 @@ pub fn read_gds(bytes: &[u8]) -> Result<Layout, LayoutError> {
         let record = take(&records, &mut index, "ENDLIB")?;
         match record.record_type {
             record::BGNSTR => {
-                top = Some(read_structure(&records, &mut index, &mut cells)?);
+                top = Some(read_structure(&records, &mut index, &mut cells, stored)?);
             }
             record::ENDLIB => {
                 if record.data_type != DATA_NODATA || !record.payload.is_empty() {
@@ -719,6 +772,7 @@ fn read_structure(
     records: &[gds::Record],
     index: &mut usize,
     cells: &mut BTreeMap<String, LayoutCell>,
+    stored: bool,
 ) -> Result<String, LayoutError> {
     let strname = take(records, index, "STRNAME")?;
     if strname.record_type != record::STRNAME || strname.data_type != DATA_ASCII {
@@ -740,13 +794,15 @@ fn read_structure(
         name: name.clone(),
         shapes: Vec::new(),
         instances: Vec::new(),
+        labels: Vec::new(),
     };
     loop {
         let record = take(records, index, "ENDSTR")?;
         match record.record_type {
             record::BOUNDARY => read_boundary(records, index, &mut cell.shapes)?,
-            record::PATH => read_path(records, index, &mut cell.shapes)?,
+            record::PATH => read_path(records, index, &mut cell.shapes, stored)?,
             record::SREF => read_sref(records, index, &mut cell.instances)?,
+            record::TEXT => read_text(records, index, &mut cell.labels)?,
             record::ENDSTR => break,
             other => {
                 return Err(LayoutError::new(format!(
@@ -805,14 +861,74 @@ fn read_boundary(
     Ok(())
 }
 
+/// Reads one `TEXT` element. Its presentation, orientation, and size
+/// records only affect drawing and are not kept.
+fn read_text(
+    records: &[gds::Record],
+    index: &mut usize,
+    labels: &mut Vec<LayoutLabel>,
+) -> Result<(), LayoutError> {
+    let mut layer: Option<u16> = None;
+    let mut texttype: Option<u16> = None;
+    let mut points: Option<Vec<(i64, i64)>> = None;
+    let mut text: Option<String> = None;
+    loop {
+        let record = take(records, index, "ENDEL")?;
+        match record.record_type {
+            record::LAYER => set_once(
+                &mut layer,
+                non_negative_int2(record, "LAYER")?,
+                "LAYER",
+                "TEXT",
+            )?,
+            record::TEXTTYPE => set_once(
+                &mut texttype,
+                non_negative_int2(record, "TEXTTYPE")?,
+                "TEXTTYPE",
+                "TEXT",
+            )?,
+            record::PRESENTATION
+            | record::STRANS
+            | record::MAG
+            | record::ANGLE
+            | record::PATHTYPE
+            | record::WIDTH => {}
+            record::XY => set_once(&mut points, xy(record)?, "XY", "TEXT")?,
+            record::STRING => set_once(&mut text, ascii(&record.payload)?, "STRING", "TEXT")?,
+            record::ENDEL => break,
+            other => {
+                return Err(LayoutError::new(format!(
+                    "unexpected GDSII record 0x{other:02x} at byte {} in TEXT",
+                    record.offset
+                )));
+            }
+        }
+    }
+    let missing = |field: &str| LayoutError::new(format!("GDSII TEXT is missing {field}"));
+    let points = points.ok_or_else(|| missing("XY"))?;
+    let [position] = points[..] else {
+        return Err(LayoutError::new("GDSII TEXT XY must hold one point"));
+    };
+    labels.push(LayoutLabel {
+        layer: layer.ok_or_else(|| missing("LAYER"))?,
+        texttype: texttype.ok_or_else(|| missing("TEXTTYPE"))?,
+        position,
+        text: text.ok_or_else(|| missing("STRING"))?,
+    });
+    Ok(())
+}
+
 fn read_path(
     records: &[gds::Record],
     index: &mut usize,
     shapes: &mut Vec<LayoutShape>,
+    stored: bool,
 ) -> Result<(), LayoutError> {
     let mut layer: Option<u16> = None;
     let mut datatype: Option<u16> = None;
     let mut width: Option<i64> = None;
+    let mut path_type = None;
+    let (mut begin_extension, mut end_extension) = (0i64, 0i64);
     let mut points: Option<Vec<(i64, i64)>> = None;
     loop {
         let record = take(records, index, "ENDEL")?;
@@ -829,9 +945,12 @@ fn read_path(
                 "DATATYPE",
                 "PATH",
             )?,
-            record::PATHTYPE => {
-                int2_field(record, "PATHTYPE")?;
-            }
+            record::PATHTYPE => set_once(
+                &mut path_type,
+                int2_field(record, "PATHTYPE")?,
+                "PATHTYPE",
+                "PATH",
+            )?,
             record::WIDTH => {
                 let value = i64::from(int4_field(record, "WIDTH")?);
                 if value < 0 {
@@ -841,8 +960,11 @@ fn read_path(
                 }
                 set_once(&mut width, value, "WIDTH", "PATH")?;
             }
-            record::BGNEXTN | record::ENDEXTN => {
-                int4_field(record, "extension")?;
+            record::BGNEXTN => {
+                begin_extension = i64::from(int4_field(record, "extension")?);
+            }
+            record::ENDEXTN => {
+                end_extension = i64::from(int4_field(record, "extension")?);
             }
             record::XY => set_once(&mut points, xy(record)?, "XY", "PATH")?,
             record::ENDEL => break,
@@ -862,15 +984,78 @@ fn read_path(
             "GDSII PATH XY must contain at least 2 points",
         ));
     }
-    shapes.push(LayoutShape {
-        layer,
-        datatype,
-        geometry: Geometry::Path {
-            points,
-            width: width.unwrap_or(0),
-        },
-    });
+    let width = width.unwrap_or(0);
+    // Absent means type 0, flush. Round ends (1) are read as square.
+    let (begin, end) = match path_type.unwrap_or(0) {
+        0 => (0, 0),
+        4 if stored && begin_extension == 0 && end_extension == 0 => (width / 2, width / 2),
+        4 => (begin_extension, end_extension),
+        _ => (width / 2, width / 2),
+    };
+    for geometry in path_geometry(points, width, begin, end) {
+        shapes.push(LayoutShape {
+            layer,
+            datatype,
+            geometry,
+        });
+    }
     Ok(())
+}
+
+/// The model geometry of a stream path whose ends overshoot by `begin` and
+/// `end`.
+///
+/// A model path overshoots both ends by half its width, so such a path stays a
+/// path. Any other end style becomes one rectangle per segment with exactly the
+/// drawn extent, joined squarely at the bends. A path with a slanted segment,
+/// an odd or zero width, or an end trimmed past its whole segment cannot be
+/// written that way and stays a path, with square ends.
+pub(crate) fn path_geometry(
+    points: Vec<(i64, i64)>,
+    width: i64,
+    begin: i64,
+    end: i64,
+) -> Vec<Geometry> {
+    let half = width / 2;
+    if (begin, end) != (half, half)
+        && width > 0
+        && width % 2 == 0
+        && let Some(rects) = segment_rects(&points, half, begin, end)
+    {
+        return rects.into_iter().map(Geometry::Rectangle).collect();
+    }
+    vec![Geometry::Path { points, width }]
+}
+
+fn segment_rects(points: &[(i64, i64)], half: i64, begin: i64, end: i64) -> Option<Vec<Rect>> {
+    let mut vertices = points.to_vec();
+    vertices.dedup();
+    let segments = vertices.len().checked_sub(1).filter(|count| *count > 0)?;
+    (0..segments)
+        .map(|index| {
+            let (from, to) = (vertices[index], vertices[index + 1]);
+            let before = if index == 0 { begin } else { half };
+            let after = if index + 1 == segments { end } else { half };
+            // Extent along the segment's axis, whichever way it runs.
+            let along = |a: i64, b: i64| {
+                let (low, high) = if a < b {
+                    (a.checked_sub(before)?, b.checked_add(after)?)
+                } else {
+                    (b.checked_sub(after)?, a.checked_add(before)?)
+                };
+                (low < high).then_some((low, high))
+            };
+            let across = |c: i64| Some((c.checked_sub(half)?, c.checked_add(half)?));
+            let (x, y) = if from.1 == to.1 {
+                (along(from.0, to.0)?, across(from.1)?)
+            } else if from.0 == to.0 {
+                (across(from.0)?, along(from.1, to.1)?)
+            } else {
+                return None;
+            };
+            Rect::new(x.0, y.0, x.1, y.1).ok()
+        })
+        .collect()
 }
 
 fn read_sref(
@@ -1271,6 +1456,7 @@ mod tests {
         use Transform::*;
 
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 LayoutShape {
@@ -1297,6 +1483,7 @@ mod tests {
 
         let transforms = [R0, R90, R180, R270, MX, MY, MXR90, MYR90];
         let mid = LayoutCell {
+            labels: Vec::new(),
             name: "MID".to_string(),
             shapes: vec![LayoutShape {
                 layer: 10,
@@ -1316,6 +1503,7 @@ mod tests {
         };
 
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![LayoutShape {
                 layer: 20,
@@ -1436,10 +1624,10 @@ mod tests {
     #[test]
     fn unknown_record_is_rejected() {
         let mut elements = Vec::new();
-        push_ascii(&mut elements, 0x0C, "TEXT");
+        push_empty(&mut elements, 0x15); // NODE
         let bytes = library_stream(&structure("A", &elements));
         let error = read_gds(&bytes).unwrap_err();
-        assert!(error.0.contains("0x0c"), "{error}");
+        assert!(error.0.contains("0x15"), "{error}");
     }
 
     #[test]
@@ -1525,6 +1713,7 @@ mod tests {
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: vec![LayoutShape {
                     layer: 1,
@@ -1769,6 +1958,7 @@ mod tests {
         cells.insert(
             "TOP".to_string(),
             LayoutCell {
+                labels: Vec::new(),
                 name: "TOP".to_string(),
                 shapes: Vec::new(),
                 instances: Vec::new(),
@@ -1797,18 +1987,18 @@ mod tests {
 
     #[test]
     fn writer_names_name_point_and_datatype_limits() {
-        // LIBNAME over 44 bytes: named, never truncated.
+        // LIBNAME over 127 bytes: named, never truncated.
         let mut layout = tiny_layout();
-        layout.name = "A".repeat(45);
+        layout.name = "A".repeat(128);
         let error = write_gds(&layout).unwrap_err();
         assert!(
-            error.0.contains("exceeds the GDSII limit of 44 bytes"),
+            error.0.contains("exceeds the GDSII limit of 127 bytes"),
             "{error}"
         );
 
-        // STRNAME over 32 bytes.
+        // STRNAME over 127 bytes.
         let mut layout = tiny_layout();
-        let long = "C".repeat(33);
+        let long = "C".repeat(128);
         layout.top = long.clone();
         let cell = layout.cells.remove("TOP").unwrap();
         layout
@@ -1816,7 +2006,7 @@ mod tests {
             .insert(long.clone(), LayoutCell { name: long, ..cell });
         let error = write_gds(&layout).unwrap_err();
         assert!(
-            error.0.contains("exceeds the GDSII limit of 32 bytes"),
+            error.0.contains("exceeds the GDSII limit of 127 bytes"),
             "{error}"
         );
 
@@ -1850,5 +2040,45 @@ mod tests {
             error.0.contains("DATATYPE") && error.0.contains("signed 16-bit"),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod stored_path_tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_type_4_path_without_extensions_stays_square_ended() {
+        let path = Geometry::Path {
+            points: vec![(0, 0), (100, 0)],
+            width: 20,
+        };
+        let cell = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![LayoutShape {
+                layer: 1,
+                datatype: 0,
+                geometry: path.clone(),
+            }],
+            instances: Vec::new(),
+            labels: Vec::new(),
+        };
+        let layout = Layout {
+            name: "old".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells: BTreeMap::from([("TOP".to_string(), cell)]),
+        };
+        let mut bytes = write_gds(&layout).unwrap();
+        // What earlier releases wrote: the PATHTYPE record with value 4.
+        let record = [0, 6, record::PATHTYPE, 2, 0, 2];
+        let at = bytes
+            .windows(6)
+            .position(|window| window == record)
+            .unwrap();
+        bytes[at + 5] = 4;
+        let geometry = |layout: Layout| layout.cells["TOP"].shapes[0].geometry.clone();
+        assert_eq!(geometry(read_stored_gds(&bytes).unwrap()), path);
+        assert_ne!(geometry(read_gds(&bytes).unwrap()), path);
     }
 }

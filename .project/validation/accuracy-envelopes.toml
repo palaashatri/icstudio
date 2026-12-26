@@ -56,7 +56,7 @@ accuracy_limits = [
 ]
 unsupported_constructs = [
   { construct = "foundry-grade rule decks and advanced layer-specific rules", source = "rust/icstudio-drc/src/lib.rs module docs" },
-  { construct = "non-rectilinear checking: paths and polygons are reduced to bounding rectangles", source = "rust/icstudio-drc/src/engine.rs module docs" },
+  { construct = "merged width, notch, and area checks for slanted geometry, which is checked one shape at a time", source = "rust/icstudio-drc/src/engine.rs module docs" },
 ]
 
 [[engine]]
@@ -70,11 +70,12 @@ supported_analyses = [
 accuracy_limits = [
   { statement = "MOSFET width and length are compared with a 5 percent relative tolerance", source = "rust/icstudio-lvs/src/matcher.rs::PARAMETER_TOLERANCE" },
   { statement = "the bulk terminal is not extracted, so the netlist bulk net is unconstrained during matching", source = "rust/icstudio-lvs/src/lib.rs module docs" },
-  { statement = "L = min(extent) and W = max(extent) of the gate/diffusion overlap in database units", source = "rust/icstudio-lvs/src/lib.rs module docs" },
+  { statement = "channel current flows between the two sides of a gate/diffusion overlap that have diffusion, across the shorter extent when both do; W is the other extent", source = "rust/icstudio-lvs/src/extract.rs::channel_ends" },
+  { statement = "transistor type is checked only when the deck declares an nwell layer; P-substrate is assumed outside it", source = "schemas/lvs-v1.txt" },
 ]
 unsupported_constructs = [
   { construct = "two-terminal resistor/capacitor device extraction", source = "rust/icstudio-lvs/src/lib.rs module docs" },
-  { construct = "text labels: the layout model has no text geometry, so label directives name nets by layer", source = "rust/icstudio-lvs/src/lib.rs module docs" },
+  { construct = "GDSII text labels below the top cell, and on layers without a text directive", source = "schemas/lvs-v1.txt" },
   { construct = "non-MOSFET devices and body contacts", source = "rust/icstudio-lvs/src/lib.rs module docs" },
 ]
 

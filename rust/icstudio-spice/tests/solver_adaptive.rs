@@ -173,7 +173,7 @@ fn adaptive_tolerances_follow_the_accuracy_mode() {
         assert!(near(options.vntol, vntol), "{mode}: {}", options.vntol);
         assert!(near(options.abstol, abstol), "{mode}: {}", options.abstol);
         assert_eq!(options.min_step, step * 1e-6, "{mode}");
-        assert_eq!(options.max_step, stop, "{mode}");
+        assert_eq!(options.max_step, step.min(stop / 50.0), "{mode}");
         assert!(options.max_steps > 0, "{mode}");
     }
     let liberal = adaptive_options_for_accuracy(AccuracyMode::Liberal, step, stop);
@@ -286,4 +286,44 @@ fn request_defaults_are_sparse_lu_and_adaptive_for_tran() {
         .with_adaptive(false);
     assert_eq!(request.solver, SolverKind::Sparse);
     assert!(!request.adaptive);
+}
+
+/// A ring left exactly at its balance point by the operating point must be able
+/// to leave it: long steps would damp the growing oscillation away.
+#[test]
+fn a_kicked_ring_oscillator_leaves_its_balance_point() {
+    let netlist = icstudio_netlist::SpiceParser::parse(
+        "ring\n\
+         .subckt top n3\n\
+         VDD vdd 0 1.8\n\
+         IKICK 0 n1 0 waveform=pulse:0,50u,0,10p,10p,200p,1\n\
+         X1 n3 n1 vdd inv\n\
+         X2 n1 n2 vdd inv\n\
+         X3 n2 n3 vdd inv\n\
+         .ends\n\
+         .subckt inv in out vdd\n\
+         MP out in vdd vdd pmos w=2u l=180n\n\
+         MN out in 0 0 nmos w=1u l=180n\n\
+         C1 out 0 100f\n\
+         .ends\n",
+    )
+    .unwrap();
+    let circuit = icstudio_spice::from_netlist_with_model_package(
+        &netlist,
+        &icstudio_models::DeviceModelPackage::open_demo_level1(),
+    )
+    .unwrap();
+    let options = adaptive_options_for_accuracy(AccuracyMode::Moderate, 2e-11, 3e-9);
+    let run = circuit.transient_adaptive(2e-11, 3e-9, options).unwrap();
+    assert!(run.max_step_used <= 2e-11);
+    let late: Vec<f64> = run
+        .times
+        .iter()
+        .zip(&run.traces["n1"])
+        .filter(|(time, _)| **time > 1.5e-9)
+        .map(|(_, voltage)| *voltage)
+        .collect();
+    let low = late.iter().copied().fold(f64::INFINITY, f64::min);
+    let high = late.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(low < 0.2 && high > 1.6, "swing {low}..{high}");
 }

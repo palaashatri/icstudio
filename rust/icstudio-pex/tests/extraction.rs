@@ -25,6 +25,7 @@ fn shape(layer: u16, min_x: i64, min_y: i64, max_x: i64, max_y: i64) -> LayoutSh
 
 fn cell(name: &str, shapes: Vec<LayoutShape>, instances: Vec<Instance>) -> LayoutCell {
     LayoutCell {
+        labels: Vec::new(),
         name: name.to_string(),
         shapes,
         instances,

@@ -8,7 +8,7 @@ This file is the short instruction sheet for coding agents. The full product, so
 
 - **One authoritative stack: Rust + gpui + gpui-kit** (ADR-0002, `.project/decisions/ADR-0002-rust-gpui-pivot.toml`). The Cargo workspace is rooted at `rust/Cargo.toml`; the desktop is `icstudio-ui` (gpui-kit 0.12.0), and `icstudio-cli`/`icstudio-mcp` delegate to the same Rust services.
 - The Java 25 + Swing application of ADR-0001 was **retired and removed** at migration phase R3. There is no `java/`, `pom.xml`, `mvnw`, or Maven wrapper; the Java history remains in git and in the ADR record. The recorded M1 behaviour survives as the conformance corpus at `rust/oracle/`.
-- Live truth is **8.00/100** (`.project/truth.json`): **M0–M1 are `accepted`** (`CP-RUST-M0-M1`, CI run `47992682890`), **M2–M7 are `in-progress`** (`0.0` completion credit pending cross-platform CI on the updated branch and closure of remaining mandatory gates in `.project/validation/acceptance-review.toml`), and **M8 is `not-started`**.
+- Live truth is **21.00/100** (`.project/truth.json`): **M0–M2 are `accepted`** (`CP-RUST-M0-M1`, CI run `47992682890`; `CP-RUST-M2-GATES`, CI run `51560230019`), **M3–M7 are `in-progress`** (`0.0` completion credit pending their remaining mandatory gates, see `.project/validation/acceptance-review.toml`), and **M8 is `not-started`**.
 - Start milestone work through a workpack. Do not raise a status in `truth.json` or `capabilities.json` without the evidence the constitution requires, including cross-platform CI across Windows 11, macOS, and Linux (`docs/CONSTITUTION.md` §7.3).
 
 ## Commands

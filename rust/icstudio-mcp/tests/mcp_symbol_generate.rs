@@ -421,7 +421,7 @@ fn tools_list_advertises_symbol_generate_as_mutating_after_schematic_export() {
         .filter_map(|tool| tool.get("name"))
         .filter_map(JsonValue::as_str)
         .collect();
-    assert_eq!(mutating.len(), 47);
+    assert_eq!(mutating.len(), 50);
     assert!(mutating.contains(&"symbol.generate"));
 
     let names: Vec<&str> = tools

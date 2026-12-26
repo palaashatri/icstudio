@@ -44,10 +44,11 @@ A project root is a directory containing `.icstudio/project.icst`; `rust/oracle/
 
 ## Current implementation state
 
-ICStudio is **pre-alpha**. Live truth is **8.00/100** in [`.project/truth.json`](.project/truth.json), the authoritative source for milestone status; this section summarizes it.
+ICStudio is **pre-alpha**. Live truth is **21.00/100** in [`.project/truth.json`](.project/truth.json), the authoritative source for milestone status; this section summarizes it.
 
 - **M0–M1 `accepted`** at checkpoint `CP-RUST-M0-M1` (8.00/100, backed by cross-platform GitHub Actions CI run `47992682890` on `1e3bfc4`): Rust + gpui stack and factory (M0) and design kernel / headless skeleton (M1).
-- **M2–M7 `in-progress`** (0.0 completion credit until cross-platform CI verifies the updated workspace and remaining mandatory gates close): the Rust workspace implements schematic/layout/waveform/ADE/SPICE/DRC/LVS/PEX/multi-physics slices, CLI/MCP parity, and the `icstudio-ui` desktop workbench (verified locally at `0a5807d`, including macOS computer-use GUI QA and 4097 workspace tests), while [`.project/validation/acceptance-review.toml`](.project/validation/acceptance-review.toml) records remaining internal work and external blockers (real open-PDK data, independent QA, signed baselines, second MCP host, external KLayout/ngspice/OpenVAF cross-checks).
+- **M2 `accepted`** at checkpoint `CP-RUST-M2-GATES` (CI run `51560230019` on `d193e5b`): schematic-to-reference-simulation slice.
+- **M3–M7 `in-progress`** (0.0 completion credit until their remaining mandatory gates close): the Rust workspace implements schematic/layout/waveform/ADE/SPICE/DRC/LVS/PEX/multi-physics slices, CLI/MCP parity, and the `icstudio-ui` desktop workbench (verified locally at `0a5807d`, including macOS computer-use GUI QA and 4097 workspace tests), while [`.project/validation/acceptance-review.toml`](.project/validation/acceptance-review.toml) records remaining internal work and external blockers (real open-PDK data, independent QA, signed baselines, second MCP host, external KLayout/ngspice/OpenVAF cross-checks).
 - **M8 `not-started`** (0.0 completion credit; [`.project/validation/m8-release-gates.toml`](.project/validation/m8-release-gates.toml) records `release_ready = false`). Historical tag `v1.0.0-rc.1` records a reproducible macOS build ([`.project/validation/artifact-reproducibility.toml`](.project/validation/artifact-reproducibility.toml)) rather than a 1.0 release.
 
 The Java 25 + Swing stack (ADR-0001) was retired under ADR-0002; the Rust workspace is the only stack.

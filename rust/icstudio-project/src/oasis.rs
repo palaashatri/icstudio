@@ -65,6 +65,7 @@ use std::collections::BTreeMap;
 
 use crate::layout::{
     Geometry, Instance, Layout, LayoutCell, LayoutError, LayoutShape, Rect, Transform,
+    path_geometry,
 };
 
 /// The 13 magic bytes that open every OASIS file.
@@ -231,6 +232,12 @@ fn write_cell(
             ))
         })?,
     );
+    if !cell.labels.is_empty() {
+        return Err(invalid(format!(
+            "cell '{}' has text labels, which the OASIS writer does not support",
+            cell.name
+        )));
+    }
     for shape in &cell.shapes {
         write_shape(out, shape)?;
     }
@@ -274,7 +281,7 @@ fn write_shape(out: &mut Vec<u8>, shape: &LayoutShape) -> Result<(), LayoutError
             push_unsigned(out, u64::from(shape.layer));
             push_unsigned(out, u64::from(shape.datatype));
             push_unsigned(out, (*width / 2) as u64);
-            push_unsigned(out, 5); // extension-scheme: flush at both ends
+            push_unsigned(out, 0b1010); // extension-scheme: half-width at both ends
             push_point_list(out, points)?;
             push_signed(out, origin.0)?;
             push_signed(out, origin.1)?;
@@ -559,6 +566,7 @@ pub fn read_oasis(bytes: &[u8]) -> Result<Layout, LayoutError> {
                 };
                 last_cell = Some(name.clone());
                 current = Some(LayoutCell {
+                    labels: Vec::new(),
                     name,
                     shapes: Vec::new(),
                     instances: Vec::new(),
@@ -602,11 +610,11 @@ pub fn read_oasis(bytes: &[u8]) -> Result<Layout, LayoutError> {
                 cell.shapes.push(shape);
             }
             record::PATH => {
-                let shape = read_path(&mut reader)?;
+                let shapes = read_path(&mut reader)?;
                 let cell = current.as_mut().ok_or_else(|| {
                     invalid(format!("OASIS PATH at byte {id_offset} outside a CELL"))
                 })?;
-                cell.shapes.push(shape);
+                cell.shapes.extend(shapes);
             }
             record::CBLOCK => {
                 return Err(invalid(format!(
@@ -760,7 +768,7 @@ fn read_polygon(reader: &mut Reader<'_>) -> Result<LayoutShape, LayoutError> {
     })
 }
 
-fn read_path(reader: &mut Reader<'_>) -> Result<LayoutShape, LayoutError> {
+fn read_path(reader: &mut Reader<'_>) -> Result<Vec<LayoutShape>, LayoutError> {
     let offset = reader.pos;
     let info = reader.byte("path-info-byte")?;
     reject_repetition(info, 0x04, "PATH", offset)?;
@@ -773,6 +781,8 @@ fn read_path(reader: &mut Reader<'_>) -> Result<LayoutShape, LayoutError> {
     let layer = reader.layer("PATH layer")?;
     let datatype = reader.layer("PATH datatype")?;
     let half_width = reader.unsigned()?;
+    // Explicit extensions per end; `None` keeps the half-width default.
+    let (mut begin, mut end) = (None, None);
     if info & 0x80 != 0 {
         let scheme = reader.unsigned()?;
         if scheme > 0xf {
@@ -780,12 +790,15 @@ fn read_path(reader: &mut Reader<'_>) -> Result<LayoutShape, LayoutError> {
                 "invalid OASIS PATH extension scheme {scheme} at byte {offset}"
             )));
         }
-        if (scheme >> 2) & 0x3 == 3 {
-            let _start = reader.signed()?;
-        }
-        if scheme & 0x3 == 3 {
-            let _end = reader.signed()?;
-        }
+        let mut extension = |code: u64| -> Result<Option<i64>, LayoutError> {
+            Ok(match code {
+                1 => Some(0),
+                3 => Some(reader.signed()?),
+                _ => None,
+            })
+        };
+        begin = extension((scheme >> 2) & 0x3)?;
+        end = extension(scheme & 0x3)?;
     }
     let deltas = read_point_list(reader, false)?;
     let x = reader.signed()?;
@@ -804,11 +817,16 @@ fn read_path(reader: &mut Reader<'_>) -> Result<LayoutShape, LayoutError> {
     let width = half_width
         .checked_mul(2)
         .ok_or_else(|| coordinate_overflow(offset))?;
-    Ok(LayoutShape {
-        layer,
-        datatype,
-        geometry: Geometry::Path { points, width },
-    })
+    let half = width / 2;
+    let geometry = path_geometry(points, width, begin.unwrap_or(half), end.unwrap_or(half));
+    Ok(geometry
+        .into_iter()
+        .map(|geometry| LayoutShape {
+            layer,
+            datatype,
+            geometry,
+        })
+        .collect())
 }
 
 fn read_placement(
@@ -1355,6 +1373,7 @@ mod tests {
         use Transform::*;
 
         let leaf = LayoutCell {
+            labels: Vec::new(),
             name: "LEAF".to_string(),
             shapes: vec![
                 LayoutShape {
@@ -1386,6 +1405,7 @@ mod tests {
 
         let transforms = [R0, R90, R180, R270, MX, MY, MXR90, MYR90];
         let mid = LayoutCell {
+            labels: Vec::new(),
             name: "MID".to_string(),
             shapes: vec![LayoutShape {
                 layer: 10,
@@ -1405,6 +1425,7 @@ mod tests {
         };
 
         let top = LayoutCell {
+            labels: Vec::new(),
             name: "TOP".to_string(),
             shapes: vec![LayoutShape {
                 layer: 20,
@@ -1571,7 +1592,7 @@ mod tests {
                     let _ = reader.layer("layer").unwrap();
                     let _ = reader.layer("datatype").unwrap();
                     let _ = reader.unsigned().unwrap();
-                    assert_eq!(reader.unsigned().unwrap(), 5);
+                    assert_eq!(reader.unsigned().unwrap(), 0b1010);
                     let _ = read_point_list(&mut reader, false).unwrap();
                     let _ = reader.signed().unwrap();
                     let _ = reader.signed().unwrap();

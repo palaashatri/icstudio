@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use icstudio_platform::json::{JsonValue, escape, parse};
 
-use crate::{LayoutStore, ProjectNames, content_hash, gds, read_gds, write_gds};
+use crate::{LayoutStore, LayoutStoreError, ProjectNames, content_hash, gds, read_gds, write_gds};
 
 /// Directory under `.icstudio` holding tapeout packages.
 pub const TAPEOUT_DIRECTORY: &str = "tapeout";
@@ -487,7 +487,10 @@ fn latest_report(project: &Path, directory: &str) -> Result<Option<Vec<u8>>, Tap
 /// 3D FDTD result. The schematic netlist is supplied by the caller as an extra
 /// artifact because netlisting belongs to the schematic layer.
 pub fn collect(project: &Path, design: &str) -> Result<Vec<TapeoutArtifact>, TapeoutError> {
-    let (_, layout_bytes) = LayoutStore::read(project, design)?;
+    // Encoded from the decoded layout: an old snapshot's own bytes can mean
+    // something else to a reader that does not know they are from the store.
+    let (layout, _) = LayoutStore::read(project, design)?;
+    let layout_bytes = write_gds(&layout).map_err(LayoutStoreError::from)?;
     let mut artifacts = vec![TapeoutArtifact::new("layout", "layout.gds", layout_bytes)];
     for (kind, directory) in [
         ("drc", "drc"),

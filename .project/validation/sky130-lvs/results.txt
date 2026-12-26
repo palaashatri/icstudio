@@ -1,0 +1,6 @@
+cells=437 matched=420
+  7 mismatch: extra_device,label_conflict,missing_device,net_mismatch,parameter_mismatch: lpflow_lsbuf_lh_hl_isowell_tap_1 lpflow_lsbuf_lh_hl_isowell_tap_2 lpflow_lsbuf_lh_hl_isowell_tap_4 lpflow_lsbuf_lh_isowell_4 lpflow_lsbuf_lh_isowell_tap_1 lpflow_lsbuf_lh_isowell_tap_2 lpflow_lsbuf_lh_isowell_tap_4
+  6 mismatch: net_mismatch: diode_2 fill_1 fill_2 fill_4 fill_8 lpflow_bleeder_1
+  2 mismatch: missing_device,net_mismatch: probe_p_8 probec_p_8
+  1 mismatch: label_conflict,missing_device,net_mismatch: conb_1
+  1 could not run: icstudio: instance 'XI1' calls unknown subcircuit 'sky130_fd_sc_hd__conb_1': macro_sparecell

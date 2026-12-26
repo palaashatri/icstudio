@@ -425,3 +425,57 @@ fn spectre_malformed_inputs_name_the_line() {
         "{outside}"
     );
 }
+
+#[test]
+fn flattening_prefixes_inner_names_and_rejects_recursion_and_port_errors() {
+    let netlist = icstudio_netlist::SpiceParser::parse(
+        "t\n.subckt top a\nX1 a 0 pair\n.ends\n\
+         .subckt pair p q\nR1 p mid 1k\nR2 mid q 1k\n.ends\n",
+    )
+    .unwrap();
+    let flat = netlist.flatten().unwrap();
+    let top = &flat.circuits()["top"];
+    assert_eq!(top.instances()["X1.R1"].terminals, ["a", "X1.mid"]);
+    assert_eq!(top.instances()["X1.R2"].terminals, ["X1.mid", "0"]);
+    assert_eq!(flat.circuits().len(), 1);
+
+    for (text, message) in [
+        ("t\n.subckt top a b\nX1 a b top\n.ends\n", "nest deeper"),
+        (
+            "t\n.subckt top a\nX1 a a a one\n.ends\n.subckt one p\nR1 p 0 1k\n.ends\n",
+            "has 1 ports",
+        ),
+    ] {
+        let error = icstudio_netlist::SpiceParser::parse(text)
+            .unwrap()
+            .flatten()
+            .unwrap_err();
+        assert!(error.0.contains(message), "{error}");
+    }
+}
+
+#[test]
+fn flattening_refuses_merged_names_and_runaway_expansion() {
+    let flatten = |text: &str| {
+        icstudio_netlist::SpiceParser::parse(text)
+            .unwrap()
+            .flatten()
+    };
+    // `X1` with inner net `a.n` and `X1.a` with inner net `n` spell the same.
+    let error = flatten(
+        "t\n.subckt top a b\nX1 a a left\nX1.a b b right\n.ends\n\
+         .subckt left p q\nR1 p a.n 1k\n.ends\n.subckt right p q\nR2 p n 1k\n.ends\n",
+    )
+    .unwrap_err();
+    assert!(error.0.contains("'X1.a.n'"), "{error}");
+
+    // Empty leaves emit no device, so only the call budget stops this.
+    let mut text = String::from("t\n");
+    for level in 0..30 {
+        let next = level + 1;
+        text += &format!(".subckt c{level} p q\nX1 p q c{next}\nX2 p q c{next}\n.ends\n");
+    }
+    text += ".subckt c30 p q\n.ends\n";
+    let error = flatten(&text).unwrap_err();
+    assert!(error.0.contains("subcircuit calls"), "{error}");
+}

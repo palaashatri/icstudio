@@ -98,10 +98,11 @@
     {
       "id": "CAP-MCP-MUTATE",
       "name": "Transactional semantic design patches",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "icstudio-mcp schematic.patch and layout.patch plus schematic.create/layout.create: all-or-nothing semantic operations with dry-run preview and revision-checked commit",
         "icstudio-mcp/tests/mcp_m2.rs, mcp_layout.rs, and mcp_inverter_flow.rs pass locally at 0a5807d"
       ],
@@ -112,15 +113,17 @@
     {
       "id": "CAP-MCP-JOBS",
       "name": "Cancellable solver jobs",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "icstudio-mcp/src/jobs.rs: durable bounded job registry with job.status, job.cancel, and icstudio://jobs resource",
-        "icstudio-mcp/tests/mcp_m5.rs passes locally at 0a5807d; M6 per-solver cancel/lifecycle corpus remains incomplete per acceptance-review.toml"
+        "icstudio-mcp/tests/mcp_m5.rs passes locally at 0a5807d; M6 per-solver cancel/lifecycle corpus remains incomplete per acceptance-review.toml",
+        "Correction 2026-12-26: at the M2 acceptance no tool launched a job, so job.cancel only edited a status file. drc.run, lvs.run and pex.run now take background:true, and job.cancel stops the engine loops (icstudio-mcp/tests/mcp_jobs.rs, mcp_lvs.rs)"
       ],
       "limitations": [
-        "Cancellation updates the durable job state; it does not preempt a solver already running in-process"
+        "Cancellation is cooperative and reaches only DRC, LVS and PEX jobs started by the same server process; simulation and multi-physics solvers have no jobs"
       ]
     },
     {
@@ -154,25 +157,27 @@
     {
       "id": "CAP-SCH-EDIT",
       "name": "Schematic and symbol editing",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "rust/icstudio-schematic: Schematic IR, SchematicStore with shared FileLock (b55be11), symbol IR/store, and global ground 0 preservation in netlister.rs (7ecf9da)",
         "icstudio-ui (9801534..0a5807d): IEEE symbol rendering, .icsym subcircuit instances, OP pin annotations, multi-instance drag, and interactive Wire net-merge (#23); CLI/MCP parity",
         "icstudio-schematic/tests/schematic.rs, durable.rs, diff.rs, concurrency.rs, symbol.rs; icstudio-ui tests pass locally at 0a5807d"
       ],
       "limitations": [
-        "No interactive graphical Symbol Editor canvas in icstudio-ui; no bus vector expansion (b<0:2>) or inherited netSet expressions"
+        "The symbol editor edits pins and rectangles through inspector fields, with no drag or draw tools; no bus vector expansion (b<0:2>) or inherited netSet expressions"
       ]
     },
     {
       "id": "CAP-CONNECT",
       "name": "Connectivity and ERC foundation",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "rust/icstudio-connectivity: Net/Terminal contract types and ERC/antenna rules",
         "icstudio-schematic connectivity: union-find NetMerge, interactive Wire net merge in GUI (#23), and icstudio-lvs net extraction"
       ],
@@ -216,10 +221,13 @@
       "milestone": "M3",
       "evidence": [
         "icstudio-project/src/gds.rs and layout.rs: deterministic GDSII framing, read_gds/write_gds, CLI/MCP/GUI export and import",
-        "icstudio-project/tests/formats_oracle.rs passes locally at 0a5807d"
+        "icstudio-project/tests/formats_oracle.rs passes locally at 0a5807d",
+        "icstudio-project/tests/gds_labels.rs: TEXT elements round-trip through read, write, and the layout store",
+        ".project/validation/sky130-gds/run.sh: all 437 sky130_fd_sc_hd cells (commit ac7fb61, Apache-2.0) import and export element-identical, checked by an independent parser; run locally, not in CI"
       ],
       "limitations": [
-        "GDSII support is bounded to the layout model's shape types; no OASIS (CAP-IO-OASIS)"
+        "GDSII support is bounded to BOUNDARY, PATH, SREF, and TEXT; no AREF, BOX, or NODE; text presentation and orientation are dropped; no OASIS (CAP-IO-OASIS)",
+        "The OASIS writer refuses layouts with text labels; LVS names nets from top-cell labels only, on the layers a deck's text directive names"
       ]
     },
     {
@@ -253,10 +261,11 @@
     {
       "id": "CAP-WAVE",
       "name": "Waveform and result platform",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "rust/icstudio-results: IEEE-754 exact result store, VCD and bounded FST import/export; rust/icstudio-waveform calculator (stats, crossings, delay, eye, FFT/Smith)",
         "icstudio-ui dynamic waveform viewer with clean left-gutter Y ticks, horizontal X ticks, and linked A/B cursors (3352ce4, 0a5807d)"
       ],
@@ -267,10 +276,11 @@
     {
       "id": "CAP-SIM-OP",
       "name": "Operating point analysis",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "icstudio-spice native MNA/Newton engine (Analysis::Op) with SparseLU default (7ecf9da) and hierarchical global ground 0 preservation",
         "icstudio-spice/tests/analog.rs, canonical.rs, robustness.rs; CLI/MCP/GUI honest FAILED reporting on non-convergence (#48, 0a5807d)"
       ],
@@ -281,10 +291,11 @@
     {
       "id": "CAP-SIM-DC",
       "name": "DC analysis",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "icstudio-spice Analysis::Dc source sweep with bare instance --source resolution (7ecf9da) and explicit transfer curve output (#14)",
         "icstudio-spice/tests/analog.rs, canonical.rs, and exercise-harness inverter/current_mirror DC checks pass at 0a5807d"
       ],
@@ -295,10 +306,11 @@
     {
       "id": "CAP-SIM-AC",
       "name": "AC analysis",
-      "status": "candidate",
-      "tier": 0,
+      "status": "accepted",
+      "tier": 1,
       "milestone": "M2",
       "evidence": [
+        "M2 accepted at CP-RUST-M2-GATES: canonical and analytic benchmarks pass in CI run 51560230019",
         "icstudio-spice Analysis::Ac logarithmic small-signal sweep with complex LU",
         "icstudio-spice/tests/analog.rs and canonical.rs pass locally at 0a5807d"
       ],
@@ -313,6 +325,8 @@
       "tier": 0,
       "milestone": "M3",
       "evidence": [
+        "Known limits (2026-12-26): netlist files need a top-level .subckt, refuse .ic/.tran and take only diode, Level-1 MOSFET and BSIM4-subset .model cards, so public testbench decks do not load unchanged; adaptive backward Euler with a 1 uV floor took 206509 steps for 5 ns of a five-stage ring",
+        "2026-12-26: a five-stage ring oscillator from a hierarchical netlist file oscillates rail to rail (icstudio-spice/tests/solver_adaptive.rs); adaptive steps are now capped at min(tstep, tstop/50)",
         "icstudio-spice Analysis::Tran with LTE-controlled adaptive timestep default, step-cutting Newton recovery, SparseLU default, and pulse/pwl/sine sources (7ecf9da)",
         "icstudio-spice/tests/adaptive.rs, waveform_source.rs, robustness.rs (clocked NAND DFF & 9-NAND full adder), and exercise-harness 6/6 pass at 0a5807d"
       ],
@@ -425,10 +439,12 @@
       "milestone": "M3",
       "evidence": [
         "rust/icstudio-drc: orthogonal polygon union/decomposition, exact path/polygon Euclidean spacing, width/enclosure rules, and JSON report round-trip (26c3e40)",
-        "icstudio-drc/tests/drc.rs, exact.rs, paths.rs, spacing_table.rs; GUI marker zoom (#49) and MCP drc.run (6/6 exercise harness)"
+        "icstudio-drc/tests/drc.rs, exact.rs, paths.rs, spacing_table.rs; GUI marker zoom (#49) and MCP drc.run (6/6 exercise harness)",
+        ".project/validation/sky130-drc/run.sh: a 21-rule subset from the public sky130 rules over all 437 sky130_fd_sc_hd cells; 435 clean, the two tap cells below met1 minimum area when checked alone (results.txt); run locally, not in CI",
+        "AI review 2026-12-24 (owner authorised, not a human domain expert): the same deck run from the workbench Signoff panel on sky130 inv_1 under Xvfb/Linux; 0 violations as the CLI reports, and a deliberately tighter li.3 listed and outlined its 7 violations"
       ],
       "limitations": [
-        "Orthogonal geometry only (no 45-degree/arbitrary angles); no SVRF rule-deck compiler or real foundry PDK decks"
+        "Union width, notch, and area checks are for orthogonal geometry only; no layer Boolean operations, so rules on derived layers cannot be written; no SVRF rule-deck compiler or full foundry deck"
       ]
     },
     {
@@ -453,10 +469,13 @@
       "milestone": "M3",
       "evidence": [
         "rust/icstudio-lvs: exact orthogonal polygon net/device extraction, SI suffix parsing (#19), graph matching, mutation diagnosis, and JSON report round-trip (26c3e40)",
-        "icstudio-lvs/tests/engine.rs, polygon.rs, qualification.rs; GUI LVS inspector (#55) and MCP lvs.run (6/6 exercise harness)"
+        "icstudio-lvs/tests/engine.rs, polygon.rs, qualification.rs; GUI LVS inspector (#55) and MCP lvs.run (6/6 exercise harness)",
+        "icstudio-lvs/tests/polarity.rs: with an nwell layer in the deck, swapped or wrong-well transistors fail",
+        "icstudio-lvs/tests/foundry_netlist.rs and layout_styles.rs: CDL netlists, multiplied and split-stack transistors, multi-shape gates, contact layer lists",
+        ".project/validation/sky130-lvs: 420 of 437 sky130_fd_sc_hd cell layouts match their published CDL netlists; 415 of those stop matching when one transistor is widened, dropped or rewired, and 376 when two non-parallel gates are swapped (every such mutation that applies)"
       ],
       "limitations": [
-        "Generic extraction rules over orthogonal geometry; no foundry SVRF decks or KLayout/Netgen cross-check"
+        "Generic extraction rules; transistor type is checked only when the deck declares nwell; bulk is not extracted, so well and substrate ties are not verified; no resistor-short, diode or multi-voltage-well handling for the 17 sky130 cells that do not match; transistor models are compared by type only, not flavour; no foundry SVRF decks or KLayout/Netgen cross-check"
       ]
     },
     {

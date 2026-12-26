@@ -1,0 +1,4 @@
+drop: 415 rejected
+rewire: 415 rejected
+swap_gates: 376 rejected
+widen: 415 rejected

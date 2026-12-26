@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "CP-RUST-M2-POST-REVIEW",
+  "created_unix": 1798287332,
+  "git_commit": "fa5d5371d64ac4202b3eaf77380046696f78329b",
+  "capabilities_hash": "75ec3245e839695c",
+  "truth_hash": "1e7640174db9dd79",
+  "truth_score": 21.00
+}
