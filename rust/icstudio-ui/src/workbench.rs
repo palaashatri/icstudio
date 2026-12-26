@@ -115216,11 +115216,11 @@ mod tests {
         assert_eq!(ephemeral.revision(), 0);
         let placed = canvas.scene.instance("M1").expect("M1 placed");
         assert_eq!(placed.orientation(), Orientation::R90);
-        // Pin 0 was the left-edge anchor; after R90 it sits on the
-        // bottom ray at its original centre distance.
+        // The gate (pin 1) was the left-edge anchor; after R90 it sits
+        // on the bottom ray at its original centre distance.
         let center = placed.rect().center();
-        assert_eq!(placed.pins()[0].position().y, center.y + 80.0);
-        assert_eq!(placed.pins()[0].side(), PinSide::Bottom);
+        assert_eq!(placed.pins()[1].position().y, center.y + 80.0);
+        assert_eq!(placed.pins()[1].side(), PinSide::Bottom);
         assert_eq!(workbench.last_error, None);
 
         workbench
