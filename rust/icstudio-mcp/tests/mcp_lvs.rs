@@ -500,3 +500,22 @@ fn lvs_errors_map_to_the_documented_codes() {
     assert!(error_message(&responses[6]).contains("line 2"));
     assert!(error_message(&responses[6]).contains("unknown directive 'bogus'"));
 }
+
+#[test]
+fn a_background_lvs_run_finishes_with_a_readable_report() {
+    let root = inverter_project(None);
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let arguments =
+        lvs_arguments("inv_layout", "inv", &deck(), None).replacen('{', "{\"background\":true,", 1);
+    let launched = serve(&server, &[tool_call(1, "lvs.run", &arguments)]);
+    let job = structured(&launched[0]).get("jobId").unwrap();
+    assert_eq!(job.as_str(), Some("lvs-1"));
+    let status = icstudio_mcp::jobs::JobRegistry::status(&root, "lvs-1").unwrap();
+    let run = status.detail.strip_prefix("persistedRun ").unwrap();
+    let read = serve(
+        &server,
+        &[resource_read(2, &format!("icstudio://lvs/{run}"))],
+    );
+    assert!(resource_text(&read[0]).contains("\"matched\":true"));
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -344,11 +344,19 @@ struct FlatShape {
 pub fn extract(layout: &Layout, deck: &RuleDeck) -> Result<Extraction, LvsError> {
     layout.validate()?;
     let shapes = flatten(layout, deck)?;
+    stop_if_cancelled()?;
     let top_labels = layout
         .cells
         .get(&layout.top)
         .map_or(&[][..], |cell| &cell.labels[..]);
     build(shapes, top_labels, deck, layout.dbu_in_meters)
+}
+
+fn stop_if_cancelled() -> Result<(), LvsError> {
+    if icstudio_geometry::cancel::requested() {
+        return Err(LvsError(icstudio_geometry::cancel::CANCELLED.to_string()));
+    }
+    Ok(())
 }
 
 fn flatten(layout: &Layout, deck: &RuleDeck) -> Result<Vec<FlatShape>, LvsError> {
@@ -1758,6 +1766,7 @@ fn build(
     // Same layer/datatype shapes that touch connect. The bounding-rectangle
     // test is only a prefilter: disjoint bounds cannot touch exactly.
     for first in 0..nodes.len() {
+        stop_if_cancelled()?;
         for second in first + 1..nodes.len() {
             if nodes[first].spec == nodes[second].spec
                 && touches(nodes[first].rect, nodes[second].rect)
@@ -1769,6 +1778,7 @@ fn build(
     }
     // A contact connects everything it touches.
     for first in 0..nodes.len() {
+        stop_if_cancelled()?;
         if deck.layers()[nodes[first].spec].role != Role::Contact {
             continue;
         }

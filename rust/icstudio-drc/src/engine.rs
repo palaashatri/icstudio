@@ -158,6 +158,7 @@ pub fn run(layout: &Layout, deck: &RuleDeck) -> Result<DrcReport, DrcError> {
     let mut spacing_table_groups_done: std::collections::BTreeSet<(LayerSpec, LayerSpec)> =
         std::collections::BTreeSet::new();
     for rule in &deck.rules {
+        stop_if_cancelled()?;
         match rule.kind {
             RuleKind::MinWidth => check_min_width(rule, &shapes, &mut violations)?,
             RuleKind::MinSpacing => check_min_spacing(rule, &shapes, &mut violations)?,
@@ -187,6 +188,13 @@ pub fn run(layout: &Layout, deck: &RuleDeck) -> Result<DrcReport, DrcError> {
         checked_rules: deck.rules.len(),
         checked_shapes: shapes.len(),
     })
+}
+
+fn stop_if_cancelled() -> Result<(), DrcError> {
+    if icstudio_geometry::cancel::requested() {
+        return Err(DrcError(icstudio_geometry::cancel::CANCELLED.to_string()));
+    }
+    Ok(())
 }
 
 fn flatten(layout: &Layout) -> Result<Vec<FlatShape>, DrcError> {
@@ -497,6 +505,7 @@ fn connected_components(
         index
     }
     for (slot, &i) in members.iter().enumerate() {
+        stop_if_cancelled()?;
         for &j in &members[slot + 1..] {
             if shapes[i].layer != shapes[j].layer || shapes[i].datatype != shapes[j].datatype {
                 continue;
@@ -1421,6 +1430,7 @@ fn check_min_spacing(
         }
     }
     for (index, a) in shapes.iter().enumerate() {
+        stop_if_cancelled()?;
         for (offset, b) in shapes[index + 1..].iter().enumerate() {
             let other = index + 1 + offset;
             let matches = (on(a, first) && on(b, second)) || (on(a, second) && on(b, first));

@@ -61,6 +61,15 @@ impl JsonValue {
 pub struct JsonObject(Vec<(String, JsonValue)>);
 
 impl JsonObject {
+    /// This object with `key` set to `value`, replacing any earlier value.
+    pub fn with(mut self, key: &str, value: JsonValue) -> Self {
+        match self.0.iter_mut().find(|(name, _)| name == key) {
+            Some(member) => member.1 = value,
+            None => self.0.push((key.to_string(), value)),
+        }
+        self
+    }
+
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
         self.0
             .iter()

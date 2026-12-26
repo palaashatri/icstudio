@@ -230,6 +230,10 @@ impl McpServer {
             Err(error) => return error_response(id, -32001, &error.0),
         };
         let mut persisted = None;
+        // A cancelled job must not leave a report behind.
+        if icstudio_geometry::cancel::requested() {
+            return error_response(id, -32001, icstudio_geometry::cancel::CANCELLED);
+        }
         if persist {
             let run_id = run_identity(&layout_bytes, &deck_text, schematic_bytes.as_deref());
             let directory = pex_root(active).join(&run_id);

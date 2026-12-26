@@ -3615,6 +3615,7 @@ dependencies = [
  "icstudio-command",
  "icstudio-drc",
  "icstudio-experiment",
+ "icstudio-geometry",
  "icstudio-lvs",
  "icstudio-models",
  "icstudio-netlist",
